@@ -7,6 +7,7 @@ references:
   - src/tui/command_handlers.rs
   - src/tui/runner.rs
   - src/tui/state.rs
+  - src/worktree_ops/service.rs
 verifications:
   - id: delete-characterization
     requirement: Inline delete suspension and preserved consent are characterized without runtime repair
@@ -27,6 +28,17 @@ verifications:
     automation: src/tui/command_handlers.rs
     evidence: cargo test --locked --lib worktree_delete
     rerun: cargo test --locked --lib worktree_delete
+    prerequisites: []
+    execution_class: repository-local
+    completion_role: change-blocking
+  - id: delete-handler-regression
+    requirement: Existing delete marker success failure and stale branch cases remain intact
+    phase: pre-integration
+    owner: conflux-acceptance
+    trigger: pull-request-validation
+    automation: src/tui/command_handlers.rs
+    evidence: cargo test --locked --lib tui::command_handlers::tests::test_delete_worktree_command
+    rerun: cargo test --locked --lib tui::command_handlers::tests::test_delete_worktree_command
     prerequisites: []
     execution_class: repository-local
     completion_role: change-blocking
@@ -61,7 +73,7 @@ The focused command selects at least three passing tests prefixed tui_delete_cha
 
 ## Explicit Completion Conditions
 
-Every design row maps to executable evidence. Documentation distinguishes deterministic handler/frame-continuation proof from actual terminal redraw (unmeasured), backend doubles from Git deletion (not executed), marker state from visible painting, and future worker requirements from current behavior. All runtime code remains unchanged; test-only additions and the named note are the only implementation deliverables. Record the explicit RED command and failure, positive focused command, regressions and format results. Strict/archive metadata validation is not a test result. Parent reruns before Beads close.
+Every design row maps to executable evidence. Documentation distinguishes deterministic handler/frame-continuation proof from actual terminal redraw (unmeasured), backend doubles from Git deletion (not executed), marker state from visible painting, and future worker requirements from current behavior. All runtime code remains unchanged; test-only additions and the named note are the only implementation deliverables. Record the explicit RED command and failure, positive focused command, regressions and format results. Strict/archive metadata validation is not a test result. Parent reruns before Beads close, including the explicit RED replay (one failed test, zero passed, exit 101 at literal `continuation before release: expected 1, actual 0`). This expected failure is not a successful CI gate; the native verification schema cannot encode expected nonzero exits.
 
 ## Out of Scope
 
