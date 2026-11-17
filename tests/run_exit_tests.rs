@@ -3254,7 +3254,7 @@ fn working_count(events: &[serde_json::Value]) -> usize {
 /// inside its own task, so `blocked` alone is not a registration barrier. The
 /// caught-signal mask is. Other Unix targets have no equivalent here and are
 /// left uncharacterized rather than assumed.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "web-monitoring"))]
 fn wait_for_caught_signals(pid: u32, signals: &[libc::c_int]) {
     let start = Instant::now();
     loop {
