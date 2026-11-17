@@ -46,7 +46,8 @@ confirm (marker set) -> submit owned delete -> frame continues (input/paint)
 `handle_tui_command` dispatcher and the **real** shared `WorktreeService`
 (root guard, two-phase observation, drift/eligibility classification, branch-ref
 confirmation, branch cleanup, events) through the existing `AdapterHarness`.
-Only the backend is a double: the existing `cfg(test)` `StubWorktreeBackend`
+The backend is a double and the event sink is an in-memory recorder; the real
+service still emits the events. The existing `cfg(test)` `StubWorktreeBackend`
 gained an optional per-path `DeleteWorktreeTestGate` (stage, counters, a
 `tokio::sync::Notify` release, and a teardown outcome). Ungated paths behave
 exactly as before. Gate state is cloned out of the global map under its
@@ -83,6 +84,14 @@ await it is not shown that a frame is painted in between. That canonical
 requirement is not rewritten here to legitimize the suspension; the repair must
 satisfy it and update these observations.
 
+The new fixtures replace `TuiCommandContext.worktree_service` locally with
+`WorktreeService::new(StubWorktreeBackend, RecordingDeleteEvents, temp_root)`.
+They do not modify the shared harness constructor or production wiring. This
+avoids the production `TuiWorktreeEvents::Refreshed` observer, which otherwise
+runs real Git even with a fake deletion backend. The recorder is empty before
+release; after settlement D1/D3 (and RED) require exactly `Deleted -> Refreshed`,
+while D2 requires no event. Existing UI logs and marker assertions remain.
+
 ## Executable rows
 
 | ID | Test | Held stage | Before release | After release |
@@ -94,7 +103,7 @@ satisfy it and update these observations.
 All three live in `tui::command_handlers::delete_characterization_tests`, are
 not ignored, and are not behind `heavy`.
 
-### Positive gate (result)
+### Initial positive gate (at merged `5ce14fb67`)
 
 ```bash
 cargo test --locked --lib tui_delete_characterization -- --nocapture
@@ -122,7 +131,7 @@ cleared), and only *then* asserts that the pre-release continuation was `1`.
 cargo test --locked --lib tui_delete_responsiveness_red -- --ignored --nocapture
 ```
 
-Recorded result (after cleanup, final formatted source):
+Initial recorded result (after cleanup, source at `5ce14fb67`):
 
 ```text
 RED Observed { held: Stages { teardown_entered: 1, teardown_completed: 0, removal_entered: 0, removal_completed: 0 }, continuation_before_release: 0, settled: Stages { teardown_entered: 1, teardown_completed: 1, removal_entered: 1, removal_completed: 1 }, continuation_after: 1 }
@@ -215,6 +224,32 @@ cargo clippy --locked --lib --tests -- -D warnings  # exit 0
 `src/tui/command_handlers.rs` (the gate types, the stub's `teardown` /
 `remove_worktree`, the `gate: None` default, and the test module declaration),
 plus the new test file and this note. No runtime code changed.
+
+## Parent isolation correction
+
+Parent execution tracing at the initial merged `5ce14fb67` reproduced two
+`git worktree list --porcelain` calls during D1/D3. They were observations, not
+Git deletion, but made the new tests depend on the caller's repository through
+the default refresh event sink. The parent retained the original evidence and
+held acceptance until that sink was replaced **only in these new fixtures**.
+
+After the recording-sink correction, the same test binary was exercised under
+`strace -f -e trace=execve`: D1–D3 passed (3 passed, 0 failed, 0 ignored), and
+RED failed (0 passed, 1 failed; exit 101) at the unchanged literal
+`continuation before release: expected 1, actual 0`, after cleanup. Both traces
+contained only the test binary's initial exec, no child exec or Git command.
+The new assertions independently verify the service's emitted events instead
+of silently dropping them. Temporary directories still allocate unique keys;
+this is not a claim of zero filesystem activity or actual terminal redraw.
+
+Reproduce after `cargo test --locked --lib tui_delete_characterization` builds
+the binary: take its executable path from Cargo's output and run it under
+`strace -f -e trace=execve -o <outside-repo>/positive.trace` with
+`tui_delete_characterization --nocapture`, then under another trace with
+`tui_delete_responsiveness_red --ignored --nocapture` (expected exit 101).
+These traces are diagnostic evidence outside the worktree, not a new CI or
+platform dependency. The source correction is entirely in the cfg(test)
+submodule; production sources and the archived proposal remain unchanged.
 
 ## Risk
 

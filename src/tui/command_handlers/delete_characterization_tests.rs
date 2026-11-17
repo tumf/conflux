@@ -4,8 +4,9 @@
 //! and `DeleteWorktree` awaits the shared `WorktreeService::delete_worktree`
 //! inline. These tests pin that ordering down with deterministic reached/release
 //! gates on the cfg(test) stub backend: the real dispatcher, the real shared
-//! service (guards, two-phase observation, branch cleanup, events) and the real
-//! adapter feedback all run; only the backend phases are doubles.
+//! service (guards, two-phase observation, branch cleanup, event emission) and the
+//! real adapter feedback all run. Backend phases are doubles and the event sink
+//! records in memory; the production refresh sink must not observe a real repo.
 //!
 //! What a row proves: while a backend phase is held, the handler future is
 //! `Pending` and the code after the handler await — a *frame continuation*
@@ -29,7 +30,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
-use super::tests::AdapterHarness;
+use super::tests::{AdapterHarness, StubWorktreeBackend};
 use super::*;
 use crate::tui::types::DeleteIntent;
 
@@ -45,6 +46,36 @@ const WATCHDOG: Duration = Duration::from_secs(60);
 fn poll_once<F: Future + ?Sized>(future: Pin<&mut F>) -> Poll<F::Output> {
     let mut cx = Context::from_waker(Waker::noop());
     future.poll(&mut cx)
+}
+
+/// Record service events without the production sink's real-Git refresh.
+#[derive(Default)]
+struct RecordingDeleteEvents(std::sync::Mutex<Vec<WorktreeOperationEvent>>);
+
+#[async_trait::async_trait]
+impl WorktreeEventSink for RecordingDeleteEvents {
+    async fn emit(&self, event: WorktreeOperationEvent) {
+        self.0.lock().expect("recorded delete events").push(event);
+    }
+}
+
+impl RecordingDeleteEvents {
+    fn snapshot(&self) -> Vec<WorktreeOperationEvent> {
+        self.0.lock().expect("recorded delete events").clone()
+    }
+}
+
+fn assert_success_events(observed: &Observed, target: &HeldTarget) {
+    assert_eq!(
+        observed.events,
+        vec![
+            WorktreeOperationEvent::Deleted {
+                branch: target.branch.clone(),
+            },
+            WorktreeOperationEvent::Refreshed,
+        ],
+        "one ordered completion, with no live refresh observer"
+    );
 }
 
 /// Backend phase counters at one instant.
@@ -118,6 +149,8 @@ struct Observed {
     settled: Stages,
     /// Frame continuation count once the handler future has settled.
     continuation_after: usize,
+    /// Exactly the events emitted by this instance of the real shared service.
+    events: Vec<WorktreeOperationEvent>,
 }
 
 /// Drive the real dispatcher for one `DeleteWorktree` against a held phase.
@@ -144,8 +177,16 @@ async fn drive_held_delete(
         skip_teardown,
     ));
 
+    let events = Arc::new(RecordingDeleteEvents::default());
+    let service = Arc::new(WorktreeService::new(
+        Arc::new(StubWorktreeBackend),
+        events.clone(),
+        target._dir.path().to_path_buf(),
+    ));
     let (held, continuation_before_release) = {
         let mut ctx = harness.context(app);
+        // Replace only this command context, not the harness or production wiring.
+        ctx.worktree_service = &service;
         let state = harness.state.clone();
         let mut frame = std::pin::pin!(async {
             handle_tui_command(command, &mut ctx, &state)
@@ -166,6 +207,7 @@ async fn drive_held_delete(
         let held = Stages::read(&target.probe);
         let before = continuation.load(SeqCst);
 
+        assert!(events.snapshot().is_empty(), "no completion before release");
         // No AppState access here: the pinned handler still holds its borrow.
         target.release.notify_one();
         tokio::time::timeout(WATCHDOG, frame.as_mut())
@@ -179,6 +221,7 @@ async fn drive_held_delete(
         continuation_before_release,
         settled: Stages::read(&target.probe),
         continuation_after: continuation.load(SeqCst),
+        events: events.snapshot(),
     }
 }
 
@@ -205,6 +248,7 @@ async fn tui_delete_characterization_success_held_teardown() {
 
     let observed = drive_held_delete(&harness, &mut app, &target, false).await;
     println!("D1 {observed:?}");
+    assert_success_events(&observed, &target);
 
     assert_eq!(
         observed.held,
@@ -253,6 +297,10 @@ async fn tui_delete_characterization_failure_held_teardown() {
 
     let observed = drive_held_delete(&harness, &mut app, &target, false).await;
     println!("D2 {observed:?}");
+    assert!(
+        observed.events.is_empty(),
+        "failed teardown emits no completion"
+    );
 
     assert_eq!(
         observed.held,
@@ -311,6 +359,7 @@ async fn tui_delete_characterization_skip_teardown_held_removal() {
 
     let observed = drive_held_delete(&harness, &mut app, &target, true).await;
     println!("D3 {observed:?}");
+    assert_success_events(&observed, &target);
 
     assert_eq!(
         observed.held,
@@ -367,6 +416,7 @@ async fn tui_delete_responsiveness_red() {
 
     let observed = drive_held_delete(&harness, &mut app, &target, false).await;
     println!("RED {observed:?}");
+    assert_success_events(&observed, &target);
 
     // Cleanup is complete before the desired-order assertion runs.
     assert_eq!(observed.continuation_after, 1, "fixture: settled");
