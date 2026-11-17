@@ -2108,6 +2108,31 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn admitted_stale_failure_keeps_audit() {
+            let peer = Peer::start(Box::new(|_, _| {
+                Reply::Respond(
+                    409,
+                    record(
+                        COMMAND_ID,
+                        INSTANCE,
+                        CommandState::Failed,
+                        Some(ErrorCode::StaleRevision),
+                        Some("scripted admitted stale"),
+                    ),
+                )
+            }));
+            let (result, audit) = submit(&peer.connection(), SHORT_BOUND).await;
+            let captured = peer.finish().await;
+
+            let failure = result.expect_err("an admitted stale record is an error");
+            assert!(matches!(failure, SubmitFailure::Stale { current: None }));
+            assert_eq!(audit, start_audit());
+            assert_one_start_post(&captured);
+            assert!(readbacks(&captured).is_empty());
+            assert_failure_envelope(failure, Outcome::RevisionConflict, 12);
+        }
+
+        #[tokio::test]
         async fn admitted_typed_failure_keeps_audit() {
             let peer = Peer::start(Box::new(|_, _| {
                 Reply::Respond(
@@ -2195,6 +2220,7 @@ mod tests {
                 .collect();
             assert_eq!(keys.len(), MAX_REVISION_ATTEMPTS, "a fresh key per attempt");
             assert_eq!(observation_gets(&captured), 5 * MAX_REVISION_ATTEMPTS);
+            assert_eq!(envelope.detail, serde_json::json!({}));
         }
 
         #[tokio::test]
@@ -2219,9 +2245,19 @@ mod tests {
             let envelope = guarded(run(&peer.connection(), Action::Start, &[])).await;
             let captured = peer.finish().await;
 
+            assert_eq!(envelope.schema_version, 1);
+            assert!(!envelope.ok);
+            assert_eq!(envelope.instance_id.as_deref(), Some(INSTANCE));
             assert_eq!(envelope.outcome, Outcome::RevisionConflict);
             assert_eq!(envelope.exit_code(), 12);
-            assert_eq!(posts(&captured).len(), MAX_REVISION_ATTEMPTS);
+            let posts = posts(&captured);
+            assert_eq!(posts.len(), MAX_REVISION_ATTEMPTS);
+            let keys: std::collections::BTreeSet<_> = posts
+                .iter()
+                .map(|post| post.idempotency_key.clone())
+                .collect();
+            assert_eq!(keys.len(), MAX_REVISION_ATTEMPTS);
+            assert_eq!(observation_gets(&captured), 5 * MAX_REVISION_ATTEMPTS);
             // Each attempt's audit existed inside submit, but lifecycle builds a
             // new one per attempt and `revision_conflict` carries none: the
             // three admitted command IDs are absent from the final envelope.
@@ -2293,6 +2329,7 @@ mod tests {
                 "scripted-uds",
             ),
             ("pre_admission_stale_revision_has_no_audit", "scripted-uds"),
+            ("admitted_stale_failure_keeps_audit", "scripted-uds"),
             ("admitted_typed_failure_keeps_audit", "scripted-uds"),
             (
                 "untyped_post_body_is_command_failed_without_audit",
