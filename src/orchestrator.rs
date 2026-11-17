@@ -67,6 +67,10 @@ pub struct Orchestrator {
     /// change cannot silently move the completion evidence it was resolved
     /// against.
     captured_base_branch: Option<String>,
+    /// Test-only terminal report fixture moved into the service that
+    /// `run_parallel` constructs. Instance-owned; `None` in every constructor.
+    #[cfg(test)]
+    terminal_report_fixture: Option<crate::parallel_run_service::TerminalReportFixture>,
 }
 
 /// How explicit targets were resolved for a cumulative parallel run.
@@ -157,6 +161,8 @@ impl Orchestrator {
             lifecycle_sink: None,
             upstream_integration: None,
             captured_base_branch: None,
+            #[cfg(test)]
+            terminal_report_fixture: None,
         })
     }
 
@@ -240,6 +246,8 @@ impl Orchestrator {
             lifecycle_sink: None,
             upstream_integration: None,
             captured_base_branch: None,
+            #[cfg(test)]
+            terminal_report_fixture: None,
         })
     }
 
@@ -563,6 +571,10 @@ impl Orchestrator {
         if let Some(plan) = explicit_plan.clone() {
             service.set_explicit_target_plan(plan);
         }
+        #[cfg(test)]
+        if let Some(fixture) = self.terminal_report_fixture.take() {
+            service.install_terminal_report_fixture(fixture);
+        }
 
         // Check if Git is available for true parallel execution
         service.check_vcs_available().await?;
@@ -829,6 +841,9 @@ impl Orchestrator {
         Ok(())
     }
 }
+
+#[cfg(all(test, unix))]
+mod terminal_characterization_tests;
 
 #[cfg(test)]
 mod tests {

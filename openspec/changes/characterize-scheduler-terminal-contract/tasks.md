@@ -1,11 +1,11 @@
 ## Implementation Tasks
 
-- [ ] Add only the fixed cfg(test) instance-owned NotInstalled/Installed/Consumed fixture and the five named service tests exercising actual callback mapping/channel forwarding, one-use panic guard and exact typed error propagation for all four reports (verification: unit - src/parallel_run_service.rs; verification-id: terminal-characterization).
-- [ ] Wire the fixed cfg(test) fixture into actual private Orchestrator::run_parallel and add the eight named cfg(unix) cases for each report, fatal result skips hook, strict and tolerated hook failure, and unconfigured hook without altering normal runtime (verification: unit - src/orchestrator.rs; verification-id: terminal-characterization).
-- [ ] Add docs/development/scheduler-terminal-characterization.md with the Linux gate output exactly 13 passed/0 failed/0 ignored (zero-match exit0 rejected), exact executed matrix, caller inventory, current loss and hook projection, source-derived CLI success/exit caveats, preserved contracts and el1a E4/R4/P8 compatibility boundary (verification: unit - cargo test --locked --lib scheduler_terminal_characterization -- --test-threads=1; verification-id: terminal-characterization).
-- [ ] Preserve existing parallel_finish_hook and report predicate tests and run the bounded declared regressions (verification: unit - src/orchestrator.rs; verification-id: finish-regression).
-- [ ] Preserve SchedulerRunReport::is_incomplete semantics (verification: unit - src/tui/orchestrator.rs; verification-id: report-regression).
-- [ ] Keep all additive test code formatted (verification: unit - src/orchestrator.rs and src/parallel_run_service.rs formatted with cargo fmt --all -- --check; verification-id: terminal-format).
+- [x] Add only the fixed cfg(test) instance-owned NotInstalled/Installed/Consumed fixture and the five named service tests exercising actual callback mapping/channel forwarding, one-use panic guard and exact typed error propagation for all four reports (verification: unit - src/parallel_run_service.rs; verification-id: terminal-characterization).
+- [x] Wire the fixed cfg(test) fixture into actual private Orchestrator::run_parallel and add the eight named cfg(unix) cases for each report, fatal result skips hook, strict and tolerated hook failure, and unconfigured hook without altering normal runtime (verification: unit - src/orchestrator.rs; verification-id: terminal-characterization).
+- [x] Add docs/development/scheduler-terminal-characterization.md with the Linux gate output exactly 13 passed/0 failed/0 ignored (zero-match exit0 rejected), exact executed matrix, caller inventory, current loss and hook projection, source-derived CLI success/exit caveats, preserved contracts and el1a E4/R4/P8 compatibility boundary (verification: unit - cargo test --locked --lib scheduler_terminal_characterization -- --test-threads=1; verification-id: terminal-characterization).
+- [x] Preserve existing parallel_finish_hook and report predicate tests and run the bounded declared regressions (verification: unit - src/orchestrator.rs; verification-id: finish-regression).
+- [x] Preserve SchedulerRunReport::is_incomplete semantics (verification: unit - src/tui/orchestrator.rs; verification-id: report-regression).
+- [x] Keep all additive test code formatted (verification: unit - src/orchestrator.rs and src/parallel_run_service.rs formatted with cargo fmt --all -- --check; verification-id: terminal-format).
 
 ## Final Validation
 
