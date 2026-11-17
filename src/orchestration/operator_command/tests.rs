@@ -3605,5 +3605,441 @@ fn force_stop_change_never_reaches_process_wide_force_stop() {
     );
 }
 
+// ============================================================================
+// Requeue / retry / settled-stop characterization (design rows 8-9)
+//
+// CURRENT BEHAVIOR UNDER CHARACTERIZATION, mapped in
+// `docs/development/requeue-retry-characterization.md`. Every assertion goes
+// through the real service and the existing recording ports. The one real
+// `DynamicQueue` case uses a cooperative local tokio task; no AI, OS process,
+// or shared owner is involved, so none of this certifies process-group
+// quiescence.
+// ============================================================================
+
+const RRC_ALPHA: &str = "alpha";
+const RRC_SIBLING: &str = "sibling";
+
+/// Event-seeded terminal Error plus retained reducer evidence.
+async fn rrc_seed_error_with_history(state: &Arc<RwLock<OrchestratorState>>, change_id: &str) {
+    let mut guard = state.write().await;
+    guard.apply_execution_event(&ExecutionEvent::ProcessingStarted(change_id.to_string()));
+    guard.apply_execution_event(&ExecutionEvent::ApplyFailed {
+        change_id: change_id.to_string(),
+        error: "apply failed".to_string(),
+    });
+    guard.increment_apply_count(change_id);
+    guard.increment_apply_count(change_id);
+    guard.record_apply_iteration_limit(change_id, 2, 2);
+    guard.record_error_and_check_circuit_breaker(
+        change_id,
+        "apply failed",
+        crate::error_history::CircuitBreakerConfig {
+            enabled: true,
+            threshold: 3,
+        },
+    );
+    // Synthetic auxiliary seed: stall membership on a terminal row.
+    guard.mark_stalled(change_id.to_string());
+}
+
+/// Reducer evidence the service paths may retain or consume.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RrcRetained {
+    display_status: String,
+    apply_count: u32,
+    iteration_limit: Option<(u32, u32)>,
+    has_error_history: bool,
+    stalled: bool,
+}
+
+async fn rrc_retained(state: &Arc<RwLock<OrchestratorState>>, change_id: &str) -> RrcRetained {
+    let guard = state.read().await;
+    RrcRetained {
+        display_status: guard.display_status(change_id).to_string(),
+        apply_count: guard.apply_count(change_id),
+        iteration_limit: guard
+            .apply_iteration_limit(change_id)
+            .map(|record| (record.attempts, record.max)),
+        has_error_history: guard.last_error(change_id).is_some(),
+        stalled: guard.stalled_change_ids().contains(change_id),
+    }
+}
+
+impl Fixture {
+    fn rrc_port_calls(&self) -> (Vec<String>, Vec<String>, usize, Vec<String>) {
+        (
+            self.queue.added.lock().expect("added").clone(),
+            self.queue.removed.lock().expect("removed").clone(),
+            *self.queue.notified.lock().expect("notified"),
+            self.queue.cancellations.lock().expect("cancels").clone(),
+        )
+    }
+}
+
+/// Row 8: a mark on terminal Error changes only marks.
+#[tokio::test]
+async fn requeue_retry_characterization_row8_mark_on_error_changes_only_marks() {
+    let fixture = fixture(&[RRC_ALPHA, RRC_SIBLING]);
+    rrc_seed_error_with_history(&fixture.state, RRC_ALPHA).await;
+    rrc_seed_error_with_history(&fixture.state, RRC_SIBLING).await;
+    let alpha_before = rrc_retained(&fixture.state, RRC_ALPHA).await;
+    let sibling_before = rrc_retained(&fixture.state, RRC_SIBLING).await;
+    let snapshot_before = fixture.snapshot(RRC_ALPHA).await;
+
+    let outcome = fixture
+        .service
+        .set_execution_mark(RRC_ALPHA, true)
+        .await
+        .expect("a terminal-error row is markable");
+
+    assert_eq!(
+        outcome,
+        OperatorOutcome::MarkSet {
+            change_id: RRC_ALPHA.to_string(),
+            marked: true,
+        }
+    );
+    assert_eq!(
+        fixture.snapshot(RRC_ALPHA).await,
+        MutationSnapshot {
+            marks: vec![RRC_ALPHA.to_string()],
+            ..snapshot_before
+        },
+        "only the mark set moves: no reducer, queue, hook, notification, or retry edge"
+    );
+    assert_eq!(
+        fixture.rrc_port_calls(),
+        (Vec::new(), Vec::new(), 0, Vec::new()),
+        "a mark makes zero queue-port calls"
+    );
+    assert_eq!(
+        rrc_retained(&fixture.state, RRC_ALPHA).await,
+        alpha_before,
+        "the retained iteration-limit diagnostic is not consumed by a mark"
+    );
+    assert_eq!(
+        rrc_retained(&fixture.state, RRC_SIBLING).await,
+        sibling_before
+    );
+    assert!(!fixture.marks.is_marked(RRC_SIBLING));
+}
+
+/// Row 8: accepted terminal-error retry publishes exactly one edge; a repeat
+/// after the error is consumed publishes none.
+#[tokio::test]
+async fn requeue_retry_characterization_row8_accepted_retry_publishes_one_edge() {
+    let fixture = fixture(&[RRC_ALPHA, RRC_SIBLING]);
+    rrc_seed_error_with_history(&fixture.state, RRC_ALPHA).await;
+    rrc_seed_error_with_history(&fixture.state, RRC_SIBLING).await;
+    let sibling_before = rrc_retained(&fixture.state, RRC_SIBLING).await;
+    assert_eq!(
+        rrc_retained(&fixture.state, RRC_ALPHA)
+            .await
+            .iteration_limit,
+        Some((2, 2))
+    );
+
+    let plan = fixture
+        .service
+        .retry_change(RRC_ALPHA)
+        .await
+        .expect("terminal Error is retryable");
+
+    assert_eq!(plan.change_ids, vec![RRC_ALPHA.to_string()]);
+    assert_eq!(plan.routes, vec![RetryRoute::TerminalError]);
+    assert!(plan.explicit_retry);
+    assert_eq!(
+        fixture.queue.explicit_retry_edges(),
+        vec![(RRC_ALPHA.to_string(), RetryEdgeAuthority::TerminalError)],
+        "exactly one TerminalError explicit-retry edge"
+    );
+    assert!(fixture.marks.is_marked(RRC_ALPHA));
+    assert!(
+        fixture.hooks.adds().is_empty() && fixture.hooks.removes().is_empty(),
+        "the retry route runs no ordinary queue-add hook"
+    );
+    assert_eq!(
+        fixture.rrc_port_calls(),
+        (Vec::new(), Vec::new(), 0, Vec::new()),
+        "retry_change makes no dynamic-queue add, removal, wake, or cancellation"
+    );
+    assert_eq!(
+        rrc_retained(&fixture.state, RRC_ALPHA).await,
+        RrcRetained {
+            display_status: "queued".to_string(),
+            apply_count: 0,
+            iteration_limit: None,
+            has_error_history: false,
+            stalled: false,
+        },
+        "the accepted route consumes the retained diagnostic and history"
+    );
+
+    let repeated = fixture.service.retry_change(RRC_ALPHA).await;
+    assert_eq!(
+        repeated,
+        Err(OperatorCommandError::RetryUnsupported {
+            change_id: RRC_ALPHA.to_string(),
+            display_status: "queued".to_string(),
+        })
+    );
+    assert_eq!(
+        fixture.queue.explicit_retry_edges().len(),
+        1,
+        "no second retry edge after the error was consumed"
+    );
+    assert_eq!(
+        rrc_retained(&fixture.state, RRC_SIBLING).await,
+        sibling_before
+    );
+    assert!(!fixture.marks.is_marked(RRC_SIBLING));
+}
+
+/// Row 8: retry of a final outcome is refused with no effects.
+#[tokio::test]
+async fn requeue_retry_characterization_row8_refused_final_target_has_no_effects() {
+    let fixture = fixture(&[RRC_ALPHA]);
+    fixture
+        .state
+        .write()
+        .await
+        .apply_execution_event(&ExecutionEvent::MergeCompleted {
+            change_id: RRC_ALPHA.to_string(),
+            revision: "rev".to_string(),
+        });
+    let snapshot_before = fixture.snapshot(RRC_ALPHA).await;
+    assert_eq!(snapshot_before.display_status, "merged");
+
+    let refused = fixture.service.retry_change(RRC_ALPHA).await;
+
+    assert_eq!(
+        refused,
+        Err(OperatorCommandError::RetryUnsupported {
+            change_id: RRC_ALPHA.to_string(),
+            display_status: "merged".to_string(),
+        })
+    );
+    assert_eq!(fixture.snapshot(RRC_ALPHA).await, snapshot_before);
+    assert_eq!(
+        fixture.rrc_port_calls(),
+        (Vec::new(), Vec::new(), 0, Vec::new())
+    );
+}
+
+/// Row 9: with a real DynamicQueue and a cooperative tokio worker, the dequeue
+/// commits only after the worker acknowledges cancellation by unregistering.
+#[tokio::test]
+async fn requeue_retry_characterization_row9_dequeue_commits_after_acknowledgement() {
+    let state = shared_state(&[RRC_ALPHA, RRC_SIBLING]);
+    let queue = DynamicQueue::new();
+    let marks = Arc::new(ExecutionMarkStore::new());
+    // Generous safeguard only; ordering is proven by the barrier below.
+    let service = OperatorCommandService::new(
+        state.clone(),
+        Arc::new(queue.clone()),
+        Arc::new(RecordingHooks::default()),
+        marks.clone(),
+    )
+    .with_cancellation_timeout(Duration::from_secs(30));
+    {
+        let mut guard = state.write().await;
+        guard.apply_execution_event(&ExecutionEvent::ApplyStarted {
+            change_id: RRC_ALPHA.to_string(),
+            command: "apply".to_string(),
+        });
+    }
+    service
+        .set_execution_mark(RRC_ALPHA, true)
+        .await
+        .expect("mark the active change");
+    service
+        .set_execution_mark(RRC_SIBLING, true)
+        .await
+        .expect("mark the sibling");
+
+    let token = CancellationToken::new();
+    queue
+        .register_kill_token(RRC_ALPHA.to_string(), token.clone())
+        .await;
+    let (observed_tx, observed_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let worker_queue = queue.clone();
+    let worker = tokio::spawn(async move {
+        token.cancelled().await;
+        observed_tx.send(()).expect("test is listening");
+        release_rx.await.expect("test releases the worker");
+        worker_queue.unregister_kill_token(RRC_ALPHA).await;
+    });
+
+    let driver = async {
+        observed_rx.await.expect("worker observed cancellation");
+        // Cancellation reached the worker, but it has not acknowledged yet.
+        assert_eq!(state.read().await.display_status(RRC_ALPHA), "applying");
+        assert!(
+            marks.is_marked(RRC_ALPHA),
+            "mark unchanged before acknowledgement"
+        );
+        release_tx.send(()).expect("worker is waiting");
+    };
+    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(service.stop_and_dequeue(RRC_ALPHA), driver)
+    })
+    .await
+    .expect("safeguard: the handshake completes");
+    worker.await.expect("worker joined");
+
+    assert_eq!(
+        outcome.expect("confirmed termination commits the dequeue"),
+        OperatorOutcome::Dequeued {
+            change_id: RRC_ALPHA.to_string(),
+            settlement: StopSettlement {
+                cancelled_phase: ExecutionPhase::Apply,
+                last_completed_phase: None,
+                apply_commit_present: None,
+                apply_commit_oid: None,
+            },
+        }
+    );
+    let guard = state.read().await;
+    assert_eq!(guard.display_status(RRC_ALPHA), "not queued");
+    assert!(guard.change_runtime(RRC_ALPHA).expect("alpha").dequeued);
+    drop(guard);
+    assert!(!marks.is_marked(RRC_ALPHA), "dequeue revokes the mark");
+    assert!(marks.is_marked(RRC_SIBLING), "unrelated mark preserved");
+    assert!(
+        queue.drain_explicit_retries().await.is_empty(),
+        "stop-and-dequeue publishes no retry edge"
+    );
+}
+
+/// Row 9: missing handle, cancellation failure, and timeout commit no dequeue.
+#[tokio::test(start_paused = true)]
+async fn requeue_retry_characterization_row9_failed_cancellation_commits_no_dequeue() {
+    let cases = [
+        (
+            "missing handle",
+            CancellationBehavior::NoHandle,
+            OperatorCommandError::MissingCancellationHandle {
+                change_id: RRC_ALPHA.to_string(),
+            },
+        ),
+        (
+            "cancellation failure",
+            CancellationBehavior::Fails("cancel channel closed".to_string()),
+            OperatorCommandError::CancellationFailed {
+                change_id: RRC_ALPHA.to_string(),
+                message: "cancel channel closed".to_string(),
+            },
+        ),
+        (
+            "timeout",
+            CancellationBehavior::NeverTerminates,
+            // Paused clock: the 50 ms bound elapses without wall-clock waiting.
+            OperatorCommandError::TerminationTimeout {
+                change_id: RRC_ALPHA.to_string(),
+                waited: Duration::from_millis(50),
+            },
+        ),
+    ];
+    for (label, behavior, expected) in cases {
+        let fixture = fixture_with_cancellation(&[RRC_ALPHA], behavior);
+        fixture
+            .state
+            .write()
+            .await
+            .apply_execution_event(&ExecutionEvent::ApplyStarted {
+                change_id: RRC_ALPHA.to_string(),
+                command: "apply".to_string(),
+            });
+        fixture
+            .service
+            .set_execution_mark(RRC_ALPHA, true)
+            .await
+            .expect("mark");
+        let before = fixture.snapshot(RRC_ALPHA).await;
+
+        let error = fixture
+            .service
+            .stop_and_dequeue(RRC_ALPHA)
+            .await
+            .expect_err(label);
+
+        assert_eq!(error, expected, "{label}");
+        assert_eq!(
+            fixture.snapshot(RRC_ALPHA).await,
+            before,
+            "{label}: no commit"
+        );
+        assert_eq!(
+            fixture.state.read().await.display_status(RRC_ALPHA),
+            "applying",
+            "{label}"
+        );
+        assert!(fixture.marks.is_marked(RRC_ALPHA), "{label}: mark retained");
+        assert!(fixture.queue.explicit_retries().is_empty(), "{label}");
+    }
+}
+
+/// Row 9: stop_and_dequeue on an event-seeded Error with no cancellation
+/// handle treats the idle row as already terminated and applies DequeueChange
+/// directly, removing terminal Error while retaining diagnostics.
+///
+/// Frontend admission of this path is uncharacterized here; nothing is
+/// inferred about its public reachability.
+#[tokio::test]
+async fn requeue_retry_characterization_row9_stop_and_dequeue_clears_event_seeded_error() {
+    let fixture =
+        fixture_with_cancellation(&[RRC_ALPHA, RRC_SIBLING], CancellationBehavior::NoHandle);
+    rrc_seed_error_with_history(&fixture.state, RRC_ALPHA).await;
+    rrc_seed_error_with_history(&fixture.state, RRC_SIBLING).await;
+    fixture
+        .service
+        .set_execution_mark(RRC_ALPHA, true)
+        .await
+        .expect("mark");
+    let alpha_before = rrc_retained(&fixture.state, RRC_ALPHA).await;
+    let sibling_before = rrc_retained(&fixture.state, RRC_SIBLING).await;
+    assert_eq!(alpha_before.display_status, "error");
+
+    let outcome = fixture
+        .service
+        .stop_and_dequeue(RRC_ALPHA)
+        .await
+        .expect("a non-active row needs no handle");
+
+    assert!(
+        matches!(outcome, OperatorOutcome::Dequeued { ref change_id, .. } if change_id == RRC_ALPHA),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        rrc_retained(&fixture.state, RRC_ALPHA).await,
+        RrcRetained {
+            display_status: "not queued".to_string(),
+            ..alpha_before
+        },
+        "terminal Error is removed while count, diagnostic, history, and stall survive"
+    );
+    {
+        let guard = fixture.state.read().await;
+        let rt = guard.change_runtime(RRC_ALPHA).expect("alpha");
+        assert!(matches!(
+            rt.terminal,
+            crate::orchestration::state::TerminalState::None
+        ));
+        assert!(rt.dequeued);
+        assert!(!guard.is_ordinary_queue_eligible(RRC_ALPHA));
+    }
+    assert!(!fixture.marks.is_marked(RRC_ALPHA), "mark cleared");
+    assert_eq!(
+        fixture.queue.cancellations.lock().expect("cancels").clone(),
+        vec![RRC_ALPHA.to_string()]
+    );
+    assert!(fixture.queue.explicit_retries().is_empty(), "no retry edge");
+    assert_eq!(
+        rrc_retained(&fixture.state, RRC_SIBLING).await,
+        sibling_before
+    );
+}
+
 /// Candidate proposal refresh through the shared service.
 mod refresh;
