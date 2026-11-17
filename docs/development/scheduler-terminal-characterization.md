@@ -92,7 +92,11 @@ production code.
   immediately after configuring that service and before
   `check_vcs_available`. There is no early return in the orchestrator.
 
-Test fixtures use an owned `TempDir` as repository root / workspace base,
+Service-boundary tests use an owned `TempDir` as repository root and workspace
+base. Orchestrator-boundary tests use the process's current directory as the
+service repository root (the unchanged `Orchestrator::run_parallel` behavior);
+only their workspace base and replacement `HookRunner` are anchored at an owned
+`TempDir`. Both sets use
 `apply_command = "xkna-fixture-apply-must-not-run"`,
 `archive_command = "xkna-fixture-archive-must-not-run"`, and
 `config.hooks = None`. The orchestrator tests replace `HookRunner` with one
