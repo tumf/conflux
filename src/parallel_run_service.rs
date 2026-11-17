@@ -67,6 +67,122 @@ pub struct ParallelRunService {
     /// same request shared run control records through the scheduler port. A
     /// service no owner bound one to builds an executor that observes none.
     graceful_stop: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Test-only, instance-owned terminal report fixture.
+    ///
+    /// Never global or thread-local: only the service instance a test installed
+    /// it on observes it. See [`TerminalReportFixtureState`].
+    #[cfg(test)]
+    terminal_report_fixture: std::sync::Mutex<TerminalReportFixtureState>,
+}
+
+/// Test-only typed scheduler outcome injected at the order-based boundary.
+///
+/// Owns the typed result (including an owned error, never cloned or
+/// downgraded), a finite event batch forwarded through the real event sender,
+/// and an invocation counter. It is single-use and has no default report.
+#[cfg(test)]
+pub(crate) struct TerminalReportFixture {
+    result: Result<SchedulerRunReport>,
+    events: Vec<ParallelEvent>,
+    invocations: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[cfg(test)]
+impl TerminalReportFixture {
+    /// Bound on injected events: strictly below the callback channel capacity
+    /// (100) so sending can never wait on a consumer.
+    const MAX_EVENTS: usize = 16;
+
+    pub(crate) fn new(
+        result: Result<SchedulerRunReport>,
+        events: Vec<ParallelEvent>,
+        invocations: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Self {
+        assert!(
+            events.len() <= Self::MAX_EVENTS,
+            "terminal report fixture event batch must stay finite and below channel capacity"
+        );
+        Self {
+            result,
+            events,
+            invocations,
+        }
+    }
+
+    async fn deliver(self, event_tx: &mpsc::Sender<ParallelEvent>) -> Result<SchedulerRunReport> {
+        self.invocations
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        for event in self.events {
+            let _ = event_tx.send(event).await;
+        }
+        self.result
+    }
+}
+
+/// Explicit fixture lifecycle. `Consumed` fails closed: it never falls back
+/// into the real Git/scheduler path.
+#[cfg(test)]
+pub(crate) enum TerminalReportFixtureState {
+    NotInstalled,
+    Installed(TerminalReportFixture),
+    Consumed,
+}
+
+#[cfg(test)]
+const TERMINAL_REPORT_FIXTURE_CONSUMED: &str = "terminal report fixture already consumed";
+
+#[cfg(test)]
+impl ParallelRunService {
+    /// Install a fixture on this instance. Accepted only from `NotInstalled`.
+    pub(crate) fn install_terminal_report_fixture(&self, fixture: TerminalReportFixture) {
+        let mut guard = self
+            .terminal_report_fixture
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !matches!(*guard, TerminalReportFixtureState::NotInstalled) {
+            drop(guard);
+            panic!("terminal report fixture may only be installed once per service instance");
+        }
+        *guard = TerminalReportFixtureState::Installed(fixture);
+    }
+
+    /// `true` when installed, `false` when not installed; panics when consumed.
+    fn terminal_report_fixture_installed(&self) -> bool {
+        let guard = self
+            .terminal_report_fixture
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let state = match &*guard {
+            TerminalReportFixtureState::NotInstalled => Some(false),
+            TerminalReportFixtureState::Installed(_) => Some(true),
+            TerminalReportFixtureState::Consumed => None,
+        };
+        drop(guard);
+        match state {
+            Some(installed) => installed,
+            None => panic!("{}", TERMINAL_REPORT_FIXTURE_CONSUMED),
+        }
+    }
+
+    /// Take the fixture once, marking the state `Consumed` before returning so
+    /// the guard is released before any await.
+    fn take_terminal_report_fixture(&self) -> Option<TerminalReportFixture> {
+        let mut guard = self
+            .terminal_report_fixture
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match std::mem::replace(&mut *guard, TerminalReportFixtureState::Consumed) {
+            TerminalReportFixtureState::NotInstalled => {
+                *guard = TerminalReportFixtureState::NotInstalled;
+                None
+            }
+            TerminalReportFixtureState::Installed(fixture) => Some(fixture),
+            TerminalReportFixtureState::Consumed => {
+                drop(guard);
+                panic!("{}", TERMINAL_REPORT_FIXTURE_CONSUMED);
+            }
+        }
+    }
 }
 
 impl ParallelRunService {
@@ -97,6 +213,10 @@ impl ParallelRunService {
             upstream_integration: None,
             explicit_target_plan: None,
             graceful_stop: None,
+            #[cfg(test)]
+            terminal_report_fixture: std::sync::Mutex::new(
+                TerminalReportFixtureState::NotInstalled,
+            ),
         }
     }
 
@@ -130,6 +250,10 @@ impl ParallelRunService {
             upstream_integration: None,
             explicit_target_plan: None,
             graceful_stop: None,
+            #[cfg(test)]
+            terminal_report_fixture: std::sync::Mutex::new(
+                TerminalReportFixtureState::NotInstalled,
+            ),
         }
     }
 
@@ -221,6 +345,10 @@ impl ParallelRunService {
     /// Startup already refuses an unusable workspace; this is the executor's own
     /// guard so a programmatic caller cannot bypass it.
     pub async fn check_vcs_available(&self) -> Result<()> {
+        #[cfg(test)]
+        if self.terminal_report_fixture_installed() {
+            return Ok(());
+        }
         if !crate::cli::check_git_workspace_usable() {
             return Err(crate::error::OrchestratorError::GitCommand(
                 "Git repository not available for worktree execution".to_string(),
@@ -315,6 +443,13 @@ impl ParallelRunService {
         event_tx: &mpsc::Sender<ParallelEvent>,
         allow_empty_when_resolve_wait: bool,
     ) -> Result<Option<Vec<Change>>> {
+        // Test-only: an explicitly installed fixture bypasses Git for this
+        // instance alone; a consumed one fails closed.
+        #[cfg(test)]
+        if self.terminal_report_fixture_installed() {
+            return Ok(Some(changes));
+        }
+
         let (changes, skipped) = self.filter_committed_changes(changes).await?;
 
         // Send warning event BEFORE any state update to maintain event order
@@ -510,6 +645,13 @@ impl ParallelRunService {
         changes: Vec<Change>,
         event_tx: mpsc::Sender<ParallelEvent>,
     ) -> Result<SchedulerRunReport> {
+        // Test-only: replace the scheduler/analysis body with the installed
+        // fixture's typed result. Callers' result mapping and forwarding stay real.
+        #[cfg(test)]
+        if let Some(fixture) = self.take_terminal_report_fixture() {
+            return fixture.deliver(&event_tx).await;
+        }
+
         // Prepare changes using the common helper (sends warning event if needed).
         // Preserve caller-provided reducer state: manual TUI retry startup records
         // ResolveWait/RejectWait in the reducer before constructing the executor, and
@@ -924,6 +1066,9 @@ pub(crate) async fn filter_committed_changes_at(
     skipped.sort();
     Ok((committed, skipped))
 }
+
+#[cfg(test)]
+mod terminal_characterization_tests;
 
 #[cfg(test)]
 mod tests {
