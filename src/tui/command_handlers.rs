@@ -38,6 +38,10 @@ mod convergence_tests;
 #[cfg(test)]
 mod mark_settlement_tests;
 
+/// Inline TUI delete suspension, characterized against gated backend phases.
+#[cfg(test)]
+mod delete_characterization_tests;
+
 /// Candidate proposal refresh: the TUI adapter submits the shared intent.
 #[cfg(all(test, feature = "web-monitoring"))]
 mod proposal_refresh_tests;
@@ -73,6 +77,70 @@ struct DeleteWorktreeTestState {
     has_commits_ahead: crate::worktree_ops::service::SafetyFact,
     /// What `remove_worktree()` replays.
     removal: DeleteWorktreeTestOutcome,
+    /// Optional reached/release gate the delete characterization tests hold a
+    /// backend phase on. `None` for every other test, which keeps the stub's
+    /// teardown and removal exactly as immediate as they always were.
+    gate: Option<DeleteWorktreeTestGate>,
+}
+
+/// Which backend deletion phase a [`DeleteWorktreeTestGate`] holds.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeleteGateStage {
+    /// `teardown()` reports reached and waits for release.
+    Teardown,
+    /// `remove_worktree()` reports reached and waits for release, with the
+    /// target still observable until it is released.
+    Removal,
+}
+
+/// Ordering facts a gated stub backend records for one path.
+///
+/// Counters rather than timestamps: the characterization asserts *order*
+/// (entered, held, released, completed), never elapsed time.
+#[cfg(test)]
+#[derive(Debug, Default)]
+struct DeleteGateProbe {
+    reached: std::sync::atomic::AtomicBool,
+    teardown_entered: std::sync::atomic::AtomicUsize,
+    teardown_completed: std::sync::atomic::AtomicUsize,
+    removal_entered: std::sync::atomic::AtomicUsize,
+    removal_completed: std::sync::atomic::AtomicUsize,
+}
+
+/// Deterministic reached/release gate on one stub deletion phase.
+///
+/// Cloned out of [`DELETE_WORKTREE_TEST_OUTCOMES`] under its lock, and the
+/// guard is dropped before the release is awaited, so no `std::sync` guard is
+/// ever held across a suspension point.
+#[cfg(test)]
+#[derive(Clone, Debug)]
+struct DeleteWorktreeTestGate {
+    stage: DeleteGateStage,
+    probe: Arc<DeleteGateProbe>,
+    release: Arc<tokio::sync::Notify>,
+    /// What `teardown()` returns once released (or immediately, when the gate
+    /// holds removal instead).
+    teardown: DeleteWorktreeTestOutcome,
+}
+
+#[cfg(test)]
+fn set_delete_worktree_test_gate(path: PathBuf, gate: DeleteWorktreeTestGate) {
+    DELETE_WORKTREE_TEST_OUTCOMES
+        .lock()
+        .expect("delete worktree test outcomes lock")
+        .entry(path)
+        .or_insert_with(delete_worktree_test_state)
+        .gate = Some(gate);
+}
+
+#[cfg(test)]
+fn delete_worktree_test_gate(path: &Path) -> Option<DeleteWorktreeTestGate> {
+    DELETE_WORKTREE_TEST_OUTCOMES
+        .lock()
+        .expect("delete worktree test outcomes lock")
+        .get(path)
+        .and_then(|state| state.gate.clone())
 }
 
 /// Branches whose deletion fails, keyed by branch name.
@@ -120,6 +188,7 @@ fn delete_worktree_test_state() -> DeleteWorktreeTestState {
         dirty: crate::worktree_ops::service::DirtyState::Clean,
         has_commits_ahead: crate::worktree_ops::service::SafetyFact::No,
         removal: DeleteWorktreeTestOutcome::Success,
+        gate: None,
     }
 }
 
@@ -986,6 +1055,7 @@ mod tests {
     use crate::tui::types::WorktreeInfo;
     use crate::tui::types::{AppExecutionMode, StopMode};
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::Ordering::SeqCst;
     use tokio::sync::RwLock;
     use tokio_util::sync::CancellationToken;
 
@@ -1050,17 +1120,49 @@ mod tests {
             Ok(())
         }
 
-        async fn teardown(&self, _path: &Path) -> WorktreeOpResult<()> {
-            Ok(())
+        async fn teardown(&self, path: &Path) -> WorktreeOpResult<()> {
+            // Ungated paths keep the stub's original immediate success.
+            let Some(gate) = delete_worktree_test_gate(path) else {
+                return Ok(());
+            };
+            gate.probe.teardown_entered.fetch_add(1, SeqCst);
+            if gate.stage == DeleteGateStage::Teardown {
+                gate.probe.reached.store(true, SeqCst);
+                gate.release.notified().await;
+            }
+            gate.probe.teardown_completed.fetch_add(1, SeqCst);
+            match gate.teardown {
+                DeleteWorktreeTestOutcome::Success => Ok(()),
+                DeleteWorktreeTestOutcome::Failure(message) => {
+                    Err(WorktreeOpError::Internal(format!(
+                        "stubbed teardown failure for {}: {}",
+                        path.display(),
+                        message
+                    )))
+                }
+            }
         }
 
         async fn remove_worktree(&self, path: &Path) -> WorktreeOpResult<()> {
+            // A removal gate holds *before* the entry is retired, so the target
+            // stays observable for as long as the phase is held.
+            let gate = delete_worktree_test_gate(path);
+            if let Some(gate) = &gate {
+                gate.probe.removal_entered.fetch_add(1, SeqCst);
+                if gate.stage == DeleteGateStage::Removal {
+                    gate.probe.reached.store(true, SeqCst);
+                    gate.release.notified().await;
+                }
+            }
             let removal = DELETE_WORKTREE_TEST_OUTCOMES
                 .lock()
                 .expect("delete worktree test outcomes lock")
                 .remove(path)
                 .map(|state| state.removal)
                 .unwrap_or(DeleteWorktreeTestOutcome::Success);
+            if let Some(gate) = &gate {
+                gate.probe.removal_completed.fetch_add(1, SeqCst);
+            }
             match removal {
                 DeleteWorktreeTestOutcome::Success => Ok(()),
                 DeleteWorktreeTestOutcome::Failure(message) => Err(WorktreeOpError::Internal(
