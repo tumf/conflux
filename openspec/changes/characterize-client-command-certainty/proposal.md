@@ -12,7 +12,7 @@ verifications:
     phase: pre-integration
     owner: conflux-acceptance
     trigger: candidate-acceptance
-    automation: src/client/control.rs
+    automation: src/client/control.rs + src/client/envelope.rs + src/client/mcp.rs (cfg(test), includes documentation matrix membership; prose manually reviewed)
     evidence: cargo test --locked --lib client_command_certainty
     rerun: cargo test --locked --lib client_command_certainty
     prerequisites: []
