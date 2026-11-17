@@ -1379,4 +1379,980 @@ mod tests {
             2
         );
     }
+
+    /// Characterization of the existing submit/settle certainty contract.
+    ///
+    /// Every test here drives the real [`Connection`] HTTP exchange and the real
+    /// [`submit_and_settle_within`] (or the real [`run`] caller) against a
+    /// bounded, scripted Unix-socket peer, and pins what the client does *today*.
+    /// Nothing here changes, retries, or repairs a production path: these are
+    /// characterization tests, so they pass against current behavior and fail
+    /// on an extra POST, a dropped audit entry, a different outcome or exit, or
+    /// a moved identity. `docs/client-command-certainty.md` is the matrix they
+    /// back, and the last test checks that the document names each of them.
+    ///
+    /// The peer is no owner. It serves exactly the bytes a test scripts, so a
+    /// pass here is evidence about the client's handling of those bytes and
+    /// nothing about a real owner's behavior.
+    mod client_command_certainty {
+        use super::*;
+        use crate::client::session::{connection_for_test, observation_for_test};
+        use crate::web::remote_control_api::dto::ApiError;
+        use std::collections::BTreeMap;
+        use std::path::PathBuf;
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{UnixListener, UnixStream};
+
+        /// The incarnation `observation_for_test` publishes.
+        const INSTANCE: &str = "i-test";
+        /// A different incarnation answering on the same socket.
+        const OTHER_INSTANCE: &str = "i-replacement";
+        /// The command record the scripted peer admits.
+        const COMMAND_ID: &str = "c0ffee00000000000000000000000001";
+        const COMMANDS: &str = "/api/v2/commands";
+        /// Explicit settlement bound for deadline cases: several
+        /// `SETTLEMENT_POLL` gaps, so the deadline is reached only after real
+        /// Running readbacks. Never the production 60-second bound.
+        const SHORT_BOUND: Duration = Duration::from_millis(150);
+        /// Generous hang guard; no assertion depends on it.
+        const HANG_GUARD: Duration = Duration::from_secs(30);
+
+        #[derive(Debug, Clone)]
+        struct Captured {
+            method: String,
+            path: String,
+            body: String,
+        }
+
+        enum Reply {
+            Respond(u16, String),
+            /// Read the complete request, then close without answering.
+            Drop,
+        }
+
+        /// `(request, earlier requests with the same method and path) -> reply`.
+        type Script = Box<dyn Fn(&Captured, usize) -> Reply + Send + Sync>;
+
+        /// A bounded scripted peer that owns its listener task and socket root.
+        struct Peer {
+            root: Option<tempfile::TempDir>,
+            socket: PathBuf,
+            captured: Arc<Mutex<Vec<Captured>>>,
+            shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+            task: Option<tokio::task::JoinHandle<()>>,
+        }
+
+        impl Peer {
+            fn start(script: Script) -> Self {
+                let root = tempfile::Builder::new()
+                    .prefix("cflx-cert-")
+                    .tempdir()
+                    .expect("a private socket root");
+                let socket = root.path().join("owner.sock");
+                let listener = UnixListener::bind(&socket).expect("bind the scripted socket");
+                let captured = Arc::new(Mutex::new(Vec::new()));
+                let log = Arc::clone(&captured);
+                let (shutdown, mut stop) = tokio::sync::oneshot::channel::<()>();
+                let task = tokio::spawn(async move {
+                    loop {
+                        tokio::select! {
+                            _ = &mut stop => break,
+                            accepted = listener.accept() => {
+                                let Ok((mut stream, _)) = accepted else { break };
+                                let Some(request) = read_request(&mut stream).await else {
+                                    continue;
+                                };
+                                let prior = {
+                                    let mut log = log.lock().unwrap();
+                                    let prior = log
+                                        .iter()
+                                        .filter(|seen: &&Captured| {
+                                            seen.method == request.method
+                                                && seen.path == request.path
+                                        })
+                                        .count();
+                                    log.push(request.clone());
+                                    prior
+                                };
+                                match script(&request, prior) {
+                                    Reply::Respond(status, body) => {
+                                        let raw = format!(
+                                            "HTTP/1.1 {status} Scripted\r\nContent-Type: \
+                                             application/json\r\nContent-Length: {}\r\n\
+                                             Connection: close\r\n\r\n{body}",
+                                            body.len()
+                                        );
+                                        let _ = stream.write_all(raw.as_bytes()).await;
+                                        let _ = stream.shutdown().await;
+                                    }
+                                    Reply::Drop => drop(stream),
+                                }
+                            }
+                        }
+                    }
+                });
+                Self {
+                    root: Some(root),
+                    socket,
+                    captured,
+                    shutdown: Some(shutdown),
+                    task: Some(task),
+                }
+            }
+
+            fn connection(&self) -> Connection {
+                connection_for_test(self.socket.clone())
+            }
+
+            /// Stop and join the listener task, remove the socket root, and
+            /// return every request the peer observed, in order.
+            async fn finish(mut self) -> Vec<Captured> {
+                if let Some(shutdown) = self.shutdown.take() {
+                    let _ = shutdown.send(());
+                }
+                if let Some(task) = self.task.take() {
+                    task.await.expect("the scripted peer task joins cleanly");
+                }
+                let root = self.root.take().expect("the root is owned until finish");
+                let path = root.path().to_path_buf();
+                drop(root);
+                assert!(!path.exists(), "the socket root must be removed");
+                self.captured.lock().unwrap().clone()
+            }
+        }
+
+        impl Drop for Peer {
+            /// A panicking test still retires its listener; the `TempDir`
+            /// removes the socket root on its own drop.
+            fn drop(&mut self) {
+                if let Some(task) = self.task.take() {
+                    task.abort();
+                }
+            }
+        }
+
+        /// Read one complete HTTP/1.1 request: headers, then `Content-Length`
+        /// body bytes. Bounded so a broken client cannot grow the peer.
+        async fn read_request(stream: &mut UnixStream) -> Option<Captured> {
+            const LIMIT: usize = 1024 * 1024;
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let head_end = loop {
+                if let Some(at) = raw.windows(4).position(|w: &[u8]| w == b"\r\n\r\n") {
+                    break at;
+                }
+                let read = stream.read(&mut chunk).await.ok()?;
+                if read == 0 || raw.len() + read > LIMIT {
+                    return None;
+                }
+                raw.extend_from_slice(&chunk[..read]);
+            };
+            let head = String::from_utf8(raw[..head_end].to_vec()).ok()?;
+            let mut lines = head.split("\r\n");
+            let mut request_line = lines.next()?.split(' ');
+            let method = request_line.next()?.to_string();
+            let path = request_line.next()?.to_string();
+            let length = lines
+                .filter_map(|line| line.split_once(':'))
+                .find(|(name, _)| name.trim().eq_ignore_ascii_case("content-length"))
+                .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            let mut body = raw[head_end + 4..].to_vec();
+            while body.len() < length {
+                let read = stream.read(&mut chunk).await.ok()?;
+                if read == 0 || body.len() + read > LIMIT {
+                    return None;
+                }
+                body.extend_from_slice(&chunk[..read]);
+            }
+            Some(Captured {
+                method,
+                path,
+                body: String::from_utf8(body).ok()?,
+            })
+        }
+
+        async fn guarded<T>(future: impl std::future::Future<Output = T>) -> T {
+            tokio::time::timeout(HANG_GUARD, future)
+                .await
+                .expect("characterization must not hang")
+        }
+
+        fn record(
+            command_id: &str,
+            instance: &str,
+            state: CommandState,
+            error_code: Option<ErrorCode>,
+            detail: Option<&str>,
+        ) -> String {
+            serde_json::to_string(&CommandRecord {
+                command_id: command_id.to_string(),
+                instance_id: instance.to_string(),
+                command_type: "start".to_string(),
+                state,
+                expected_revision: 1,
+                result_revision: matches!(state, CommandState::Succeeded | CommandState::NoOp)
+                    .then_some(2),
+                correlation_id: "corr-scripted".to_string(),
+                idempotency_key: "key-scripted".to_string(),
+                created_at: "2026-11-17T00:00:00Z".to_string(),
+                completed_at: None,
+                detail: detail.map(str::to_string),
+                error_code,
+                result: None,
+            })
+            .unwrap()
+        }
+
+        fn running(instance: &str) -> String {
+            record(COMMAND_ID, instance, CommandState::Running, None, None)
+        }
+
+        fn api_error(code: ErrorCode, revision: Option<u64>) -> String {
+            let mut error = ApiError::new(code, "scripted refusal", "corr-scripted");
+            error.current_revision = revision;
+            serde_json::to_string(&error).unwrap()
+        }
+
+        /// The one audit entry a `start` submission writes once admitted.
+        fn start_audit() -> Vec<serde_json::Value> {
+            vec![serde_json::json!({"command": "start", "command_id": COMMAND_ID})]
+        }
+
+        /// Submit `start` through the real settlement path.
+        async fn submit(
+            connection: &Connection,
+            bound: Duration,
+        ) -> (Result<CommandRecord, SubmitFailure>, Vec<serde_json::Value>) {
+            let mut audit = Vec::new();
+            let result = guarded(submit_and_settle_within(
+                connection,
+                CommandSpec::Start,
+                "start",
+                None,
+                1,
+                INSTANCE,
+                &mut audit,
+                bound,
+            ))
+            .await;
+            (result, audit)
+        }
+
+        fn posts(captured: &[Captured]) -> Vec<CommandRequest> {
+            captured
+                .iter()
+                .filter(|request| request.method == "POST")
+                .map(|request| {
+                    assert_eq!(request.path, COMMANDS);
+                    serde_json::from_str(&request.body).expect("a typed command request")
+                })
+                .collect()
+        }
+
+        fn readbacks(captured: &[Captured]) -> Vec<&Captured> {
+            captured
+                .iter()
+                .filter(|request| request.method == "GET" && request.path.starts_with(COMMANDS))
+                .collect()
+        }
+
+        /// Exactly one captured POST, carrying the submitted `start` intent.
+        fn assert_one_start_post(captured: &[Captured]) {
+            let posts = posts(captured);
+            assert_eq!(
+                posts.len(),
+                1,
+                "one POST per submit invocation: {captured:?}"
+            );
+            assert_eq!(posts[0].command, CommandSpec::Start);
+            assert_eq!(posts[0].expected_revision, 1);
+            assert!(posts[0].idempotency_key.starts_with("cflx-client-"));
+        }
+
+        /// Pin the library mapping of one failure: schema, `ok`, outcome, and
+        /// `ResultEnvelope::exit_code()` — the library table, not a measured
+        /// process exit.
+        fn assert_failure_envelope(failure: SubmitFailure, outcome: Outcome, exit: i32) {
+            let envelope = failure.into_envelope(Operation::ControlStart, Some(INSTANCE.into()));
+            assert_eq!(envelope.schema_version, 1);
+            assert!(!envelope.ok);
+            assert_eq!(envelope.outcome, outcome);
+            assert_eq!(envelope.exit_code(), exit);
+        }
+
+        // ── 1. Terminal success controls ──────────────────────────────────
+
+        #[tokio::test]
+        async fn succeeded_record_settles_with_exact_identity_and_one_post() {
+            let peer = Peer::start(Box::new(|_, _| {
+                Reply::Respond(
+                    200,
+                    record(COMMAND_ID, INSTANCE, CommandState::Succeeded, None, None),
+                )
+            }));
+            let (result, audit) = submit(&peer.connection(), SHORT_BOUND).await;
+            let captured = peer.finish().await;
+
+            let record = result.expect("a succeeded record settles");
+            assert_eq!(record.command_id, COMMAND_ID);
+            assert_eq!(record.instance_id, INSTANCE);
+            assert_eq!(record.state, CommandState::Succeeded);
+            assert_eq!(audit, start_audit());
+            assert_one_start_post(&captured);
+            assert!(
+                readbacks(&captured).is_empty(),
+                "a settled record needs no readback"
+            );
+        }
+
+        #[tokio::test]
+        async fn noop_record_settles_with_exact_identity_and_one_post() {
+            let peer = Peer::start(Box::new(|_, _| {
+                Reply::Respond(
+                    200,
+                    record(COMMAND_ID, INSTANCE, CommandState::NoOp, None, None),
+                )
+            }));
+            let (result, audit) = submit(&peer.connection(), SHORT_BOUND).await;
+            let captured = peer.finish().await;
+
+            let record = result.expect("a no-op record settles");
+            assert_eq!(record.command_id, COMMAND_ID);
+            assert_eq!(record.instance_id, INSTANCE);
+            assert_eq!(record.state, CommandState::NoOp);
+            assert_eq!(audit, start_audit());
+            assert_one_start_post(&captured);
+            assert!(readbacks(&captured).is_empty());
+        }
+
+        // ── 2. Settled generic failure versus Running deadline ────────────
+
+        #[tokio::test]
+        async fn settled_generic_failure_is_command_failed_with_audit() {
+            let peer = Peer::start(Box::new(|request, _| match request.method.as_str() {
+                "POST" => Reply::Respond(202, running(INSTANCE)),
+                _ => Reply::Respond(
+                    200,
+                    record(
+                        COMMAND_ID,
+                        INSTANCE,
+                        CommandState::Failed,
+                        Some(ErrorCode::InternalError),
+                        Some("scripted settled failure"),
+                    ),
+                ),
+            }));
+            let (result, audit) = submit(&peer.connection(), SHORT_BOUND).await;
+            let captured = peer.finish().await;
+
+            let failure = result.expect_err("a settled failure is an error");
+            let SubmitFailure::Failed(message) = &failure else {
+                panic!("settled generic failure is Failed today: {failure:?}");
+            };
+            assert_eq!(message, "scripted settled failure (internal_error)");
+            assert_eq!(audit, start_audit());
+            assert_one_start_post(&captured);
+            assert_eq!(readbacks(&captured).len(), 1);
+            assert_failure_envelope(failure, Outcome::CommandFailed, 14);
+        }
+
+        #[tokio::test]
+        async fn running_deadline_is_command_failed_with_command_id_and_no_second_post() {
+            const _: () = assert!(SHORT_BOUND.as_millis() > SETTLEMENT_POLL.as_millis());
+            let peer = Peer::start(Box::new(|request, _| match request.method.as_str() {
+                "POST" => Reply::Respond(202, running(INSTANCE)),
+                _ => Reply::Respond(200, running(INSTANCE)),
+            }));
+            let (result, audit) = submit(&peer.connection(), SHORT_BOUND).await;
+            let captured = peer.finish().await;
+
+            let failure = result.expect_err("a still-running command reaches the deadline");
+            let SubmitFailure::Failed(message) = &failure else {
+                panic!("the Running deadline is Failed today: {failure:?}");
+            };
+            assert!(message.contains(COMMAND_ID), "{message}");
+            assert!(message.contains("effect is unknown"), "{message}");
+            assert!(
+                message.contains("no second command was submitted"),
+                "{message}"
+            );
+            assert_eq!(audit, start_audit());
+            assert_one_start_post(&captured);
+            let gets = readbacks(&captured);
+            assert!(
+                !gets.is_empty(),
+                "the deadline must follow real Running polling"
+            );
+            for get in gets {
+                assert_eq!(get.path, format!("{COMMANDS}/{COMMAND_ID}"));
+            }
+            // Indistinguishable from a settled failure by outcome and exit.
+            assert_failure_envelope(failure, Outcome::CommandFailed, 14);
+        }
+
+        // ── 3. Unusable readback and readback transport loss ──────────────
+
+        #[tokio::test]
+        async fn readback_404_is_command_failed_with_admitted_audit() {
+            let peer = Peer::start(Box::new(|request, _| match request.method.as_str() {
+                "POST" => Reply::Respond(202, running(INSTANCE)),
+                _ => Reply::Respond(404, api_error(ErrorCode::NotFound, None)),
+            }));
+            let (result, audit) = submit(&peer.connection(), SHORT_BOUND).await;
+            let captured = peer.finish().await;
+
+            let failure = result.expect_err("an unreadable record is an error");
+            let SubmitFailure::Failed(message) = &failure else {
+                panic!("a 404 readback is Failed today: {failure:?}");
+            };
+            assert_eq!(message, "scripted refusal (not_found)");
+            assert_eq!(audit, start_audit(), "the admitted audit is retained");
+            assert_one_start_post(&captured);
+            let gets = readbacks(&captured);
+            assert_eq!(gets.len(), 1);
+            assert_eq!(gets[0].path, format!("{COMMANDS}/{COMMAND_ID}"));
+            assert_failure_envelope(failure, Outcome::CommandFailed, 14);
+        }
+
+        #[tokio::test]
+        async fn readback_malformed_json_is_command_failed_with_admitted_audit() {
+            let peer = Peer::start(Box::new(|request, _| match request.method.as_str() {
+                "POST" => Reply::Respond(202, running(INSTANCE)),
+                _ => Reply::Respond(200, "{not json".to_string()),
+            }));
+            let (result, audit) = submit(&peer.connection(), SHORT_BOUND).await;
+            let captured = peer.finish().await;
+
+            let failure = result.expect_err("a malformed record is an error");
+            let SubmitFailure::Failed(message) = &failure else {
+                panic!("a malformed readback is Failed today: {failure:?}");
+            };
+            assert!(
+                message.starts_with("the command record was not usable"),
+                "{message}"
+            );
+            assert_eq!(audit, start_audit());
+            assert_one_start_post(&captured);
+            assert_eq!(readbacks(&captured).len(), 1);
+            assert_failure_envelope(failure, Outcome::CommandFailed, 14);
+        }
+
+        #[tokio::test]
+        async fn readback_transport_loss_is_transport_error_with_admitted_audit() {
+            let peer = Peer::start(Box::new(|request, _| match request.method.as_str() {
+                "POST" => Reply::Respond(202, running(INSTANCE)),
+                _ => Reply::Drop,
+            }));
+            let (result, audit) = submit(&peer.connection(), SHORT_BOUND).await;
+            let captured = peer.finish().await;
+
+            let failure = result.expect_err("a lost readback is an error");
+            assert!(
+                matches!(failure, SubmitFailure::Transport(_)),
+                "a lost readback is Transport today: {failure:?}"
+            );
+            assert_eq!(audit, start_audit(), "the admitted audit is retained");
+            assert_one_start_post(&captured);
+            assert_eq!(readbacks(&captured).len(), 1);
+            assert_failure_envelope(failure, Outcome::TransportError, 21);
+        }
+
+        // ── 4. POST transport ambiguity, and no peer at all ───────────────
+
+        #[tokio::test]
+        async fn post_dropped_after_full_request_is_transport_error_without_audit() {
+            let peer = Peer::start(Box::new(|_, _| Reply::Drop));
+            let (result, audit) = submit(&peer.connection(), SHORT_BOUND).await;
+            let captured = peer.finish().await;
+
+            let failure = result.expect_err("an unanswered POST is an error");
+            assert!(
+                matches!(failure, SubmitFailure::Transport(_)),
+                "an unanswered POST is Transport today: {failure:?}"
+            );
+            // The peer read the whole request, so the command may exist; the
+            // client holds no record, no command ID, and no audit to prove it.
+            assert!(audit.is_empty());
+            assert_one_start_post(&captured);
+            assert_eq!(captured.len(), 1, "no automatic resend and no readback");
+            assert_failure_envelope(failure, Outcome::TransportError, 21);
+        }
+
+        #[tokio::test]
+        async fn absent_socket_is_transport_error_with_no_peer_observed_request() {
+            let root = tempfile::Builder::new()
+                .prefix("cflx-cert-")
+                .tempdir()
+                .unwrap();
+            let connection = connection_for_test(root.path().join("absent.sock"));
+            let (result, audit) = submit(&connection, SHORT_BOUND).await;
+
+            let failure = result.expect_err("no listener is an error");
+            let SubmitFailure::Transport(message) = &failure else {
+                panic!("an absent socket inside submit is Transport today: {failure:?}");
+            };
+            assert!(
+                message.contains("no Conflux owner is listening"),
+                "{message}"
+            );
+            assert!(audit.is_empty());
+            // Inside submission this is TransportError, not OwnerNotRunning.
+            assert_failure_envelope(failure, Outcome::TransportError, 21);
+        }
+
+        // ── 5. Owner replacement ──────────────────────────────────────────
+
+        #[tokio::test]
+        async fn owner_replacement_in_initial_record_is_restarted_with_audit() {
+            let peer = Peer::start(Box::new(|_, _| {
+                Reply::Respond(202, running(OTHER_INSTANCE))
+            }));
+            let (result, audit) = submit(&peer.connection(), SHORT_BOUND).await;
+            let captured = peer.finish().await;
+
+            let failure = result.expect_err("another incarnation is an error");
+            let SubmitFailure::Restarted(observed) = &failure else {
+                panic!("an initial foreign record is Restarted today: {failure:?}");
+            };
+            assert_eq!(observed, OTHER_INSTANCE);
+            assert_eq!(
+                audit,
+                start_audit(),
+                "the known command ID stays in the audit"
+            );
+            assert_one_start_post(&captured);
+            assert!(readbacks(&captured).is_empty());
+            assert_failure_envelope(failure, Outcome::OwnerRestarted, 8);
+        }
+
+        #[tokio::test]
+        async fn owner_replacement_on_readback_is_restarted_with_audit() {
+            let peer = Peer::start(Box::new(|request, _| match request.method.as_str() {
+                "POST" => Reply::Respond(202, running(INSTANCE)),
+                _ => Reply::Respond(200, running(OTHER_INSTANCE)),
+            }));
+            let (result, audit) = submit(&peer.connection(), SHORT_BOUND).await;
+            let captured = peer.finish().await;
+
+            let failure = result.expect_err("another incarnation is an error");
+            let SubmitFailure::Restarted(observed) = &failure else {
+                panic!("a foreign readback is Restarted today: {failure:?}");
+            };
+            assert_eq!(observed, OTHER_INSTANCE);
+            assert_eq!(audit, start_audit());
+            assert_one_start_post(&captured);
+            assert_eq!(readbacks(&captured).len(), 1);
+            assert_failure_envelope(failure, Outcome::OwnerRestarted, 8);
+        }
+
+        /// Serve the five observation resources from `observation_for_test`,
+        /// and delegate `POST /api/v2/commands` to `post`.
+        fn owner_script(
+            changes: Vec<crate::web::remote_control_api::dto::ChangeResource>,
+            post: impl Fn(usize) -> Reply + Send + Sync + 'static,
+        ) -> Script {
+            let observation = observation_for_test(changes);
+            let mut resources = BTreeMap::new();
+            resources.insert(
+                "/api/v2/capabilities",
+                serde_json::to_string(&observation.capabilities).unwrap(),
+            );
+            resources.insert(
+                "/api/v2/instance",
+                serde_json::to_string(&observation.instance).unwrap(),
+            );
+            resources.insert(
+                "/api/v2/execution-contract",
+                serde_json::to_string(&observation.contract).unwrap(),
+            );
+            resources.insert(
+                "/api/v2/execution-status",
+                serde_json::to_string(&observation.execution).unwrap(),
+            );
+            resources.insert(
+                "/api/v2/state",
+                serde_json::to_string(&observation.state).unwrap(),
+            );
+            Box::new(move |request, prior| {
+                if request.method == "POST" && request.path == COMMANDS {
+                    return post(prior);
+                }
+                match resources.get(request.path.as_str()) {
+                    Some(body) if request.method == "GET" => Reply::Respond(200, body.clone()),
+                    _ => Reply::Respond(404, api_error(ErrorCode::NotFound, None)),
+                }
+            })
+        }
+
+        fn observation_gets(captured: &[Captured]) -> usize {
+            captured
+                .iter()
+                .filter(|request| request.method == "GET" && !request.path.starts_with(COMMANDS))
+                .count()
+        }
+
+        #[tokio::test]
+        async fn lifecycle_caller_reports_initial_record_restart_with_expected_instance() {
+            let peer = Peer::start(owner_script(Vec::new(), |_| {
+                Reply::Respond(202, running(OTHER_INSTANCE))
+            }));
+            let envelope = guarded(run(&peer.connection(), Action::Start, &[])).await;
+            let captured = peer.finish().await;
+
+            assert_eq!(envelope.schema_version, 1);
+            assert!(!envelope.ok);
+            assert_eq!(envelope.operation, Operation::ControlStart);
+            assert_eq!(envelope.outcome, Outcome::OwnerRestarted);
+            assert_eq!(envelope.exit_code(), 8);
+            // Lifecycle places the *expected* incarnation in `instance_id` and
+            // the observed one only in the message.
+            assert_eq!(envelope.instance_id.as_deref(), Some(INSTANCE));
+            let message = envelope.message.as_deref().unwrap();
+            assert!(message.contains(OTHER_INSTANCE), "{message}");
+            assert_eq!(
+                envelope.detail,
+                serde_json::json!({"action": "start", "commands_submitted": start_audit()})
+            );
+            assert!(envelope.detail.get("observed_instance_id").is_none());
+            assert_one_start_post(&captured);
+            assert_eq!(observation_gets(&captured), 5, "one complete observation");
+            assert!(readbacks(&captured).is_empty());
+        }
+
+        #[tokio::test]
+        async fn mark_caller_reports_initial_record_restart_with_observed_instance() {
+            let peer = Peer::start(owner_script(
+                vec![change("alpha", "not queued", false)],
+                |_| Reply::Respond(202, running(OTHER_INSTANCE)),
+            ));
+            let envelope = guarded(run(
+                &peer.connection(),
+                Action::Mark,
+                &["alpha".to_string()],
+            ))
+            .await;
+            let captured = peer.finish().await;
+
+            assert_eq!(envelope.schema_version, 1);
+            assert!(!envelope.ok);
+            assert_eq!(envelope.operation, Operation::ControlMark);
+            assert_eq!(envelope.outcome, Outcome::OwnerRestarted);
+            assert_eq!(envelope.exit_code(), 8);
+            // Marks place the *observed* incarnation in `instance_id` and both
+            // in detail — the asymmetry with lifecycle is current behavior.
+            assert_eq!(envelope.instance_id.as_deref(), Some(OTHER_INSTANCE));
+            assert_eq!(envelope.detail["expected_instance_id"], INSTANCE);
+            assert_eq!(envelope.detail["observed_instance_id"], OTHER_INSTANCE);
+            assert_eq!(envelope.detail["stopped_at"], "alpha");
+            assert_eq!(
+                envelope.detail["commands_submitted"],
+                serde_json::json!([{
+                    "command": "set_execution_mark",
+                    "command_id": COMMAND_ID,
+                    "change_id": "alpha",
+                }])
+            );
+            let posts = posts(&captured);
+            assert_eq!(posts.len(), 1);
+            assert_eq!(
+                posts[0].command,
+                CommandSpec::SetExecutionMark {
+                    change_id: "alpha".to_string(),
+                    marked: true,
+                }
+            );
+            assert_eq!(observation_gets(&captured), 5);
+            assert!(readbacks(&captured).is_empty());
+        }
+
+        // ── 6. Pre-admission rejection versus admitted failure ────────────
+
+        #[tokio::test]
+        async fn pre_admission_target_ineligible_has_no_audit() {
+            let peer = Peer::start(Box::new(|_, _| {
+                Reply::Respond(409, api_error(ErrorCode::TargetIneligible, None))
+            }));
+            let (result, audit) = submit(&peer.connection(), SHORT_BOUND).await;
+            let captured = peer.finish().await;
+
+            let failure = result.expect_err("a typed refusal is an error");
+            assert!(
+                matches!(failure, SubmitFailure::Ineligible(_)),
+                "{failure:?}"
+            );
+            assert!(audit.is_empty(), "no record, so no audit");
+            assert_one_start_post(&captured);
+            assert!(readbacks(&captured).is_empty());
+            assert_failure_envelope(failure, Outcome::TargetIneligible, 10);
+        }
+
+        #[tokio::test]
+        async fn pre_admission_stale_revision_has_no_audit() {
+            let peer = Peer::start(Box::new(|_, _| {
+                Reply::Respond(409, api_error(ErrorCode::StaleRevision, Some(7)))
+            }));
+            let (result, audit) = submit(&peer.connection(), SHORT_BOUND).await;
+            let captured = peer.finish().await;
+
+            let failure = result.expect_err("a stale revision is an error");
+            assert!(
+                matches!(failure, SubmitFailure::Stale { current: Some(7) }),
+                "{failure:?}"
+            );
+            assert!(audit.is_empty());
+            assert_one_start_post(&captured);
+            assert_failure_envelope(failure, Outcome::RevisionConflict, 12);
+        }
+
+        #[tokio::test]
+        async fn admitted_typed_failure_keeps_audit() {
+            let peer = Peer::start(Box::new(|_, _| {
+                Reply::Respond(
+                    409,
+                    record(
+                        COMMAND_ID,
+                        INSTANCE,
+                        CommandState::Failed,
+                        Some(ErrorCode::TargetIneligible),
+                        Some("scripted admitted refusal"),
+                    ),
+                )
+            }));
+            let (result, audit) = submit(&peer.connection(), SHORT_BOUND).await;
+            let captured = peer.finish().await;
+
+            let failure = result.expect_err("an admitted typed failure is an error");
+            let SubmitFailure::Ineligible(message) = &failure else {
+                panic!("an admitted target_ineligible is Ineligible today: {failure:?}");
+            };
+            assert_eq!(message, "scripted admitted refusal");
+            // Same outcome as the pre-admission refusal; only the audit differs.
+            assert_eq!(audit, start_audit());
+            assert_one_start_post(&captured);
+            assert_failure_envelope(failure, Outcome::TargetIneligible, 10);
+        }
+
+        #[tokio::test]
+        async fn untyped_post_body_is_command_failed_without_audit() {
+            let peer = Peer::start(Box::new(|_, _| {
+                Reply::Respond(500, "<html>scripted</html>".to_string())
+            }));
+            let (result, audit) = submit(&peer.connection(), SHORT_BOUND).await;
+            let captured = peer.finish().await;
+
+            let failure = result.expect_err("an untyped body is an error");
+            let SubmitFailure::Failed(message) = &failure else {
+                panic!("an untyped body is Failed today: {failure:?}");
+            };
+            assert_eq!(
+                message,
+                "the owner refused the command without a typed error"
+            );
+            assert!(audit.is_empty());
+            assert_one_start_post(&captured);
+            assert_failure_envelope(failure, Outcome::CommandFailed, 14);
+        }
+
+        #[tokio::test]
+        async fn unmapped_typed_post_error_is_command_failed_without_audit() {
+            let peer = Peer::start(Box::new(|_, _| {
+                Reply::Respond(400, api_error(ErrorCode::ValidationFailed, None))
+            }));
+            let (result, audit) = submit(&peer.connection(), SHORT_BOUND).await;
+            let captured = peer.finish().await;
+
+            let failure = result.expect_err("an unmapped typed error is an error");
+            let SubmitFailure::Failed(message) = &failure else {
+                panic!("an unmapped code is Failed today: {failure:?}");
+            };
+            assert_eq!(message, "scripted refusal (validation_failed)");
+            assert!(audit.is_empty());
+            assert_one_start_post(&captured);
+            assert_failure_envelope(failure, Outcome::CommandFailed, 14);
+        }
+
+        #[tokio::test]
+        async fn lifecycle_pre_admission_stale_exhaustion_posts_three_distinct_keys() {
+            let peer = Peer::start(owner_script(Vec::new(), |_| {
+                Reply::Respond(409, api_error(ErrorCode::StaleRevision, Some(9)))
+            }));
+            let envelope = guarded(run(&peer.connection(), Action::Start, &[])).await;
+            let captured = peer.finish().await;
+
+            assert_eq!(envelope.schema_version, 1);
+            assert!(!envelope.ok);
+            assert_eq!(envelope.outcome, Outcome::RevisionConflict);
+            assert_eq!(envelope.exit_code(), 12);
+            assert_eq!(envelope.instance_id.as_deref(), Some(INSTANCE));
+            let posts = posts(&captured);
+            assert_eq!(posts.len(), MAX_REVISION_ATTEMPTS);
+            let keys: std::collections::BTreeSet<_> = posts
+                .iter()
+                .map(|post| post.idempotency_key.clone())
+                .collect();
+            assert_eq!(keys.len(), MAX_REVISION_ATTEMPTS, "a fresh key per attempt");
+            assert_eq!(observation_gets(&captured), 5 * MAX_REVISION_ATTEMPTS);
+        }
+
+        #[tokio::test]
+        async fn lifecycle_admitted_stale_exhaustion_loses_per_attempt_audit() {
+            let ids = [
+                "c0ffee000000000000000000000000a1",
+                "c0ffee000000000000000000000000a2",
+                "c0ffee000000000000000000000000a3",
+            ];
+            let peer = Peer::start(owner_script(Vec::new(), move |attempt| {
+                Reply::Respond(
+                    409,
+                    record(
+                        ids[attempt.min(2)],
+                        INSTANCE,
+                        CommandState::Failed,
+                        Some(ErrorCode::StaleRevision),
+                        Some("scripted admitted stale"),
+                    ),
+                )
+            }));
+            let envelope = guarded(run(&peer.connection(), Action::Start, &[])).await;
+            let captured = peer.finish().await;
+
+            assert_eq!(envelope.outcome, Outcome::RevisionConflict);
+            assert_eq!(envelope.exit_code(), 12);
+            assert_eq!(posts(&captured).len(), MAX_REVISION_ATTEMPTS);
+            // Each attempt's audit existed inside submit, but lifecycle builds a
+            // new one per attempt and `revision_conflict` carries none: the
+            // three admitted command IDs are absent from the final envelope.
+            assert_eq!(envelope.detail, serde_json::json!({}));
+            let rendered = envelope.to_json_line();
+            for id in ids {
+                assert!(!rendered.contains(id), "{id} is lost today: {rendered}");
+            }
+        }
+
+        // ── 8. The contract document names every case ─────────────────────
+
+        /// Every characterization test this change adds, with its evidence tier.
+        const MATRIX: &[(&str, &str)] = &[
+            (
+                "succeeded_record_settles_with_exact_identity_and_one_post",
+                "scripted-uds",
+            ),
+            (
+                "noop_record_settles_with_exact_identity_and_one_post",
+                "scripted-uds",
+            ),
+            (
+                "settled_generic_failure_is_command_failed_with_audit",
+                "scripted-uds",
+            ),
+            (
+                "running_deadline_is_command_failed_with_command_id_and_no_second_post",
+                "scripted-uds",
+            ),
+            (
+                "readback_404_is_command_failed_with_admitted_audit",
+                "scripted-uds",
+            ),
+            (
+                "readback_malformed_json_is_command_failed_with_admitted_audit",
+                "scripted-uds",
+            ),
+            (
+                "readback_transport_loss_is_transport_error_with_admitted_audit",
+                "scripted-uds",
+            ),
+            (
+                "post_dropped_after_full_request_is_transport_error_without_audit",
+                "scripted-uds",
+            ),
+            (
+                "absent_socket_is_transport_error_with_no_peer_observed_request",
+                "scripted-uds",
+            ),
+            (
+                "owner_replacement_in_initial_record_is_restarted_with_audit",
+                "scripted-uds",
+            ),
+            (
+                "owner_replacement_on_readback_is_restarted_with_audit",
+                "scripted-uds",
+            ),
+            (
+                "lifecycle_caller_reports_initial_record_restart_with_expected_instance",
+                "scripted-uds-caller",
+            ),
+            (
+                "mark_caller_reports_initial_record_restart_with_observed_instance",
+                "scripted-uds-caller",
+            ),
+            (
+                "pre_admission_target_ineligible_has_no_audit",
+                "scripted-uds",
+            ),
+            ("pre_admission_stale_revision_has_no_audit", "scripted-uds"),
+            ("admitted_typed_failure_keeps_audit", "scripted-uds"),
+            (
+                "untyped_post_body_is_command_failed_without_audit",
+                "scripted-uds",
+            ),
+            (
+                "unmapped_typed_post_error_is_command_failed_without_audit",
+                "scripted-uds",
+            ),
+            (
+                "lifecycle_pre_admission_stale_exhaustion_posts_three_distinct_keys",
+                "scripted-uds-caller",
+            ),
+            (
+                "lifecycle_admitted_stale_exhaustion_loses_per_attempt_audit",
+                "scripted-uds-caller",
+            ),
+            (
+                "certainty_outcomes_keep_schema_ok_and_library_exit",
+                "pure-envelope",
+            ),
+            ("no_result_unknown_outcome_exists", "pure-envelope"),
+            (
+                "certainty_envelopes_convert_with_exact_structured_content",
+                "mcp-fake-host",
+            ),
+        ];
+
+        /// Membership only: each matrix row names one expected test with its
+        /// tier, exactly once, and no row names anything else. Whether a row's
+        /// prose matches the code is a manual review, not proven here.
+        #[test]
+        fn matrix_document_lists_every_characterization_test_with_its_tier() {
+            let document = include_str!("../../docs/client-command-certainty.md");
+            let mut rows: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for line in document.lines() {
+                let cells: Vec<&str> = line.split('|').map(str::trim).collect();
+                // `| `test_id` | `tier` | ...`
+                if cells.len() < 4 || !cells[1].starts_with('`') {
+                    continue;
+                }
+                let id = cells[1].trim_matches('`').to_string();
+                let tier = cells[2].trim_matches('`').to_string();
+                rows.entry(id).or_default().push(tier);
+            }
+            let expected: BTreeMap<&str, &str> = MATRIX.iter().copied().collect();
+            assert_eq!(expected.len(), MATRIX.len(), "matrix IDs are unique");
+            for (id, tier) in MATRIX {
+                let tiers = rows
+                    .get(*id)
+                    .unwrap_or_else(|| panic!("the document has no matrix row for {id}"));
+                assert_eq!(tiers.len(), 1, "{id} must appear in exactly one row");
+                assert_eq!(tiers[0], *tier, "{id} evidence tier");
+            }
+            for id in rows.keys() {
+                assert!(
+                    expected.contains_key(id.as_str()),
+                    "matrix row {id} names no expected characterization test"
+                );
+            }
+        }
+    }
 }

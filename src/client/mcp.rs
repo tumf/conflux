@@ -1473,4 +1473,82 @@ mod tests {
             );
         }
     }
+
+    /// MCP conversion of the envelopes the certainty matrix reaches.
+    ///
+    /// Fixture-only conversion evidence through the real protocol dispatch and
+    /// `FakeHost`; nothing here reaches an owner, so it is not MCP-to-owner
+    /// execution evidence.
+    mod client_command_certainty {
+        use super::*;
+
+        fn fixtures() -> Vec<ResultEnvelope> {
+            let audit = serde_json::json!([{"command": "start", "command_id": "c-1"}]);
+            vec![
+                // Success control.
+                ResultEnvelope::new(Operation::ControlStart, Outcome::Accepted)
+                    .with_instance(Some("i-test".to_string()))
+                    .with_detail(serde_json::json!({"action": "start", "commands_submitted": audit})),
+                // Running deadline / settled failure / unusable readback.
+                ResultEnvelope::new(Operation::ControlStart, Outcome::CommandFailed)
+                    .with_instance(Some("i-test".to_string()))
+                    .with_message("command 'c-1' was still running after 60s; its effect is unknown")
+                    .with_detail(serde_json::json!({"action": "start", "commands_submitted": audit})),
+                // Transport loss with no admitted record.
+                ResultEnvelope::new(Operation::ControlStart, Outcome::TransportError)
+                    .with_instance(Some("i-test".to_string()))
+                    .with_detail(serde_json::json!({"action": "start", "commands_submitted": []})),
+                // Lifecycle restart: expected instance, observed only in message.
+                ResultEnvelope::new(Operation::ControlStart, Outcome::OwnerRestarted)
+                    .with_instance(Some("i-test".to_string()))
+                    .with_message("the command record belongs to owner incarnation 'i-replacement'")
+                    .with_detail(serde_json::json!({"action": "start", "commands_submitted": audit})),
+                // Mark restart: observed instance plus both IDs in detail.
+                ResultEnvelope::new(Operation::ControlMark, Outcome::OwnerRestarted)
+                    .with_instance(Some("i-replacement".to_string()))
+                    .with_detail(serde_json::json!({
+                        "expected_instance_id": "i-test",
+                        "observed_instance_id": "i-replacement",
+                        "action": "mark",
+                        "commands_submitted": [{"command": "set_execution_mark", "command_id": "c-1", "change_id": "alpha"}],
+                        "stopped_at": "alpha",
+                    })),
+                ResultEnvelope::new(Operation::ControlStart, Outcome::RevisionConflict)
+                    .with_instance(Some("i-test".to_string())),
+                ResultEnvelope::new(Operation::ControlStart, Outcome::TargetIneligible)
+                    .with_instance(Some("i-test".to_string()))
+                    .with_detail(serde_json::json!({"action": "start", "commands_submitted": []})),
+            ]
+        }
+
+        #[tokio::test]
+        async fn certainty_envelopes_convert_with_exact_structured_content() {
+            for envelope in fixtures() {
+                let expected = serde_json::to_value(&envelope).unwrap();
+                let action = if envelope.operation == Operation::ControlMark {
+                    serde_json::json!({"action": "mark", "change_ids": ["alpha"]})
+                } else {
+                    serde_json::json!({"action": "start"})
+                };
+                let mut session = initialized(FakeHost::answering(envelope.clone())).await;
+                let response = respond(
+                    &mut session,
+                    serde_json::json!({
+                        "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                        "params": {"name": "cflx_control", "arguments": action}
+                    }),
+                )
+                .await;
+                assert!(response.get("error").is_none(), "{response}");
+                let result = &response["result"];
+                assert_eq!(result["isError"], !envelope.ok, "{expected}");
+                assert_eq!(result["structuredContent"], expected);
+                let text = result["content"][0]["text"].as_str().unwrap();
+                let reparsed: serde_json::Value = serde_json::from_str(text).unwrap();
+                assert_eq!(reparsed, expected);
+                assert_eq!(result["structuredContent"]["schema_version"], 1);
+                assert_eq!(session.host.calls.lock().unwrap().len(), 1);
+            }
+        }
+    }
 }

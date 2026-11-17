@@ -207,6 +207,19 @@ pub(crate) fn discover_repo_root(workspace: &Path) -> Option<PathBuf> {
     Some(PathBuf::from(trimmed))
 }
 
+/// Bind a connection to one explicit socket, for scripted-peer tests.
+///
+/// Test-only wiring: it builds exactly what [`Connection::resolve_route`] builds
+/// for an explicit socket with no token, minus the repository discovery that a
+/// characterization test of the HTTP exchange has no business performing.
+#[cfg(test)]
+pub(crate) fn connection_for_test(socket: PathBuf) -> Connection {
+    Connection {
+        client: UnixApiClient::new(socket, None).expect("no token is always a valid credential"),
+        repo_root: None,
+    }
+}
+
 /// One coherent multi-resource observation of a single owner incarnation.
 pub struct Observation {
     /// Incarnation every resource in this observation agreed on.
