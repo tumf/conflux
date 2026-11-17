@@ -9,7 +9,7 @@ references:
   - src/tui/runner.rs
 verifications:
   - id: select-activity
-    requirement: Remaining active and TUI-wait rows cannot cause premature Select, success log or frozen run clock
+    requirement: Remaining active and TUI-wait rows cannot cause premature Select, false success log, cleared current_change or stale frozen-elapsed field
     phase: pre-integration
     owner: conflux-acceptance
     trigger: pull-request-validation
@@ -49,7 +49,7 @@ verifications:
 
 ## Problem / Context
 
-Beads conflux-7o93 E3/R2/P12. At develop e4d6f3bc3cb45e9d2bf9096bd8b8b14f078e58fd, processing.rs:145-156 spells a second active list which omits preparing and rejecting. Both resolve completion (completion.rs:169) and failure (errors.rs:69) call this predicate. A remaining preparing/rejecting row can therefore freeze run elapsed time and append a false all-success log. runner.rs:1269 re-adopts Core mode later in the frame; that does not undo the log or frozen clock. Source establishes the omission; the regression tests must demonstrate it before fixing it. No live-owner failure is claimed.
+Beads conflux-7o93 E3/R2/P12. At develop e4d6f3bc3cb45e9d2bf9096bd8b8b14f078e58fd, processing.rs:145-156 spells a second active list which omits preparing and rejecting. Both resolve completion (completion.rs:169) and failure (errors.rs:69) call this predicate. A remaining preparing/rejecting row can therefore transiently set Select, clear current_change, populate a stale orchestration_elapsed field and append a false all-success log. runner.rs:1269 re-adopts Core mode later in the loop; that does not undo the log, cleared pointer or stale field. The renderer in Running uses started.elapsed(), so a visibly frozen clock after Core re-adoption is NOT claimed. The loop draws at runner.rs:1157 before draining events and re-adopting Core; the pre-adoption render in tests is a handler-level intermediate, not a claimed operator-visible frame. Source establishes the omission; the regression tests must demonstrate it before fixing it. No live-owner failure is claimed.
 
 ## Proposed Solution
 
@@ -57,11 +57,11 @@ Change only processing.rs production predicate to use the existing orchestration
 
 ## Acceptance Criteria
 
-All ACTIVE_STATUSES plus the three TUI waits keep Running, retain run clock and unrelated row/selection state, and emit no global success log when another resolver succeeds or fails. Failure's own error and merge-wait row remain; success's own merged row/log remain. Re-adopting Core Running after handler execution must not hide any frozen-clock/log defect. Non-Running modes stay untouched. Empty/all-inactive inputs retain the existing Select transition, timing freeze and success log; this change does not reinterpret all-inactive errors as success/failure. Existing Stopped behavior is preserved. Production rendering is unchanged for equal state, with active/wait rows rendering Running rather than a premature Ready and without global success text.
+All ACTIVE_STATUSES plus the three TUI waits keep Running, preserve orchestration_started_at and leave orchestration_elapsed unset, preserve current_change and unrelated row/selection state, and emit no global success log when another resolver succeeds or fails. Failure's own error and merge-wait row remain; success's own merged row/log remain. Re-adopting Core Running after handler execution must not conceal a stale frozen-elapsed field, false global log or cleared current_change. Post-adoption Running headers alone are not discriminating proof. Non-Running modes stay untouched. Empty/all-inactive inputs retain the existing Select transition, timing freeze and success log; this change does not reinterpret all-inactive errors as success/failure. Existing Stopped behavior is preserved. Production rendering retains existing styling. Handler-intermediate buffers show Running rather than premature Ready; post-adoption buffers discriminate by absence of the false success text in an enabled, positive-controlled visible log region.
 
 ## Explicit Completion Conditions
 
-Tests prefixed try_transition_to_select cover every design row, run with zero required skips and fail for the old predicate in at least the preparing/rejecting cases. Record one RED before repair and GREEN after; no intentionally failing test enters normal CI. Scope is processing.rs code/tests and this change's spec artifacts only. Run each declared command to completion, distinguish any unrelated existing failures rather than weakening tests. The tracked Rust hooks are path-scoped, not unconditional, so explicit focused/format gates remain. Parent will independently inspect diff and rerun tests before Beads close. Render evidence is a deterministic production TestBackend buffer, not physical terminal or deployed owner proof.
+Tests prefixed try_transition_to_select cover every design row, run with zero required skips and fail for the old predicate in at least the preparing/rejecting cases. Record one RED before repair and GREEN after; no intentionally failing test enters normal CI. Acceptance rests on committed tests executable with the old predicate temporarily restored in an isolated copy, not on external RED logs alone. Parent independently performs that bounded sensitivity check without modifying the live owner. Scope is processing.rs code/tests and this change's spec artifacts only. Run each declared command to completion, distinguish any unrelated existing failures rather than weakening tests. The tracked Rust hooks are path-scoped, not unconditional, so explicit focused/format gates remain. The selected implementation commit runs the tracked clippy hook (cargo clippy --locked --all-targets --all-features -- -D warnings); retain its actual result, and if a clean-tree amend skipped it, parent must run that gate explicitly before acceptance. Parent will independently inspect diff and rerun tests before Beads close. Render evidence is a deterministic production TestBackend buffer, not physical terminal or deployed owner proof.
 
 ## Out of Scope
 
