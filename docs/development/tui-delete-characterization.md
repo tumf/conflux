@@ -91,6 +91,9 @@ avoids the production `TuiWorktreeEvents::Refreshed` observer, which otherwise
 runs real Git even with a fake deletion backend. The recorder is empty before
 release; after settlement D1/D3 (and RED) require exactly `Deleted -> Refreshed`,
 while D2 requires no event. Existing UI logs and marker assertions remain.
+The production sink projection `Refreshed -> WorktreesRefreshed` is not
+exercised by these D1–D3/RED rows; emitted service events and handler feedback
+are the tested boundary, not that separate projection.
 
 ## Executable rows
 
@@ -250,6 +253,40 @@ the binary: take its executable path from Cargo's output and run it under
 These traces are diagnostic evidence outside the worktree, not a new CI or
 platform dependency. The source correction is entirely in the cfg(test)
 submodule; production sources and the archived proposal remain unchanged.
+
+### Parent regression results (correction `3c7ce760c`)
+
+- `cargo test --locked --lib tui_delete_characterization -- --nocapture`: 3
+  passed; `cargo test --locked --lib tui_delete_responsiveness_red -- --ignored
+  --nocapture`: expected exit 101 at the literal above, after cleanup.
+- `cargo test --locked --lib worktree_delete`: 42 passed;
+  `cargo test --locked --lib tui::command_handlers::tests::test_delete_worktree_command`:
+  3 passed.
+- `cargo check --locked --all-targets`, `cargo clippy --locked --lib --tests --
+  -D warnings`, `cargo fmt --all -- --check`, and the archive gate: exit 0.
+- The default parallel `cargo test --locked --lib` **failed**: 5026 passed,
+  1 failed, 141 ignored. The unchanged
+  `agent::tests::test_with_runner_paths_preserve_prompt_and_output` failed at
+  `src/agent/tests.rs:138` when Git could not read its current directory. That
+  test alone then passed (1 passed, exit 0).
+- A control run of the initial merged binary (`5ce14fb67`) excluding all four
+  new characterization tests also **failed**: 5023 passed, 1 failed, 140 ignored,
+  4 filtered. The different unchanged failure was
+  `orchestrator::tests::parallel_finish_hook::a_recorded_iteration_limit_reports_status_and_exact_count_once`,
+  at `src/orchestrator.rs:911`, with hook spawn `ENOENT`. This control proves
+  parallel-suite instability without these new tests, not that the exact first
+  failure was reproduced or that its root cause is established.
+- `cargo test --locked --lib -- --test-threads=1`: **5027 passed, 0 failed,
+  141 ignored**, exit 0. This is serial coverage, not a relabeling of the failed
+  parallel gate. It includes all dirty/ahead/confirmed-delete service rows
+  (22/12/11), deleting-badge rendering (1), and Ctrl-C quit rows (2).
+
+The fixture isolation correction was independently reviewed as
+`PASS_WITH_NOTES`; the parent verified the concrete trace/results separately.
+Current-directory process-global coupling is a diagnostic hypothesis for the
+parallel failures, not a verified exact root cause. No unrelated test was
+changed or skipped to accept this characterization. The failed parallel
+results remain retained for a separate issue rather than silently retried.
 
 ## Risk
 
