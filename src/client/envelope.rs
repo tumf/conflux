@@ -738,4 +738,66 @@ mod tests {
             .to_human_line();
         assert_eq!(line, "wait: timeout (alpha) — deadline reached");
     }
+
+    /// Library-level pins of the outcomes the certainty matrix reaches.
+    ///
+    /// Pure envelope fixtures: no socket, no owner. `exit_code()` is the
+    /// library mapping, not a measured process exit.
+    mod client_command_certainty {
+        use super::*;
+
+        #[test]
+        fn certainty_outcomes_keep_schema_ok_and_library_exit() {
+            let table = [
+                (Outcome::Accepted, true, 0),
+                (Outcome::Marked, true, 0),
+                (Outcome::Unchanged, true, 0),
+                (Outcome::Stopped, true, 0),
+                (Outcome::CommandFailed, false, 14),
+                (Outcome::TransportError, false, 21),
+                (Outcome::OwnerRestarted, false, 8),
+                (Outcome::RevisionConflict, false, 12),
+                (Outcome::TargetIneligible, false, 10),
+                (Outcome::OwnerNotCommandCapable, false, 7),
+                (Outcome::AuthenticationFailed, false, 5),
+                (Outcome::PartialIntent, false, 15),
+                (Outcome::RefreshRefused, false, 28),
+            ];
+            for (outcome, ok, exit) in table {
+                let envelope = ResultEnvelope::new(Operation::ControlStart, outcome)
+                    .with_instance(Some("i-test".to_string()))
+                    .with_detail(serde_json::json!({
+                        "action": "start",
+                        "commands_submitted": [{"command": "start", "command_id": "c-1"}],
+                    }));
+                assert_eq!(envelope.schema_version, 1, "{outcome:?}");
+                assert_eq!(envelope.ok, ok, "{outcome:?}");
+                assert_eq!(envelope.exit_code(), exit, "{outcome:?}");
+                let parsed: serde_json::Value =
+                    serde_json::from_str(&envelope.to_json_line()).unwrap();
+                assert_eq!(parsed["schema_version"], 1);
+                assert_eq!(parsed["ok"], ok);
+                assert_eq!(parsed["outcome"], outcome.as_str());
+                // Identity and audit survive serialization unchanged.
+                assert_eq!(parsed["instance_id"], "i-test");
+                assert_eq!(
+                    parsed["detail"]["commands_submitted"][0]["command_id"],
+                    "c-1"
+                );
+            }
+        }
+
+        /// The ambiguity is characterized, not given a new token: no outcome
+        /// names an unknown or uncertain result.
+        #[test]
+        fn no_result_unknown_outcome_exists() {
+            for outcome in ALL_OUTCOMES {
+                let token = outcome.as_str();
+                for forbidden in ["unknown", "uncertain", "indeterminate"] {
+                    assert!(!token.contains(forbidden), "{token}");
+                }
+            }
+            assert_eq!(SCHEMA_VERSION, 1);
+        }
+    }
 }
