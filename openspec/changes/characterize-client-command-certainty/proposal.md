@@ -12,7 +12,29 @@ verifications:
     phase: pre-integration
     owner: conflux-acceptance
     trigger: candidate-acceptance
-    automation: src/client/control.rs + src/client/envelope.rs + src/client/mcp.rs (cfg(test), includes documentation matrix membership; prose manually reviewed)
+    automation: src/client/control.rs
+    evidence: cargo test --locked --lib client_command_certainty
+    rerun: cargo test --locked --lib client_command_certainty
+    prerequisites: []
+    execution_class: repository-local
+    completion_role: change-blocking
+  - id: certainty-envelope
+    requirement: Existing library envelope and MCP conversion contract is characterized without runtime changes
+    phase: pre-integration
+    owner: conflux-acceptance
+    trigger: candidate-acceptance
+    automation: src/client/envelope.rs
+    evidence: cargo test --locked --lib client_command_certainty
+    rerun: cargo test --locked --lib client_command_certainty
+    prerequisites: []
+    execution_class: repository-local
+    completion_role: change-blocking
+  - id: certainty-mcp
+    requirement: Existing library envelope and MCP conversion contract is characterized without runtime changes
+    phase: pre-integration
+    owner: conflux-acceptance
+    trigger: candidate-acceptance
+    automation: src/client/mcp.rs
     evidence: cargo test --locked --lib client_command_certainty
     rerun: cargo test --locked --lib client_command_certainty
     prerequisites: []
