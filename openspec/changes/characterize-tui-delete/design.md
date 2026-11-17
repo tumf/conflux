@@ -18,7 +18,7 @@ The continuation counter models code after the real handler await. It is not a s
 |---|---|---|---|
 | D1 | tui_delete_characterization_success / teardown | reached, Pending, continuation 0, removal counter 0 | teardown once then removal once, handler returns, continuation 1, marker cleared, success feedback |
 | D2 | tui_delete_characterization_failure / teardown | same suspension ordering | backend error, no removal, continuation 1, marker cleared, failure feedback |
-| D3 | tui_delete_characterization_skip_teardown / removal | teardown 0, remove entered but not completed, Pending, continuation 0 | removal once, continuation 1, success feedback |
+| D3 | tui_delete_characterization_skip_teardown / removal | teardown 0, remove entered but not completed, Pending, continuation 0 | removal once, continuation 1, marker cleared, success feedback |
 
 Each row is a normal passing test. A cfg(test) subordinate file src/tui/command_handlers/delete_characterization_tests.rs may contain them. Avoid fresh global fixture frameworks or new dependencies. Normal gate cargo test --locked --lib tui_delete_characterization -- --nocapture must execute all three, none ignored.
 
