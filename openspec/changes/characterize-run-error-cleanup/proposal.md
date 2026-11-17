@@ -58,6 +58,10 @@ All design rows map to named tests with actual result lines in durable documenta
 
 No finite-error exit repair, new retry bridge, flag removal, production test hook, TUI launch commonization (`conflux-vl24`), cflx run on this actual repository, changing API/auth/CSRF, generic fixture framework, third-party tools, global .cflx.jsonc, push/deploy or follow-up implementation. Broader worker-failure semantics and cross-platform signals are uncharacterized. Reevaluate the direct Beads follow-up separately after results; no automatic high-risk start.
 
+## Implementation-stage review launch contract
+
+If an implementation-stage Claude independent review is needed, use `/home/tumf/.local/bin/claude-auto-fable`, never built-in Agent/Task model:fable or direct claude. Launch through `agent-exec run --cwd <candidate worktree> --stdin-file <new UUID absolute prompt file> --env CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 -- /home/tumf/.local/bin/claude-auto-fable --output-format stream-json --verbose --include-partial-messages --print` with verified PATH `/home/tumf/.local/bin:/home/tumf/bin:/home/tumf/.cargo/bin:/usr/local/bin:/usr/bin:/bin`. Preserve wrapper fallback behavior; no --model override. Prompt must prohibit full environment/snapshot output and auto-memory/shared writes. Return job ID, raw logs, actual argv, final answer and actual model; wrapper exit alone is not review evidence. Do not stop/duplicate a live review on quota or silence. This requirement does not authorize global configuration changes or additional implementation scope.
+
 ## Rollback
 
 Reviewed revert of additive tests/development note/test-contract delta. Disposable child resources must be cleaned by RAII in tests; Git revert is not substitute cleanup of a live child.
