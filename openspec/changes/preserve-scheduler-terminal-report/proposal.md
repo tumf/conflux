@@ -26,7 +26,7 @@ references:
   - .pre-commit-config.yaml
 verifications:
   - id: terminal-report-base-probe
-    requirement: Before any production source edit, the six process rows in their base form pass against the binary built from the unedited production source, proving each workload's report class and pinning the old exit status and the old on_finish status and count stated in design.md
+    requirement: Before any production source edit, the six process rows in their base form pass against the binary built from the unedited production source, proving each workload's report class and pinning the old exit status and the old on_finish status and count stated in design.md. Phase-specific provenance - this base outcome is produced only by the test-only commit P in its own isolated clone (no src or docs difference from c44c00090); the command below counts as the base probe only when invoked in that P clone, and the same command on any later HEAD is the after gate terminal-report-binary and never base evidence
     phase: pre-integration
     owner: conflux-acceptance
     trigger: pull-request-validation
@@ -234,6 +234,8 @@ If the parent rejects D1 or D3, only the mapping function and the affected rows 
 Counts are exact. Zero selected, or any ignored, under any filter is a failure.
 
 1. **Base probe, before any production edit** (`terminal-report-base-probe`). With `git diff --quiet c44c00090 -- src docs` exiting 0, `cargo test --locked --features heavy-tests --test run_exit_tests run_terminal_report -- --nocapture` runs the six process rows in their base form: 6 passed, 0 failed, 0 ignored. Each row asserts its class proof and the base column of the table in design.md. A row that does not match its base column is an Implementation Blocker; the expected value is not replaced by the observed one and no production file is edited.
+   - **Provenance (N1).** The base probe is a test-only commit **P**, made in a separate isolated clone, whose `src` and `docs` are byte-identical to `c44c00090` (`git diff --quiet c44c00090 P -- src docs` exits 0). Only an invocation of the command in a clone checked out at P counts as `terminal-report-base-probe`. The declared `evidence`/`rerun` command is P-only: run on the final HEAD it executes the **after** rows and is `terminal-report-binary`, never the base gate, and no record may present a HEAD run as the base probe. An immutable receipt keeps P's SHA, the exact commands, the counts, and the paths of the stdout, stderr, and hook artifacts; the parent repeats the P run once in its own clone before any product edit. Task 7's diff `P..HEAD` inside the six process rows is confined to the outcome assertions of rows 3-6; no class proof and no release assertion is weakened.
+   - **Fixture corrections (N3).** At most three fixture-only corrections are allowed while reaching P, each with its preserved transcript. A correction may not modify a class proof, a base or after expectation, a release assertion, or any file under `src/` or `docs/`. A blocker is returned only when a class is proven but its base outcome differs from the pinned one, or when three corrections cannot reach the class; it is one bounded transcript, not a new review round.
 2. `cargo test --locked --lib scheduler_terminal_report -- --test-threads=1`: the ten rows named in design.md, 10 passed, 0 failed, 0 ignored.
 3. `cargo test --locked --lib scheduler_terminal_characterization -- --test-threads=1`: the same thirteen function names as today, 13 passed, 0 failed, 0 ignored. The five service rows are unedited.
 4. The same process command as in 1, after the implementation: the same six row names with the after column, 6 passed, 0 failed, 0 ignored. This includes `run_terminal_report_completed_exit_zero`, a run that the real scheduler completes through a successful non-AI apply, acceptance, archive, and resolve.
@@ -302,6 +304,9 @@ Rehearsal, in an isolated clone under a private directory, never in the canonica
 - **Before integration (task 13):** clone the committed candidate, `git revert --no-commit <branch point>..<candidate>`, and require `git diff --cached --quiet <branch point>` to exit 0 (the reverted tree is the branch-point tree).
 - **On the merged candidate (closure gate 7, run by the parent):** `git revert -m 1 --no-edit <merge commit>` and require `git diff --quiet <merge commit>^1 HEAD` to exit 0.
 - In both: `cargo check --locked --all-targets` and `cargo check --locked --all-targets --all-features` exit 0, and `scheduler_terminal_characterization` 13, `parallel_finish_hook` 6, and `run_fatal_exit` 8 pass with 0 failed and 0 ignored. The file list of the reverted delta is recorded and must contain only the files named under "Explicit Completion Conditions" plus this change's OpenSpec files.
+- **Exact OpenSpec paths (N2).** "This change's OpenSpec files" means only: active `openspec/changes/preserve-scheduler-terminal-report/**`, archived `openspec/changes/archive/<date>-preserve-scheduler-terminal-report/**`, and `openspec/specs/{cli,configuration,scheduler-terminal-characterization}/spec.md`.
+- **Candidate versus final (N2).** The rehearsal stays valid for the final commit only if `candidate..final` differs in nothing but task progress in `tasks.md` and, optionally, the deletion of the mapping-only rollback text from the documentation; any other difference requires a rerun.
+- **Post-merge (N2).** After `git revert -m 1`, the tree equals `<merge commit>^1` including the active proposal directory as it was there. On that reverted source only the 13/6/8 baseline rows are gated, and the `scheduler_terminal_report` and `run_terminal_report` filters selecting 0 tests is the normal, expected result there, not a failure.
 
 The branch point's product paths equal `c44c00090` unless an unrelated change merged in between; both SHAs are recorded.
 
@@ -322,6 +327,9 @@ The one partial rollback offered is **mapping-only**: a forward edit to the bodi
 | M5 | all-rejected exception written into the `cli` spec and stated as a separate issue candidate outside closure | "All rejected at start"; `specs/cli/spec.md` |
 | M6 | finite closure list | "Closure criteria for conflux-el1a" |
 | M7 | `feature-compile-all`, `callback-caller-regression`, base evidence for the no-default error, phrase mapping against `issue-current.json` | frontmatter; acceptance 7-8; "Issue acceptance mapping" |
+| N1 | base probe is the test-only commit P in an isolated clone; P-only provenance of the declared command; immutable receipt; parent repeats once; task 7 diff limited to outcomes of rows 3-6 | frontmatter `terminal-report-base-probe`; acceptance 1; tasks 2 and 7 |
+| N2 | rehearsal `candidate..final` tolerance; exact OpenSpec path list; post-merge tree equals `merge^1`, 13/6/8 only, new filters select 0 on reverted source | "Rollback unit"; task 13; tasks Final Validation |
+| N3 | at most three fixture-only corrections with transcripts; blocker conditions bounded | acceptance 1; task 2 |
 
 Optional items: O1 (signal before dispatch) and O2 (the `Orchestrator finished` log survives the exit) are adopted in design.md. O3 (weakening the adapter wording in the characterization spec) is not adopted; the requirement keeps naming the adapter.
 

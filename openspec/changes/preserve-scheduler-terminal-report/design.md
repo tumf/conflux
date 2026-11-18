@@ -192,7 +192,7 @@ After the implementation the same absence of a limit makes the hook status `fini
 Steps 2 and 4, and row 2, are the parts most likely to differ in a real run. The base probe exists to settle them **before** production code is edited:
 
 - Task 2 adds the fixture workloads and the six rows in base form, with `git diff --quiet c44c00090 -- src docs` exiting 0, and runs them on the old binary. Expected: 6 passed.
-- If a row fails, the task records the captured stdout, stderr, exit status, and hook log as an Implementation Blocker and stops. It does not change a base or after value to the observed one, does not change stall, retry, or scheduler code, and does not relabel a row. The proposal then returns to review with the transcript.
+- If a row fails, the task records the captured stdout, stderr, exit status, and hook log as an Implementation Blocker and stops. It does not change a base or after value to the observed one, does not change stall, retry, or scheduler code, and does not relabel a row. The proposal then returns to review with the transcript. Before that point at most three fixture-only corrections are allowed, each with its transcript and none touching a class proof, a base or after expectation, a release assertion, or `src/`/`docs/`. The passing probe is the test-only commit P in an isolated clone; only a run at P is base evidence, a run on a later HEAD is the after gate.
 - Task 7 changes only the outcome assertions of rows 3-6 from the base column to the after column. Rows 1 and 2, every class proof, and every release assertion stay as written in task 2.
 
 Limits, stated so the rows are not read as more than they are:
