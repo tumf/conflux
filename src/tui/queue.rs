@@ -5,6 +5,7 @@
 
 use crate::orchestration::operator_command::RetryEdgeAuthority;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::{Mutex, Notify};
 use tokio_util::sync::CancellationToken;
@@ -38,6 +39,72 @@ pub struct ExecutionHandleRelease {
     pub unconfirmed: Vec<String>,
 }
 
+/// State of a change's stop marker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StopMark {
+    /// A stop was requested and its settlement is not known to be applied.
+    Requested,
+    /// The single open stop request for the change settled with an applied
+    /// reducer stop (`DequeueChange` / `StopChange`), under the reducer write
+    /// guard. Every existing consumer still reads it as a stop.
+    Acknowledged,
+}
+
+/// Per-change stop state: the marker and the count of open stop requests.
+///
+/// The count deliberately lives beside the marker, not inside it: legacy
+/// consumers erase the marker wholesale with [`DynamicQueue::clear_stopped`],
+/// and an open request must survive that erasure.
+#[derive(Debug)]
+struct StopEntry {
+    mark: Option<StopMark>,
+    open: Arc<AtomicUsize>,
+}
+
+impl StopEntry {
+    fn new() -> Self {
+        Self {
+            mark: None,
+            open: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    fn is_disposable(&self) -> bool {
+        self.mark.is_none() && self.open.load(Ordering::Acquire) == 0
+    }
+}
+
+/// One open stop request for a change. Not `Clone`.
+///
+/// The request is open for exactly as long as this value exists; dropping it
+/// closes the request. The count is incremented only under the queue's stop
+/// lock and decremented only here, so a concurrent drop can only turn
+/// "another request is open" into "none is", and only for a request whose
+/// handle is gone.
+#[derive(Debug)]
+pub struct StopRequest {
+    change_id: String,
+    open: Arc<AtomicUsize>,
+}
+
+impl Drop for StopRequest {
+    fn drop(&mut self) {
+        self.open.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Marker disposition decided by the admission gate in one queue operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopAdmission {
+    /// No stop marker for the change.
+    NoMarker,
+    /// An acknowledged marker on a row the reducer re-admitted was removed;
+    /// admission continues.
+    Released,
+    /// The marker was consumed and admission must be refused.
+    Refused,
+}
+
 /// Dynamic queue for runtime change additions
 ///
 /// This struct provides a thread-safe queue for dynamically adding changes
@@ -51,8 +118,8 @@ pub struct ExecutionHandleRelease {
 pub struct DynamicQueue {
     inner: Arc<Mutex<VecDeque<String>>>,
     removed: Arc<Mutex<HashSet<String>>>,
-    /// Set of change IDs that have been stopped
-    stopped: Arc<Mutex<HashSet<String>>>,
+    /// Per-change stop marker and open stop-request count (process memory only)
+    stopped: Arc<Mutex<HashMap<String, StopEntry>>>,
     /// Per-change execution handles for immediate force-kill and termination waiting
     kill_tokens: Arc<Mutex<HashMap<String, ChangeExecutionHandle>>>,
     /// Accepted retry admissions the scheduler has not consumed yet, keyed by
@@ -73,7 +140,7 @@ impl DynamicQueue {
         Self {
             inner: Arc::new(Mutex::new(VecDeque::new())),
             removed: Arc::new(Mutex::new(HashSet::new())),
-            stopped: Arc::new(Mutex::new(HashSet::new())),
+            stopped: Arc::new(Mutex::new(HashMap::new())),
             kill_tokens: Arc::new(Mutex::new(HashMap::new())),
             explicit_retries: Arc::new(Mutex::new(HashMap::new())),
             notify: Arc::new(Notify::new()),
@@ -239,21 +306,112 @@ impl DynamicQueue {
 
     /// Mark a change ID as stopped (single-change stop)
     /// Returns true if the ID was newly marked for stopping
+    ///
+    /// Sets the marker to requested; the open-request count is untouched.
+    /// Production stops go through [`Self::request_stop`]; this direct form is
+    /// kept for callers that only need the marker.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub async fn mark_stopped(&self, id: String) -> bool {
         let mut stopped = self.stopped.lock().await;
-        stopped.insert(id)
+        let entry = stopped.entry(id).or_insert_with(StopEntry::new);
+        entry.mark.replace(StopMark::Requested).is_none()
     }
 
     /// Check if a change ID is marked as stopped
+    ///
+    /// Both requested and acknowledged markers are a stop for every consumer.
     pub async fn is_stopped(&self, id: &str) -> bool {
         let stopped = self.stopped.lock().await;
-        stopped.contains(id)
+        stopped.get(id).is_some_and(|entry| entry.mark.is_some())
     }
 
     /// Clear the stopped marker for a change ID (e.g., after stop completion)
+    ///
+    /// Removes the marker only; open stop requests stay counted.
     pub async fn clear_stopped(&self, id: &str) -> bool {
         let mut stopped = self.stopped.lock().await;
-        stopped.remove(id)
+        let Some(entry) = stopped.get_mut(id) else {
+            return false;
+        };
+        let had_mark = entry.mark.take().is_some();
+        if entry.is_disposable() {
+            stopped.remove(id);
+        }
+        had_mark
+    }
+
+    /// Open a stop request for `id`: count it, set the marker to requested,
+    /// then cancel the change's execution token if one is registered.
+    ///
+    /// Returns the request handle (dropping it closes the request) and the
+    /// token the executor cancels once the workspace task actually returned.
+    pub async fn request_stop(&self, id: &str) -> (StopRequest, Option<CancellationToken>) {
+        let request = {
+            let mut stopped = self.stopped.lock().await;
+            let entry = stopped.entry(id.to_string()).or_insert_with(StopEntry::new);
+            entry.open.fetch_add(1, Ordering::AcqRel);
+            entry.mark = Some(StopMark::Requested);
+            StopRequest {
+                change_id: id.to_string(),
+                open: Arc::clone(&entry.open),
+            }
+        };
+        let done = {
+            let tokens = self.kill_tokens.lock().await;
+            tokens.get(id).map(|handle| {
+                handle.cancel.cancel();
+                handle.done.clone()
+            })
+        };
+        (request, done)
+    }
+
+    /// Acknowledge `request`'s stop as settled.
+    ///
+    /// Callers must invoke this only for an applied reducer stop, while still
+    /// holding the reducer write guard. Succeeds only when `request` is the
+    /// single open request for its change and the marker is still requested;
+    /// never creates a marker.
+    pub async fn acknowledge_stop(&self, request: &StopRequest) -> bool {
+        let mut stopped = self.stopped.lock().await;
+        let Some(entry) = stopped.get_mut(&request.change_id) else {
+            return false;
+        };
+        if !Arc::ptr_eq(&entry.open, &request.open)
+            || entry.mark != Some(StopMark::Requested)
+            || entry.open.load(Ordering::Acquire) != 1
+        {
+            return false;
+        }
+        entry.mark = Some(StopMark::Acknowledged);
+        true
+    }
+
+    /// Decide and apply the admission gate's marker disposition in one step.
+    ///
+    /// `eligible` is the reducer's ordinary-queue eligibility, read by the
+    /// caller under the reducer read guard it still holds. Only an
+    /// acknowledged marker on an eligible row is released; any other marker is
+    /// consumed and admission refused, exactly as before.
+    pub async fn settle_stop_at_admission(&self, id: &str, eligible: bool) -> StopAdmission {
+        let mut stopped = self.stopped.lock().await;
+        let Some(entry) = stopped.get_mut(id) else {
+            return StopAdmission::NoMarker;
+        };
+        let disposition = match entry.mark.take() {
+            None => StopAdmission::NoMarker,
+            Some(StopMark::Acknowledged) if eligible => StopAdmission::Released,
+            Some(_) => StopAdmission::Refused,
+        };
+        if entry.is_disposable() {
+            stopped.remove(id);
+        }
+        disposition
+    }
+
+    #[cfg(test)]
+    async fn stop_entry_count(&self) -> usize {
+        self.stopped.lock().await.len()
     }
 
     /// Register a per-change cancellation token for immediate force-kill.
@@ -336,11 +494,10 @@ impl DynamicQueue {
     ///
     /// Returns `None` when no cancellation handle is registered for the change.
     pub async fn request_cancellation(&self, id: &str) -> Option<CancellationToken> {
-        self.mark_stopped(id.to_string()).await;
-        let tokens = self.kill_tokens.lock().await;
-        let handle = tokens.get(id)?;
-        handle.cancel.cancel();
-        Some(handle.done.clone())
+        // The request handle is dropped at once, so this stop can never be
+        // acknowledged: its marker stays requested until a consumer takes it.
+        let (_request, done) = self.request_stop(id).await;
+        done
     }
 }
 
@@ -602,5 +759,175 @@ mod tests {
             queue.request_cancellation("a").await.is_none(),
             "an unregistered change has no cancellation handle"
         );
+    }
+
+    // --- idle stop-and-dequeue requeue: marker rows ---------------------------
+
+    #[tokio::test]
+    async fn idle_dequeue_requeue_marker_sole_settled_request_is_acknowledged_and_released_once() {
+        let queue = DynamicQueue::new();
+        let (a, done) = queue.request_stop("c").await;
+        assert!(done.is_none());
+        assert!(queue.is_stopped("c").await);
+        assert!(queue.acknowledge_stop(&a).await);
+        assert!(
+            queue.is_stopped("c").await,
+            "an acknowledged marker is still a stop for every consumer"
+        );
+        assert_eq!(
+            queue.settle_stop_at_admission("c", true).await,
+            StopAdmission::Released
+        );
+        assert_eq!(
+            queue.settle_stop_at_admission("c", true).await,
+            StopAdmission::NoMarker,
+            "a released marker is gone"
+        );
+        assert!(!queue.is_stopped("c").await);
+        drop(a);
+    }
+
+    #[tokio::test]
+    async fn idle_dequeue_requeue_marker_overlapping_requests_are_not_cross_acknowledged() {
+        let queue = DynamicQueue::new();
+        let (a, _) = queue.request_stop("c").await;
+        let (b, _) = queue.request_stop("c").await;
+        assert!(!queue.acknowledge_stop(&a).await);
+        assert!(!queue.acknowledge_stop(&b).await);
+        assert_eq!(
+            queue.settle_stop_at_admission("c", true).await,
+            StopAdmission::Refused
+        );
+        drop((a, b));
+    }
+
+    #[tokio::test]
+    async fn idle_dequeue_requeue_marker_last_open_request_acknowledges() {
+        let queue = DynamicQueue::new();
+        let (a, _) = queue.request_stop("c").await;
+        let (b, _) = queue.request_stop("c").await;
+        drop(b);
+        assert!(queue.acknowledge_stop(&a).await);
+        assert_eq!(
+            queue.settle_stop_at_admission("c", true).await,
+            StopAdmission::Released
+        );
+        drop(a);
+    }
+
+    #[tokio::test]
+    async fn idle_dequeue_requeue_marker_legacy_clear_keeps_open_requests() {
+        let queue = DynamicQueue::new();
+        let (a, _) = queue.request_stop("c").await;
+        assert!(queue.clear_stopped("c").await, "a legacy consumer clears");
+        let (b, _) = queue.request_stop("c").await;
+        assert!(
+            !queue.acknowledge_stop(&a).await,
+            "A must not acknowledge while B is open"
+        );
+        assert_eq!(
+            queue.settle_stop_at_admission("c", true).await,
+            StopAdmission::Refused
+        );
+        drop((a, b));
+    }
+
+    #[tokio::test]
+    async fn idle_dequeue_requeue_marker_abandoned_request_closes_without_acknowledging() {
+        let queue = DynamicQueue::new();
+        let (a, _) = queue.request_stop("c").await;
+        drop(a);
+        assert!(queue.is_stopped("c").await);
+        assert_eq!(
+            queue.settle_stop_at_admission("c", true).await,
+            StopAdmission::Refused,
+            "an abandoned request leaves the marker requested"
+        );
+
+        assert!(queue.request_cancellation("d").await.is_none());
+        assert_eq!(
+            queue.settle_stop_at_admission("d", true).await,
+            StopAdmission::Refused,
+            "a legacy request_cancellation can never be acknowledged"
+        );
+    }
+
+    #[tokio::test]
+    async fn idle_dequeue_requeue_marker_new_request_revokes_acknowledgement() {
+        let queue = DynamicQueue::new();
+        let (a, _) = queue.request_stop("c").await;
+        assert!(queue.acknowledge_stop(&a).await);
+        drop(a);
+        let (b, _) = queue.request_stop("c").await;
+        assert_eq!(
+            queue.settle_stop_at_admission("c", true).await,
+            StopAdmission::Refused
+        );
+        drop(b);
+    }
+
+    #[tokio::test]
+    async fn idle_dequeue_requeue_marker_acknowledged_without_eligibility_is_refused_and_consumed()
+    {
+        let queue = DynamicQueue::new();
+        let (a, _) = queue.request_stop("c").await;
+        assert!(queue.acknowledge_stop(&a).await);
+        assert_eq!(
+            queue.settle_stop_at_admission("c", false).await,
+            StopAdmission::Refused
+        );
+        assert!(!queue.is_stopped("c").await, "the refusal consumed it");
+        assert_eq!(
+            queue.settle_stop_at_admission("c", true).await,
+            StopAdmission::NoMarker
+        );
+        drop(a);
+    }
+
+    #[tokio::test]
+    async fn idle_dequeue_requeue_marker_acknowledge_never_creates_a_marker() {
+        let queue = DynamicQueue::new();
+        let (a, _) = queue.request_stop("c").await;
+        assert!(queue.clear_stopped("c").await);
+        assert!(!queue.acknowledge_stop(&a).await);
+        assert!(!queue.is_stopped("c").await);
+        assert_eq!(
+            queue.settle_stop_at_admission("c", true).await,
+            StopAdmission::NoMarker
+        );
+        drop(a);
+    }
+
+    #[tokio::test]
+    async fn idle_dequeue_requeue_marker_entry_is_removed_when_unmarked_and_closed() {
+        let queue = DynamicQueue::new();
+        let (a, _) = queue.request_stop("c").await;
+        assert_eq!(queue.stop_entry_count().await, 1);
+        assert!(queue.acknowledge_stop(&a).await);
+        assert_eq!(
+            queue.settle_stop_at_admission("c", true).await,
+            StopAdmission::Released
+        );
+        assert_eq!(
+            queue.stop_entry_count().await,
+            1,
+            "an open request keeps its entry"
+        );
+        drop(a);
+        assert!(!queue.clear_stopped("c").await);
+        assert_eq!(queue.stop_entry_count().await, 0);
+
+        assert!(queue.mark_stopped("d".to_string()).await);
+        assert!(!queue.mark_stopped("d".to_string()).await);
+        assert!(queue.clear_stopped("d").await);
+        assert_eq!(queue.stop_entry_count().await, 0);
+
+        let (b, _) = queue.request_stop("e").await;
+        drop(b);
+        assert_eq!(
+            queue.settle_stop_at_admission("e", false).await,
+            StopAdmission::Refused
+        );
+        assert_eq!(queue.stop_entry_count().await, 0);
     }
 }

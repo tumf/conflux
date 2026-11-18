@@ -15830,3 +15830,238 @@ async fn preparing_is_not_announced_for_a_change_made_terminal_while_waiting_for
     assert_no_preparation_happened(&outcome, "failed-late");
     assert_eq!(reducer.read().await.display_status("failed-late"), "error");
 }
+
+// ============================================================================
+// Idle stop-and-dequeue requeue: admission gate marker settlement
+// ============================================================================
+//
+// The gate is called directly, with the label of either call site, on an
+// executor that is never asked to touch a repository. Real `DynamicQueue`,
+// in-memory reducer, no process or Git: deterministic, default suite.
+
+const IDLE_REQUEUE_GATE_STAGES: [&str; 2] =
+    ["before dispatch", "after acquiring an execution slot"];
+
+struct IdleRequeueGate {
+    executor: Arc<ParallelExecutor>,
+    queue: Arc<crate::tui::queue::DynamicQueue>,
+    shared: Option<Arc<RwLock<OrchestratorState>>>,
+    events: mpsc::Receiver<ParallelEvent>,
+}
+
+impl IdleRequeueGate {
+    fn new(with_reducer: bool) -> Self {
+        let queue = Arc::new(crate::tui::queue::DynamicQueue::new());
+        let (tx, events) = mpsc::channel(64);
+        let mut executor = ParallelExecutor::new(
+            PathBuf::from("/tmp/test-repo"),
+            create_test_config(),
+            Some(tx),
+        );
+        executor.set_dynamic_queue(queue.clone());
+        let shared = with_reducer.then(|| {
+            Arc::new(RwLock::new(OrchestratorState::new(
+                vec!["alpha".to_string()],
+                1,
+            )))
+        });
+        if let Some(shared) = &shared {
+            executor.set_shared_orchestrator_state(shared.clone());
+        }
+        Self {
+            executor: Arc::new(executor),
+            queue,
+            shared,
+            events,
+        }
+    }
+
+    fn shared(&self) -> &Arc<RwLock<OrchestratorState>> {
+        self.shared.as_ref().expect("reducer bound")
+    }
+
+    async fn command(&self, command: ReducerCommand) {
+        let outcome = self.shared().write().await.apply_command(command);
+        assert!(
+            matches!(
+                outcome,
+                crate::orchestration::state::ReduceOutcome::Changed(_)
+            ),
+            "fixture command must apply, got {outcome:?}"
+        );
+    }
+
+    /// One stop that settled exactly as the operator service settles it:
+    /// the reducer command and the acknowledgement in one write section.
+    async fn settled_stop(&self, command: ReducerCommand) {
+        let (request, _) = self.queue.request_stop("alpha").await;
+        let mut guard = self.shared().write().await;
+        assert!(matches!(
+            guard.apply_command(command),
+            crate::orchestration::state::ReduceOutcome::Changed(_)
+        ));
+        assert!(self.queue.acknowledge_stop(&request).await);
+        drop(guard);
+    }
+
+    fn dequeued_events(&mut self) -> usize {
+        let mut count = 0;
+        while let Ok(event) = self.events.try_recv() {
+            if matches!(&event, ParallelEvent::ChangeDequeued { change_id } if change_id == "alpha")
+            {
+                count += 1;
+            }
+        }
+        count
+    }
+}
+
+#[tokio::test]
+async fn idle_dequeue_requeue_gate_requested_stop_refuses_even_with_intent() {
+    for stage in IDLE_REQUEUE_GATE_STAGES {
+        let mut gate = IdleRequeueGate::new(true);
+        gate.command(ReducerCommand::AddToQueue("alpha".to_string()))
+            .await;
+        let (request, _) = gate.queue.request_stop("alpha").await;
+
+        assert!(gate.executor.admission_gates_reject("alpha", stage).await);
+        assert_eq!(gate.dequeued_events(), 1);
+        assert!(!gate.queue.is_stopped("alpha").await, "consumed");
+        drop(request);
+    }
+}
+
+#[tokio::test]
+async fn idle_dequeue_requeue_gate_acknowledged_without_restored_intent_is_refused() {
+    for stage in IDLE_REQUEUE_GATE_STAGES {
+        let mut gate = IdleRequeueGate::new(true);
+        gate.command(ReducerCommand::AddToQueue("alpha".to_string()))
+            .await;
+        gate.settled_stop(ReducerCommand::DequeueChange("alpha".to_string()))
+            .await;
+
+        assert!(gate.executor.admission_gates_reject("alpha", stage).await);
+        assert_eq!(gate.dequeued_events(), 1);
+        assert!(!gate.queue.is_stopped("alpha").await, "consumed");
+    }
+}
+
+#[tokio::test]
+async fn idle_dequeue_requeue_gate_acknowledged_with_restored_intent_is_released_silently() {
+    for stage in IDLE_REQUEUE_GATE_STAGES {
+        let mut gate = IdleRequeueGate::new(true);
+        gate.command(ReducerCommand::AddToQueue("alpha".to_string()))
+            .await;
+        gate.settled_stop(ReducerCommand::DequeueChange("alpha".to_string()))
+            .await;
+        gate.command(ReducerCommand::AddToQueue("alpha".to_string()))
+            .await;
+
+        assert!(!gate.executor.admission_gates_reject("alpha", stage).await);
+        assert_eq!(gate.dequeued_events(), 0, "no ChangeDequeued is published");
+        assert!(
+            !gate.queue.is_stopped("alpha").await,
+            "the marker is released"
+        );
+    }
+}
+
+#[tokio::test]
+async fn idle_dequeue_requeue_gate_acknowledged_force_stop_is_released_after_resume() {
+    for stage in IDLE_REQUEUE_GATE_STAGES {
+        let mut gate = IdleRequeueGate::new(true);
+        gate.command(ReducerCommand::AddToQueue("alpha".to_string()))
+            .await;
+        gate.settled_stop(ReducerCommand::StopChange("alpha".to_string()))
+            .await;
+        gate.command(ReducerCommand::ResumeStopped("alpha".to_string()))
+            .await;
+
+        assert!(!gate.executor.admission_gates_reject("alpha", stage).await);
+        assert_eq!(gate.dequeued_events(), 0);
+        assert!(!gate.queue.is_stopped("alpha").await);
+    }
+}
+
+#[tokio::test]
+async fn idle_dequeue_requeue_gate_acknowledged_without_a_reducer_is_refused() {
+    for stage in IDLE_REQUEUE_GATE_STAGES {
+        let mut gate = IdleRequeueGate::new(false);
+        let (request, _) = gate.queue.request_stop("alpha").await;
+        assert!(gate.queue.acknowledge_stop(&request).await);
+
+        assert!(gate.executor.admission_gates_reject("alpha", stage).await);
+        assert_eq!(gate.dequeued_events(), 1);
+        assert!(!gate.queue.is_stopped("alpha").await, "consumed");
+    }
+}
+
+/// The test holds the reducer write guard, spawns the gate, and yields once,
+/// so the gate runs to its first pending await — the reducer read. A request
+/// written while the gate waits there must be seen, not erased.
+#[tokio::test]
+async fn idle_dequeue_requeue_gate_request_during_gate_evaluation_is_not_erased() {
+    for stage in IDLE_REQUEUE_GATE_STAGES {
+        let mut gate = IdleRequeueGate::new(true);
+        gate.command(ReducerCommand::AddToQueue("alpha".to_string()))
+            .await;
+        gate.settled_stop(ReducerCommand::DequeueChange("alpha".to_string()))
+            .await;
+        gate.command(ReducerCommand::AddToQueue("alpha".to_string()))
+            .await;
+
+        let guard = gate.shared().write().await;
+        let executor = gate.executor.clone();
+        let call =
+            tokio::spawn(async move { executor.admission_gates_reject("alpha", stage).await });
+        tokio::task::yield_now().await;
+        assert!(!call.is_finished(), "the gate waits for the reducer read");
+        let (request, _) = gate.queue.request_stop("alpha").await;
+        drop(guard);
+
+        assert!(
+            call.await.expect("gate task"),
+            "the new request refuses admission"
+        );
+        assert_eq!(gate.dequeued_events(), 1);
+        drop(request);
+    }
+}
+
+/// A complete second stop — request, applied dequeue, acknowledgement — lands
+/// while the gate waits for the reducer read. The gate must decide on the
+/// eligibility it reads afterwards, which the second dequeue revoked.
+#[tokio::test]
+async fn idle_dequeue_requeue_gate_settled_stop_during_gate_evaluation_refuses_on_fresh_eligibility(
+) {
+    for stage in IDLE_REQUEUE_GATE_STAGES {
+        let mut gate = IdleRequeueGate::new(true);
+        gate.command(ReducerCommand::AddToQueue("alpha".to_string()))
+            .await;
+        gate.settled_stop(ReducerCommand::DequeueChange("alpha".to_string()))
+            .await;
+        gate.command(ReducerCommand::AddToQueue("alpha".to_string()))
+            .await;
+
+        let mut guard = gate.shared().write().await;
+        let executor = gate.executor.clone();
+        let call =
+            tokio::spawn(async move { executor.admission_gates_reject("alpha", stage).await });
+        tokio::task::yield_now().await;
+        assert!(!call.is_finished(), "the gate waits for the reducer read");
+        let (request, _) = gate.queue.request_stop("alpha").await;
+        assert!(matches!(
+            guard.apply_command(ReducerCommand::DequeueChange("alpha".to_string())),
+            crate::orchestration::state::ReduceOutcome::Changed(_)
+        ));
+        assert!(gate.queue.acknowledge_stop(&request).await);
+        drop(guard);
+
+        assert!(
+            call.await.expect("gate task"),
+            "the second dequeue revoked eligibility"
+        );
+        assert_eq!(gate.dequeued_events(), 1);
+        drop(request);
+    }
+}

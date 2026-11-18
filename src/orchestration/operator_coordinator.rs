@@ -696,7 +696,7 @@ impl OperatorApplication {
         match self
             .run_control
             .operator()
-            .commit_stop_and_dequeue(&change_id, apply_commit)
+            .commit_stop_and_dequeue(&pending, apply_commit)
             .await
         {
             Ok(OperatorOutcome::Dequeued {

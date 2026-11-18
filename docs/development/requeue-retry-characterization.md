@@ -282,43 +282,83 @@ frontends. Existing caller tests (for example the
 `settled_apply_limit_*` cases in `web::remote_control_api::tests`) remain the
 compatibility checks for them.
 
-### Observed: no-live-task dequeue / requeue (not a contract)
+### Idle stop-and-dequeue requeue (fix-idle-dequeue-requeue)
 
-Recorded from two one-off local probes during Apply. The probes were not
-committed and nothing below is asserted. The setup in both was: real
-persistent scheduler, real `DynamicQueue` and operator service, budget
-pre-spent to `5/5`, reducer Error, no live task.
+A stop of a row with no registered execution handle still writes its stop
+marker, because two no-handle cases depend on it: a refused stop of a row in
+preparation, and a dispatch waiting for an execution slot. Before this change
+nothing consumed that marker after an idle dequeue, so the admission gate
+answered the operator's next ordinary requeue with `ChangeDequeued`.
 
-1. First probe: `stop_and_dequeue` returned `Dequeued` with the row `not
-   queued`. `add_to_queue` was accepted (`queued`). The scheduler re-analysed
-   it, but its admission gate found the stop marker that `request_cancellation`
-   leaves even when no handle is registered. The gate cleared the marker and
-   emitted `ChangeDequeued`, so the row settled `not queued` again. No Apply
-   was dispatched (0 executions), and the budget was never consulted.
-2. Second probe (adding a second requeue): the persistent scheduler published
-   `AllCompleted` without evaluating the requeue. The row stayed `queued` with
-   0 executions for the 20 s window, so no dispatch outcome was observed. The
-   result is inconclusive and was not retried.
+Implemented contract (process memory only; nothing persists):
 
-Tension, recorded rather than repaired: for an Error row with no live task,
-a stop marker that outlives `stop_and_dequeue` swallows the next ordinary
-requeue. Whether a later requeue then reaches dispatch-time budget exhaustion
-was not observed. Any change to this is a separate, explicitly approved change.
+- `DynamicQueue` keeps, per change, the marker (`requested` or
+  `acknowledged`) and a count of open stop requests that is *not* part of the
+  marker. Every stop request holds a `StopRequest` handle inside its
+  `PendingTermination`; dropping the last clone closes the request. Legacy
+  consumers that `clear_stopped` remove the marker, never the count.
+- The operator service acknowledges a stop only when its `DequeueChange`
+  (graceful) or `StopChange` (force-stop) returned `Changed`, while it still
+  holds the reducer write guard, and only when the settling request is the
+  single open request for the change. Refused, timed-out, reducer-rejected, and
+  overlapped stops leave the marker `requested`.
+- The admission gate (`admission_gates_reject`, both call sites) reads the
+  reducer's ordinary-queue eligibility and settles the marker in one queue
+  call (`settle_stop_at_admission`) under the reducer read guard. Only an
+  acknowledged marker on an eligible (re-admitted) row is released, silently;
+  every other marker is consumed and refuses with `ChangeDequeued`, as before.
+  The guard is dropped before any event is sent.
+- Lock order: mutation lock → reducer `RwLock` → `DynamicQueue.stopped`.
+  Queue methods never touch the reducer and hold `stopped` across no await.
 
-#### Opt-in reproduction (diagnostic, not a contract)
+Budget, failed-marker, retry-edge, reducer, and dependency semantics are
+unchanged. An ordinary requeue releases nothing. With the budget exhausted the
+requeue now reaches workspace preparation and is refused by the existing
+dispatch-time reservation (typed iteration-limit `ProcessingError`, reducer
+record 5/5, no `ApplyStarted`); a configured `pre_apply` / `on_error` hook runs
+on that path, as for any exhausted change that reaches dispatch.
 
-The first probe is now reproducible on the real persistent scheduler loop by
-two `#[ignore]` rows in `src/parallel/tests/requeue_contract.rs`:
+#### Test mapping
+
+| Filter | Rows | Location | Evidence |
+|---|---|---|---|
+| `idle_dequeue_requeue_marker` | 9 | `src/tui/queue.rs` | unit, default suite |
+| `idle_dequeue_requeue_service` | 5 | `src/orchestration/operator_command/tests.rs` | unit, default suite |
+| `idle_dequeue_requeue_gate` | 7 | `src/parallel/tests/executor.rs` | integration (in-memory), default suite |
+| `idle_dequeue_requeue_loop` | 4 | `src/parallel/tests/requeue_contract.rs` | integration, `#[ignore]` (Git + shell) |
 
 ```
-cargo test --locked --lib idle_dequeue_requeue_diagnostic -- --include-ignored --nocapture
+cargo test --locked --lib idle_dequeue_requeue_marker -- --nocapture
+cargo test --locked --lib idle_dequeue_requeue_service -- --nocapture
+cargo test --locked --lib idle_dequeue_requeue_gate -- --nocapture
+cargo test --locked --lib idle_dequeue_requeue_loop -- --include-ignored --nocapture
 ```
 
-`…_partial_budget_reaches_one_apply` is deliberately RED: with `2/5` spent it
-expects one later Apply at attempt 3 and observes `ChangeDequeued`, zero
-executions, attempts still 2. `…_exhausted_budget_grants_no_allowance` passes:
-zero executions and attempts still `5/5`, though the requeue is swallowed by the
-same stop marker before the budget is consulted. The second probe's result is a
-fixture effect: a scheduler started with no changes and no queue intent returns
-`AllCompleted` at once, so the rows wait for `PersistentSchedulerIdle` first.
-The repair is proposed in OpenSpec change `fix-idle-dequeue-requeue`.
+Loop rows: `…_partial_budget_reaches_one_apply` (2/5 → one `ApplyStarted`,
+attempt 3, failed marker kept, no scheduler `ChangeDequeued`);
+`…_exhausted_budget_is_refused_by_the_reservation` (5/5 → preparation, then
+the typed iteration-limit refusal); `…_two_idle_stops_then_one_requeue_reach_one_apply`;
+`…_leftover_queue_hint_does_not_dispatch_twice` (4/5 → one preparation and
+one execution, attempt 5, iteration-limit record 5/5, no scheduler
+`ChangeDequeued`; pins the in-flight and terminal-error gates' treatment of a
+leftover hint).
+
+Leftover-hint row budget: the row starts at 4/5 rather than 2/5. At 2/5 the
+in-task Apply loop re-runs the failing script inside the single dispatch
+until the budget reaches 5/5 (one preparation, three executions), which says
+nothing about the hint. With one attempt left the script runs exactly once,
+and a second dispatch stays observable, because at an exhausted budget it
+still reaches `WorkspacePreparationStarted` before the reservation refuses it.
+
+#### Fixture versus live limits
+
+All rows run inside the library test process with fixtures: in-memory
+reducer, real `DynamicQueue`, real operator service, and (loop rows only) the
+real persistent scheduler with a disposable Git repository and shell Apply
+script. They are not a live CLI, deployed owner, TUI / `/api/v2` /
+`cflx client` / MCP caller, or real agent proof. A real slot waiter that is
+stopped, dequeued, and requeued is not built as a loop row (the scheduler
+publishes nothing between its pre-permit gate and the slot wait, so such a row
+would depend on timing); its release rests on the direct gate rows. The
+pre-existing late-commit window (a stop's commit does not check that the row
+it dequeues is still the admission it stopped) is neither opened nor closed.

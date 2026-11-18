@@ -42,6 +42,7 @@ use crate::orchestration::proposal_refresh::{
     RefreshRequest,
 };
 use crate::orchestration::state::{OrchestratorState, ReduceOutcome, ReducerCommand};
+use crate::tui::queue::StopRequest;
 
 /// Default bound for waiting on confirmed task termination during stop-and-dequeue.
 pub const DEFAULT_CANCELLATION_TIMEOUT: Duration = Duration::from_secs(30);
@@ -1620,6 +1621,15 @@ impl TerminationWaiter {
     }
 }
 
+/// What issuing one stop request produced.
+pub struct StopRequestOutcome {
+    /// Termination waiter, `None` when no cancellation handle is registered.
+    pub waiter: Option<TerminationWaiter>,
+    /// Identity of the open stop request, `None` for ports that do not track
+    /// one. A request without identity is never acknowledged.
+    pub request: Option<Arc<StopRequest>>,
+}
+
 /// An issued cancellation whose confirmed termination has not been awaited yet.
 ///
 /// Kept as a value so the wait happens *outside* whatever serialization gate
@@ -1631,6 +1641,10 @@ pub struct PendingTermination {
     change_id: String,
     waiter: TerminationWaiter,
     timeout: Duration,
+    /// The open stop request this termination belongs to, when the queue port
+    /// tracks request identity. Clones share one handle; the request closes
+    /// when the last clone is dropped, on every exit path.
+    stop_request: Option<Arc<StopRequest>>,
 }
 
 impl PendingTermination {
@@ -1808,6 +1822,28 @@ pub trait QueuePort: Send + Sync {
         &self,
         change_id: &str,
     ) -> std::result::Result<Option<TerminationWaiter>, String>;
+
+    /// Issue cancellation for a change as one identified stop request.
+    ///
+    /// The default carries no request identity, so ports without one stay
+    /// fail-closed: their stops are never acknowledged.
+    async fn request_stop(
+        &self,
+        change_id: &str,
+    ) -> std::result::Result<StopRequestOutcome, String> {
+        self.request_cancellation(change_id)
+            .await
+            .map(|waiter| StopRequestOutcome {
+                waiter,
+                request: None,
+            })
+    }
+
+    /// Acknowledge that `request`'s stop settled with an applied reducer stop.
+    ///
+    /// Called only on `ReduceOutcome::Changed`, while the caller still holds
+    /// the reducer write guard. The default acknowledges nothing.
+    async fn acknowledge_stop(&self, _request: &StopRequest) {}
 
     /// Wake the scheduler without changing queue contents.
     async fn notify_scheduler(&self);
@@ -2638,7 +2674,7 @@ impl OperatorCommandService {
         // No evidence port on this convenience path: it is the single-caller
         // shape used where nothing consumes explanatory Git evidence, and an
         // unproven commit is reported as unknown rather than guessed.
-        self.commit_stop_and_dequeue(change_id, ApplyCommitEvidence::unknown())
+        self.commit_stop_and_dequeue(&pending, ApplyCommitEvidence::unknown())
             .await
     }
 
@@ -2664,15 +2700,20 @@ impl OperatorCommandService {
         let display_status = self.display_status(change_id).await;
         let was_active = is_active_status(&display_status);
 
-        let waiter = match self.queue.request_cancellation(change_id).await {
+        // A refused begin returns before the request handle is stored, so the
+        // request closes on that error return and can never be acknowledged.
+        let (waiter, stop_request) = match self.queue.request_stop(change_id).await {
             Err(message) => {
                 return Err(OperatorCommandError::CancellationFailed {
                     change_id: change_id.to_string(),
                     message,
                 })
             }
-            Ok(Some(waiter)) => waiter,
-            Ok(None) if was_active => {
+            Ok(outcome) => (outcome.waiter, outcome.request),
+        };
+        let waiter = match waiter {
+            Some(waiter) => waiter,
+            None if was_active => {
                 // An active change without a handle cannot be proven terminated,
                 // so dequeue must not be applied.
                 return Err(OperatorCommandError::MissingCancellationHandle {
@@ -2680,13 +2721,14 @@ impl OperatorCommandService {
                 });
             }
             // Idle/queued rows have no task to terminate.
-            Ok(None) => TerminationWaiter::already_terminated(),
+            None => TerminationWaiter::already_terminated(),
         };
 
         Ok(PendingTermination {
             change_id: change_id.to_string(),
             waiter,
             timeout: self.cancellation_timeout,
+            stop_request,
         })
     }
 
@@ -2698,9 +2740,10 @@ impl OperatorCommandService {
     /// state is what decides whether a dequeue is still correct.
     pub async fn commit_stop_and_dequeue(
         &self,
-        change_id: &str,
+        pending: &PendingTermination,
         apply_commit: ApplyCommitEvidence,
     ) -> OperatorResult<OperatorOutcome> {
+        let change_id = pending.change_id();
         // Commit the dequeue and its mark revocation as one indivisible mutation:
         // the same guard event reconciliation takes, so the `ChangeDequeued` edge
         // this produces cannot land between the two halves.
@@ -2719,6 +2762,15 @@ impl OperatorCommandService {
                 // running".
                 .unwrap_or(ExecutionPhase::Unknown);
             let outcome = guard.apply_command(ReducerCommand::DequeueChange(change_id.to_string()));
+            // Acknowledge inside this write section, and only for an applied
+            // dequeue: the admission gate settles the marker under the reducer
+            // read guard, so it can never observe the acknowledgement without
+            // the dequeue it describes.
+            if matches!(outcome, ReduceOutcome::Changed(_)) {
+                if let Some(request) = pending.stop_request.as_deref() {
+                    self.queue.acknowledge_stop(request).await;
+                }
+            }
             (phase, outcome)
         };
         if matches!(reduce_outcome, ReduceOutcome::NoOp) {
@@ -2846,15 +2898,19 @@ impl OperatorCommandService {
         // own completion handshake. A target with no registered handle has no
         // task to unwind, which is the dequeue-only case and the already-killed
         // race alike.
-        let waiter = match self.queue.request_cancellation(change_id).await {
+        let (waiter, stop_request) = match self.queue.request_stop(change_id).await {
             Err(message) => {
                 return Err(OperatorCommandError::CancellationFailed {
                     change_id: change_id.to_string(),
                     message,
                 })
             }
-            Ok(Some(waiter)) => waiter,
-            Ok(None) => TerminationWaiter::already_terminated(),
+            Ok(outcome) => (
+                outcome
+                    .waiter
+                    .unwrap_or_else(TerminationWaiter::already_terminated),
+                outcome.request,
+            ),
         };
 
         Ok(PendingForceStop {
@@ -2862,6 +2918,7 @@ impl OperatorCommandService {
                 change_id: change_id.to_string(),
                 waiter,
                 timeout: self.cancellation_timeout,
+                stop_request,
             },
             execution_id,
             terminated: kill.signalled(),
@@ -2904,7 +2961,15 @@ impl OperatorCommandService {
                 .change_runtime(&change_id)
                 .map(|runtime| project_phase(runtime, self.push_open(&change_id)))
                 .unwrap_or(ExecutionPhase::Unknown);
-            guard.apply_command(ReducerCommand::StopChange(change_id.clone()));
+            let outcome = guard.apply_command(ReducerCommand::StopChange(change_id.clone()));
+            // Same rule as the graceful commit: acknowledge only an applied
+            // settlement, inside this write section. The mark below is cleared
+            // regardless.
+            if matches!(outcome, ReduceOutcome::Changed(_)) {
+                if let Some(request) = pending.pending.stop_request.as_deref() {
+                    self.queue.acknowledge_stop(request).await;
+                }
+            }
             phase
         };
         self.marks.set(&change_id, false);
@@ -3459,6 +3524,21 @@ impl QueuePort for crate::tui::queue::DynamicQueue {
                 .await
                 .map(TerminationWaiter::new),
         )
+    }
+
+    async fn request_stop(
+        &self,
+        change_id: &str,
+    ) -> std::result::Result<StopRequestOutcome, String> {
+        let (request, done) = crate::tui::queue::DynamicQueue::request_stop(self, change_id).await;
+        Ok(StopRequestOutcome {
+            waiter: done.map(TerminationWaiter::new),
+            request: Some(Arc::new(request)),
+        })
+    }
+
+    async fn acknowledge_stop(&self, request: &StopRequest) {
+        crate::tui::queue::DynamicQueue::acknowledge_stop(self, request).await;
     }
 
     async fn notify_scheduler(&self) {
