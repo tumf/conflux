@@ -1,10 +1,161 @@
-# Finite `cflx run` error waiting and cleanup: characterization
+# Finite `cflx run` fatal exit, success, and signal cleanup
 
-This note records what `cflx run` **currently does** when its orchestrator
-returns `Err`, and how that differs from a normal successful run. It is
-characterization evidence for a later policy decision. It describes the
-implementation as it is and does not propose the desired behavior. No runtime
-code was changed to produce it.
+`cflx run` is a finite invocation. Since `fix-run-fatal-exit` (Beads
+`conflux-z6bg`) it constructs and runs the orchestrator **exactly once** and
+sends every outcome through one cleanup path in `src/main.rs` (the run arm,
+from the comment "One execution. Every outcome" onward):
+
+1. `ProcessStarted` is published after startup validation.
+2. A signal that already arrived skips dispatch and yields `Ok`.
+   Otherwise `working` is published, the orchestrator is constructed and run
+   with a fresh `CancellationToken`, and the existing 100 ms monitor cancels
+   that token when SIGTERM or SIGINT sets `signal_stop`. Run mode passes no
+   graceful-stop flag (`None`), because nothing in run mode could set one.
+3. The monitor is aborted and joined.
+4. On `Err` — from construction or from `run` — `blocked` is published with
+   the original diagnostic logged. On `Ok` nothing extra is published.
+5. `lifecycle.shutdown()` is awaited (publishing `process_stopping` and closing
+   the adapter's stdin), then the local API handle's `shutdown()` is awaited
+   when one was started.
+6. The original `Result` is returned: `Err` exits 1, `Ok` exits 0.
+
+There is no retry loop, `restart_requested`, `run_state`, or
+`force_stop_flag` any more. None of them had a writer: a `cflx run` owner binds
+no command executor, so no client or `/api/v2` command could ever request a
+retry. A returned `Err` used to publish `blocked` and then poll forever for
+that impossible retry (see *Historical characterization* below); it now ends
+the invocation by itself. Signal-to-cancellation semantics and the scheduler's
+own cancellation result are unchanged, so a signal during managed work still
+returns the scheduler's `Ok` and exits 0 — no 130/143 mapping was introduced.
+
+## How to run
+
+```bash
+cargo test --locked --test run_exit_tests run_fatal_exit -- --include-ignored --nocapture
+```
+
+The eight tests are real-process tests. They carry
+`#[cfg(all(unix, feature = "web-monitoring"))]` and
+`#[cfg_attr(not(feature = "heavy-tests"), ignore)]`, so the default suite
+lists them as ignored. `--include-ignored` (or `--features heavy-tests`, as in
+`make test-heavy`) runs them. Cargo's feature is called `heavy-tests`. There is
+no `heavy` feature.
+
+## Fixture and stimuli
+
+Each test builds its own temporary parent directory (`CharFixture`):
+
+- `repo/`: a Git repository with an initial commit and `openspec/changes/`.
+  The signal rows also commit one proposal, `char-managed-work`
+  (`proposal.md` plus one open task). This is the only Git worktree.
+- `home/`: an empty HOME; all `XDG_*` roots point inside it, so no global
+  configuration merges and any worktree the run creates stays disposable.
+- `config.jsonc`: an external configuration passed with `--config`.
+  `archive_command`, `analyze_command`, and `resolve_command` are `false`,
+  `acceptance_command` is empty, `use_llm_analysis` is `false`, no hook is
+  configured, `lifecycle_integration.command` names the recording adapter,
+  and `apply_command` names the fixture's own `apply.sh`.
+- `apply.sh`: for rows 1–4, it appends to `rec/apply-ran` and exits 1, so an
+  absent marker proves no apply was spawned. For rows 5–8 it is the managed
+  workload: it appends its own PID to `rec/leader-pids`, starts `sleep 600 &`,
+  appends that child's PID to `rec/child-pids`, appends `rec/started`, and
+  `wait`s.
+- `adapter.sh`: appends every lifecycle line to `rec/events.jsonl` and writes
+  `rec/adapter-eof` after stdin closes.
+- `rec/`: those recordings plus cflx stdout and stderr, written to files so a
+  long-lived child can never stall on a full pipe.
+
+Every child runs with `Command::env_clear` (only `PATH` kept) and the real
+`env!("CARGO_BIN_EXE_cflx")`. Network use is loopback only, and `--web` always
+uses `--web-port 0`. No AI command, shared owner, or real repository is used.
+
+- **Fatal stimulus (rows 1–2):** `cflx run --change absent-char-target
+  --dry-run`. The unknown explicit target passes startup and is rejected inside
+  `Orchestrator::run` by target resolution before any dispatch.
+- **Success stimulus (rows 3–4):** `cflx run --all --dry-run` with no changes.
+- **Signal stimulus (rows 5–8):** `cflx run --change char-managed-work`
+  without `--dry-run`. Readiness is the `started` barrier plus, on Linux, the
+  SIGTERM and SIGINT bits in `/proc/<pid>/status` `SigCgt`; exactly one signal
+  is then sent to the cflx process.
+
+## Matrix and verified results
+
+| Row | Test | Asserted outcome |
+| --- | --- | --- |
+| 1 | `run_fatal_exit_unknown_target_non_web` | No signal is sent. Exit 1; stderr keeps `unknown change IDs: absent-char-target`. Lifecycle is exactly `process_started` → `working` → `blocked` → `process_stopping` (seq 1–4, protocol 1, mode `run`, cflx PID), one `working`. No `apply-ran` marker. After the reap: adapter EOF, stdout advertised only `unix://<git-common-dir>/cflx-api.sock`, the socket path is gone and connecting fails, and `repo_lock::acquire` succeeds. |
+| 2 | `run_fatal_exit_unknown_target_web` | Same as row 1, plus the `http://localhost:<port>` advertised on stdout refuses TCP connections after the reap. |
+| 3 | `run_fatal_exit_success_non_web` | No signal. Exit 0. Lifecycle `process_started` → `working` → `process_stopping`, no `blocked`. Same endpoint, socket, and lock release as row 1. |
+| 4 | `run_fatal_exit_success_web` | Same as row 3 plus TCP closure. |
+| 5 | `run_fatal_exit_signal_sigterm_non_web` | The workload's leader runs in its own process group (≠ cflx's). One SIGTERM. Exit 0 (the scheduler's existing `Ok` for a hook-free in-flight cancellation). The recorded leader, the recorded child, and every live member of the leader's process group are gone (checked from the recorded PIDs via `kill(0)`/`/proc`, zombies excluded — not from adapter EOF). Lifecycle starts with `process_started`, ends with `process_stopping`, is gap-free, contains exactly one `working` and no `blocked`; `rec/started` and `rec/leader-pids` each have one line (no restart, no second apply). Endpoints, socket, and lock released as in row 1. |
+| 6 | `run_fatal_exit_signal_sigterm_web` | Same as row 5 plus TCP closure. |
+| 7 | `run_fatal_exit_signal_sigint_non_web` | Same as row 5 with SIGINT. |
+| 8 | `run_fatal_exit_signal_sigint_web` | Same as row 7 plus TCP closure. |
+
+Owner metadata left on disk after exit is read only as identity (its endpoint
+list must match what stdout advertised), never as liveness: a finite failure
+shuts its endpoints down immediately after `blocked`, so the tests do not race
+a disappearing owner for live replies or read-only command refusal (which is
+covered elsewhere).
+
+The focused run on this change's candidate produced:
+
+```text
+running 8 tests
+test run_fatal_exit_success_non_web ... ok
+test run_fatal_exit_success_web ... ok
+test run_fatal_exit_unknown_target_non_web ... ok
+test run_fatal_exit_unknown_target_web ... ok
+test run_fatal_exit_signal_sigint_web ... ok
+test run_fatal_exit_signal_sigterm_web ... ok
+test run_fatal_exit_signal_sigint_non_web ... ok
+test run_fatal_exit_signal_sigterm_non_web ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 48 filtered out; finished in 0.15s
+```
+
+### Regression tests that depended on the historical wait
+
+`killing_the_lock_owner_releases_the_repository_lock` and
+`a_running_process_answers_the_default_socket_and_publishes_it` used an
+uncommitted repository, so their "long-running owner" was in fact the
+historical fatal wait (`git rev-parse HEAD` failed inside `Orchestrator::run`).
+With the finite contract that owner exits 1 at once. Both now use
+`BusyOwnerFixture`: a committed repository, isolated HOME/XDG, a complete
+configuration, and an apply command that records its process group and
+`exec sleep 120`s. Each test waits for that apply to start, keeps every
+original assertion, and the fixture's `Drop` kills only the recorded group.
+
+## Unexercised routes
+
+These are covered by the shared code path only and have no matrix row:
+
+- **Constructor `Err`:** an `Orchestrator::new` failure after lifecycle
+  initialization goes through the same `blocked` + cleanup + `Err` route as a
+  `run` error, but no test triggers it (the configuration is already loaded
+  and validated earlier in startup).
+- **Signal before dispatch:** a signal that arrives before `working` skips
+  dispatch and yields `Ok`/exit 0 with `process_started` then
+  `process_stopping`; this window is not exercised.
+- **Other fatal routes:** only the pre-dispatch target-classification `Err`
+  is exercised. Scheduler fatal-drain errors during managed work remain covered
+  by the scheduler's own regressions, not by this entrypoint matrix.
+- **Descendants and platforms:** only the managed leader and its direct child
+  inside the managed process group are checked. Processes that leave the group
+  (`setsid`, daemonization) are outside the contract. Outside Linux, handler
+  registration is not observable and is not asserted; Windows is out of scope.
+- **Adapter reaping:** adapter EOF shows only that the adapter saw stdin
+  close; the adapter is a grandchild of the test and its reaping is not
+  asserted.
+
+## Historical characterization (before `fix-run-fatal-exit`)
+
+This section records what `cflx run` **did** when its orchestrator
+returns `Err`, and how that differs from a normal successful run. It was
+characterization evidence for the policy decision that `fix-run-fatal-exit`
+later made. It describes the implementation at the inspected base only. The
+tests it names no longer exist: they were replaced by the `run_fatal_exit_`
+matrix above, and the line numbers refer to the inspected base, not to the
+current tree.
 
 - Change: `characterize-run-error-cleanup` (Beads `conflux-gyzq`)
 - Inspected base: `a3b6320f2` (`src/main.rs`, `src/orchestrator.rs`,
@@ -12,7 +163,7 @@ code was changed to produce it.
 - Tests: `tests/run_exit_tests.rs`, every name prefixed
   `run_error_characterization_`
 
-## How to run
+### How to run
 
 ```bash
 cargo test --locked --test run_exit_tests run_error_characterization -- --include-ignored --nocapture
@@ -25,7 +176,7 @@ lists them as ignored. `--include-ignored` (or `--features heavy-tests`, as in
 `make test-heavy`) runs them. Cargo's feature is called `heavy-tests`. There is
 no `heavy` feature.
 
-## Fixture and stimuli
+### Fixture and stimuli
 
 Each test builds its own temporary parent directory that contains:
 
@@ -60,9 +211,9 @@ involved.
 - **Success stimulus:** `cflx run --all --dry-run --config <fixture>`, with the
   same optional web flags. There are no changes, so the run succeeds without AI.
 
-## Row mapping and observed results
+### Row mapping and observed results
 
-| Row | Test | Observed outcome (current behavior) |
+| Row | Test | Observed outcome (historical behavior) |
 | --- | --- | --- |
 | 1 | `run_error_characterization_err_waits_then_sigterm_exits_non_web` | Lifecycle `process_started` → `working` → `blocked` (seq 1–3, protocol 1, mode `run`, child PID), with exactly one `working`. At `blocked`, the child is live, its Linux `SigCgt` has SIGTERM and SIGINT set, and the owner metadata lists only `unix://<git-common-dir>/cflx-api.sock`, which answers `/api/v2/health` 200. `cflx client --project-dir <repo> start --json` returns `operation: control_start`, `outcome: owner_not_command_capable`, exit 7. Afterwards the child is still live and the recording still has 3 events. After SIGTERM, `Child::wait` gives exit code 1, stderr keeps `unknown change IDs: absent-char-target`, the adapter EOF marker appears, and `process_stopping` is seq 4 with nothing else. The socket path is gone, connecting fails, and `repo_lock::acquire` succeeds. |
 | 2 | `run_error_characterization_err_waits_then_sigterm_exits_web` | Same as row 1. In addition, the owner metadata at `blocked` publishes exactly `[unix://…, http://localhost:<port>]`, and `GET /api/v2/health` over that TCP port returns 200 while blocked. After the joined exit, Unix connect and TCP connect both fail and the lock can be reacquired. |
@@ -88,7 +239,7 @@ test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 48 filtered out; fin
 Without `--include-ignored`, the same filter reports `0 passed; 0 failed;
 6 ignored`.
 
-## Flag reads, writes, and endpoint ownership (`src/main.rs`)
+### Flag reads, writes, and endpoint ownership (`src/main.rs`)
 
 | Flag | Created | Read | Written `true` by |
 | --- | --- | --- | --- |
@@ -122,10 +273,10 @@ Consequences:
   (socket absent, connect refused, lock reacquirable). They do not claim the
   two paths are equivalent internally.
 
-## Current behavior versus canonical policy
+### Historical behavior versus canonical policy
 
-These are tensions to resolve in a later change. This change does not resolve
-them.
+These were the tensions `fix-run-fatal-exit` resolved for the returned-`Err`
+route; they are kept as the record of why.
 
 - `openspec/specs/web-monitoring/spec.md`, *Requirement: HTTP Server
   Lifecycle*, *Scenario: Finite run cleans up listeners*: "WHEN orchestration
@@ -154,7 +305,7 @@ No exit code, recovery path, or compatibility guarantee for the `Err` case is
 defined by this note. The follow-up has to decide them, together with a
 rollback plan.
 
-## Limits of this evidence
+### Limits of this evidence
 
 - **Scope of `Err`:** only the target-classification `Err` from an unknown
   explicit target in `--dry-run` was exercised. Other scheduler or worker

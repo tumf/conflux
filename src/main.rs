@@ -1155,26 +1155,19 @@ async fn main() -> Result<()> {
                 context: lifecycle_process_context(),
             });
 
-            // Run mode control state for web control integration
-            // Run mode now supports retry and resume via outer loop.
-            use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+            // A finite run executes the orchestrator exactly once. There is no
+            // retry bridge, restart request, or force-stop control in run mode:
+            // `/api/v2` binds no command executor here, so nothing could ever
+            // ask this process to try again. A returned error therefore ends
+            // the invocation after the shared cleanup below instead of waiting
+            // for a retry that cannot arrive.
+            use std::sync::atomic::{AtomicBool, Ordering};
             use std::sync::Arc;
 
-            // Control state: 0 = Stopped, 1 = Running, 2 = Stopping
-            let run_state = Arc::new(AtomicU8::new(1)); // Start in Running state
-            let graceful_stop_flag = Arc::new(AtomicBool::new(false));
-            let force_stop_flag = Arc::new(AtomicBool::new(false));
-            let restart_requested = Arc::new(AtomicBool::new(false));
-
-            // `cflx run --web` has no control bridge: `/api/v2` executes every
-            // lifecycle command through the shared run-control service instead of
-            // enqueueing it onto a process-local channel, so there is nothing left
-            // for a bridge task to receive.
-
-            // Signal handler flags (shared across all iterations)
+            // The only stop source in run mode: SIGTERM/SIGINT set this flag and
+            // the monitor below turns it into orchestrator cancellation.
             let signal_stop = Arc::new(AtomicBool::new(false));
 
-            // Spawn signal handler tasks
             #[cfg(unix)]
             {
                 let signal_stop_sigterm = signal_stop.clone();
@@ -1197,154 +1190,102 @@ async fn main() -> Result<()> {
                 });
             }
 
-            // Clone normalized targets for use in restart loop: None means explicit --all.
+            // Normalized targets: None means explicit --all.
             let change_ids = args.normalized_target_changes();
-            let config_path = args.config.clone();
-            let max_iterations = args.max_iterations;
-            let max_concurrent = args.max_concurrent;
-            let dry_run = args.dry_run;
-            let no_resume = args.no_resume;
             let post_archive_action = args
                 .push
                 .clone()
                 .map(|remote| parallel::PostArchiveAction::PushToRemote { remote })
                 .unwrap_or_default();
 
-            // Outer loop for retry/restart support in Run mode
-            loop {
-                // Check for signal stop before starting new iteration
-                if signal_stop.load(Ordering::SeqCst) {
-                    info!("Signal stop detected, exiting");
-                    break;
-                }
-
+            // One execution. Every outcome — construction error, run error,
+            // normal completion, or signal cancellation — reaches the common
+            // cleanup below with its original Result; nothing escapes via `?`.
+            let run_result: Result<()> = if signal_stop.load(Ordering::SeqCst) {
+                // A signal that arrived before dispatch prevents starting work.
+                info!("Signal stop detected, exiting");
+                Ok(())
+            } else {
                 info!("Starting orchestrator");
                 lifecycle_handle
                     .publish_state(LifecycleState::Working, lifecycle_process_context());
-                let mut orchestrator = Orchestrator::new(
-                    change_ids.clone(),
-                    config_path.clone(),
-                    max_iterations,
-                    max_concurrent,
-                    dry_run,
-                    vcs_override,
-                    no_resume,
-                    post_archive_action.clone(),
-                )?;
 
-                orchestrator
-                    .set_lifecycle_handle(lifecycle_handle.clone(), workspace_context.clone());
+                let outcome: Result<()> = async {
+                    let mut orchestrator = Orchestrator::new(
+                        change_ids,
+                        args.config.clone(),
+                        args.max_iterations,
+                        args.max_concurrent,
+                        args.dry_run,
+                        vcs_override,
+                        args.no_resume,
+                        post_archive_action,
+                    )?;
 
-                // Invocation-scoped; reinstalled on every restart-loop iteration so
-                // an enabled run keeps its selected remote, base branch, and
-                // verification command across orchestrator reconstruction.
-                if let Some(runtime) = upstream_runtime.clone() {
-                    orchestrator.set_upstream_integration(runtime);
-                }
+                    orchestrator
+                        .set_lifecycle_handle(lifecycle_handle.clone(), workspace_context.clone());
 
-                #[cfg(feature = "web-monitoring")]
-                if let Some(ref web_state) = web_state_arc {
-                    orchestrator.set_web_state(web_state.clone()).await;
-                }
-
-                // Create a fresh cancel token for this run iteration
-                let cancel_token = tokio_util::sync::CancellationToken::new();
-
-                // Monitor stop flags and trigger cancellation for this iteration
-                // Note: graceful_stop is NOT monitored here - it's checked directly in orchestrator loop
-                // This allows CancelStop to clear the flag before orchestrator sees it
-                let monitor_token = cancel_token.clone();
-                let monitor_force = force_stop_flag.clone();
-                let monitor_signal = signal_stop.clone();
-                let monitor_handle = tokio::spawn(async move {
-                    loop {
-                        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-                        if monitor_signal.load(Ordering::SeqCst)
-                            || monitor_force.load(Ordering::SeqCst)
-                        {
-                            if monitor_force.load(Ordering::SeqCst) {
-                                info!("Force stop detected, cancelling orchestrator");
-                            } else {
-                                info!("Signal received, cancelling orchestrator");
-                            }
-                            monitor_token.cancel();
-                            break;
-                        }
+                    // Invocation-scoped upstream integration keeps its selected
+                    // remote, base branch, and verification command.
+                    if let Some(runtime) = upstream_runtime {
+                        orchestrator.set_upstream_integration(runtime);
                     }
-                });
 
-                let result = orchestrator
-                    .run(cancel_token, Some(graceful_stop_flag.clone()))
-                    .await;
+                    #[cfg(feature = "web-monitoring")]
+                    if let Some(ref web_state) = web_state_arc {
+                        orchestrator.set_web_state(web_state.clone()).await;
+                    }
 
-                // Cancel monitor task
-                monitor_handle.abort();
+                    let cancel_token = tokio_util::sync::CancellationToken::new();
 
-                // After orchestrator completes, update state
-                run_state.store(0, Ordering::SeqCst); // Stopped
-
-                // Handle result - wait for restart requests in both error and stopped states
-                match result {
-                    Err(e) => {
-                        error!("Orchestrator error: {}", e);
-                        // An error state waits for an operator retry decision.
-                        lifecycle_handle
-                            .publish_state(LifecycleState::Blocked, lifecycle_process_context());
-
-                        // Wait for retry request in error state
-                        // Keep checking restart_requested flag until user requests retry or signals stop
+                    // Turn a received signal into orchestrator cancellation.
+                    let monitor_token = cancel_token.clone();
+                    let monitor_signal = signal_stop.clone();
+                    let monitor_handle = tokio::spawn(async move {
                         loop {
-                            // Check if restart was requested
-                            if restart_requested.load(Ordering::SeqCst) {
-                                info!("Retry requested after error, will restart orchestrator");
+                            tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+                            if monitor_signal.load(Ordering::SeqCst) {
+                                info!("Signal received, cancelling orchestrator");
+                                monitor_token.cancel();
                                 break;
                             }
-
-                            // Check if force stop or signal was received (exit on those)
-                            if force_stop_flag.load(Ordering::SeqCst)
-                                || signal_stop.load(Ordering::SeqCst)
-                            {
-                                info!("Stop requested in error state, exiting");
-                                lifecycle.shutdown().await;
-                                return Err(e);
-                            }
-
-                            // Wait a bit before checking again (100ms polling interval)
-                            tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
                         }
+                    });
 
-                        info!("Continuing after error due to retry request");
-                    }
-                    Ok(()) => {
-                        // Successful completion — exit run mode immediately
-                        info!("Orchestrator completed successfully");
-                    }
+                    // Run mode has no graceful-stop writer, so no flag is passed.
+                    let result = orchestrator.run(cancel_token, None).await;
+
+                    // Stop and join the monitor before the shared cleanup.
+                    monitor_handle.abort();
+                    let _ = monitor_handle.await;
+
+                    result
                 }
+                .await;
 
-                // Check if restart was requested (Start/Retry from web UI or post-error/stop retry)
-                if restart_requested.swap(false, Ordering::SeqCst) {
-                    info!("Restarting orchestrator due to web control request");
-                    run_state.store(1, Ordering::SeqCst); // Back to Running
-                                                          // Reset stop flags for new run
-                    graceful_stop_flag.store(false, Ordering::SeqCst);
-                    force_stop_flag.store(false, Ordering::SeqCst);
-                    continue; // Restart loop
+                match &outcome {
+                    Err(e) => {
+                        error!("Orchestrator error: {}", e);
+                        lifecycle_handle
+                            .publish_state(LifecycleState::Blocked, lifecycle_process_context());
+                    }
+                    Ok(()) => info!("Orchestrator completed successfully"),
                 }
-
-                // No restart requested, exit loop
-                break;
-            }
+                outcome
+            };
 
             lifecycle.shutdown().await;
 
-            // Terminal completion stops the listeners and refresh task and
-            // removes the socket this run created, so a finite run needs no
-            // external signal to give its endpoint back. Error exits rely on the
-            // socket guard's drop for the same cleanup.
+            // Terminal completion — success, cancellation, or error — stops the
+            // listeners and refresh task and removes the socket this run
+            // created, so a finite run needs no external signal to give its
+            // endpoint back.
             #[cfg(feature = "web-monitoring")]
             if let Some((handle, _)) = started_api {
                 handle.shutdown().await;
             }
+
+            run_result?;
         }
 
         // Logs subcommand: read-only persistent log viewer. Intentionally runs before
