@@ -996,47 +996,125 @@ fn local_run_web_binds_a_real_port_and_publishes_its_url() {
     );
 }
 
+/// A committed repository whose `run --all` owner stays busy in one managed
+/// apply process until the test kills it.
+///
+/// Both the commit and the isolated HOME/XDG roots are required: a repository
+/// without `HEAD` makes `Orchestrator::run` return `Err`, and a finite run now
+/// exits on that error instead of waiting, so only real managed work keeps an
+/// owner alive. HOME/XDG point at a disposable tree so the worktree the owner
+/// creates never lands in the developer's real data directory. The apply
+/// command records its process-group leader so the test reaps exactly that
+/// group — a `SIGKILL`ed owner cannot clean it up itself.
+struct BusyOwnerFixture {
+    repo: tempfile::TempDir,
+    home: tempfile::TempDir,
+    apply_pgid: std::path::PathBuf,
+}
+
+impl BusyOwnerFixture {
+    fn new() -> Self {
+        let repo = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let apply_pgid = home.path().join("apply-pgid");
+        setup_empty_project(repo.path());
+        init_git_repo(repo.path());
+        add_change(repo.path(), "slow");
+        fs::write(
+            repo.path().join(".cflx.jsonc"),
+            serde_json::json!({
+                "apply_command": format!(
+                    "echo $$ >> '{}'; exec sleep 120",
+                    apply_pgid.display()
+                ),
+                "archive_command": "echo archive",
+                "analyze_command": "echo analyze",
+                "resolve_command": "echo resolve",
+                "acceptance_command": "",
+                "use_llm_analysis": false,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        git(repo.path(), &["add", "-A"]);
+        git(repo.path(), &["commit", "--quiet", "-m", "initial"]);
+        Self {
+            repo,
+            home,
+            apply_pgid,
+        }
+    }
+
+    fn path(&self) -> &Path {
+        self.repo.path()
+    }
+
+    fn spawn_owner(&self) -> KillOnDrop {
+        let home = self.home.path();
+        KillOnDrop(
+            Command::new(env!("CARGO_BIN_EXE_cflx"))
+                .args(["run", "--all"])
+                .current_dir(self.path())
+                .env("HOME", home)
+                .env("XDG_CONFIG_HOME", home.join(".config"))
+                .env("XDG_DATA_HOME", home.join(".local/share"))
+                .env("XDG_STATE_HOME", home.join(".local/state"))
+                .env("XDG_CACHE_HOME", home.join(".cache"))
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("failed to spawn cflx run"),
+        )
+    }
+
+    /// Wait (bounded) until the managed apply process has started.
+    fn wait_for_apply(&self) {
+        let start = Instant::now();
+        while !fs::read_to_string(&self.apply_pgid).is_ok_and(|raw| raw.ends_with('\n')) {
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "the owner never started its managed apply process"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+impl Drop for BusyOwnerFixture {
+    fn drop(&mut self) {
+        // Reap only the process groups this fixture's apply command recorded.
+        #[cfg(unix)]
+        {
+            for pgid in fs::read_to_string(&self.apply_pgid)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| line.trim().parse::<libc::pid_t>().ok())
+                .filter(|pgid| *pgid > 1)
+            {
+                unsafe {
+                    libc::kill(-pgid, libc::SIGKILL);
+                }
+            }
+        }
+    }
+}
+
 /// Abnormal termination of the lock owner releases ownership.
 ///
 /// The owner is a real child process holding the OS advisory lock, so this
 /// proves file-descriptor release semantics rather than in-process cleanup.
 #[test]
 fn killing_the_lock_owner_releases_the_repository_lock() {
-    let tmp = tempfile::tempdir().unwrap();
-    setup_empty_project(tmp.path());
-    init_git_repo(tmp.path());
-
     // A long-running local orchestration process: `run` blocks on the apply
     // command, so it holds the repository lock until it is killed.
-    add_change(tmp.path(), "slow");
-    fs::write(
-        tmp.path().join(".cflx.jsonc"),
-        r#"{
-  "apply_command": "sleep 120",
-  "archive_command": "echo archive",
-  "analyze_command": "echo analyze",
-  "acceptance_command": "",
-  "use_llm_analysis": false
-}
-"#,
-    )
-    .unwrap();
-
-    let mut owner = KillOnDrop(
-        Command::new(env!("CARGO_BIN_EXE_cflx"))
-            .args(["run", "--all"])
-            .current_dir(tmp.path())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("failed to spawn cflx run"),
-    );
+    let fixture = BusyOwnerFixture::new();
+    let mut owner = fixture.spawn_owner();
 
     // Wait until the child actually owns the lock, proven by the owner metadata
     // naming its PID. Polling with a competing `run` instead would race the
     // child for the lock: a probe that wins it orchestrates indefinitely behind
     // an unbounded pipe read, hanging this test and the whole suite with it.
-    let owner_file = repo_lock::discover_common_dir(tmp.path())
+    let owner_file = repo_lock::discover_common_dir(fixture.path())
         .expect("git common dir")
         .join(repo_lock::OWNER_FILE_NAME);
     let owner_pid = owner.0.id();
@@ -1050,10 +1128,11 @@ fn killing_the_lock_owner_releases_the_repository_lock() {
         );
         std::thread::sleep(Duration::from_millis(100));
     }
+    fixture.wait_for_apply();
 
     // Ownership is exclusive while it lasts: with the child holding the lock, a
     // competing invocation is rejected with the conflict diagnostic.
-    let output = cflx_output(tmp.path(), &["run", "--all"]);
+    let output = cflx_output(fixture.path(), &["run", "--all"]);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         !output.status.success() && stderr.contains(CONFLICT_HEADLINE),
@@ -1063,7 +1142,7 @@ fn killing_the_lock_owner_releases_the_repository_lock() {
     owner.0.kill().unwrap();
     owner.0.wait().unwrap();
 
-    let reacquired = repo_lock::acquire(tmp.path(), InvocationMode::Run)
+    let reacquired = repo_lock::acquire(fixture.path(), InvocationMode::Run)
         .expect("lock must be acquirable after the owner is killed");
     assert!(reacquired.is_some());
 }
@@ -1157,33 +1236,10 @@ fn default_run_serves_the_repository_socket_and_cleans_it_up() {
 #[test]
 #[cfg(all(unix, feature = "web-monitoring"))]
 fn a_running_process_answers_the_default_socket_and_publishes_it() {
-    let tmp = tempfile::tempdir().unwrap();
-    setup_empty_project(tmp.path());
-    init_git_repo(tmp.path());
-    add_change(tmp.path(), "slow");
-    fs::write(
-        tmp.path().join(".cflx.jsonc"),
-        r#"{
-  "apply_command": "sleep 120",
-  "archive_command": "echo archive",
-  "analyze_command": "echo analyze",
-  "acceptance_command": "",
-  "use_llm_analysis": false
-}
-"#,
-    )
-    .unwrap();
-    let socket = default_socket_path(tmp.path());
+    let fixture = BusyOwnerFixture::new();
+    let socket = default_socket_path(fixture.path());
 
-    let mut owner = KillOnDrop(
-        Command::new(env!("CARGO_BIN_EXE_cflx"))
-            .args(["run", "--all"])
-            .current_dir(tmp.path())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("failed to spawn cflx run"),
-    );
+    let mut owner = fixture.spawn_owner();
 
     let start = Instant::now();
     while !socket.exists() {
@@ -1194,6 +1250,7 @@ fn a_running_process_answers_the_default_socket_and_publishes_it() {
         );
         std::thread::sleep(Duration::from_millis(50));
     }
+    fixture.wait_for_apply();
 
     // Owner-only permissions, and a real HTTP answer over the socket.
     {
@@ -1208,7 +1265,7 @@ fn a_running_process_answers_the_default_socket_and_publishes_it() {
     );
 
     // The conflict diagnostic reports the endpoint the owner actually bound.
-    let competing = cflx_output(tmp.path(), &["run", "--all"]);
+    let competing = cflx_output(fixture.path(), &["run", "--all"]);
     let stderr = assert_rejected_as_lock_conflict(&competing, "competing run with a bound socket");
     assert!(
         stderr.contains(&format!("unix://{}", socket.display())),
@@ -2933,24 +2990,29 @@ fn verification_frontmatter_line_endings_cli_defective_sources_fail_before_evide
     assert_eq!(cli_gate_runs(&counter), 1, "empty controls run nothing");
 }
 
-// ── Finite-run error waiting and cleanup characterization ──────────────────
+// ── Finite-run fatal exit, success, and signal cleanup ─────────────────────
 //
-// These tests characterize what `cflx run` *currently does* when the
-// orchestrator returns `Err` (it publishes lifecycle `blocked` and waits for a
-// signal) and when it succeeds (it exits on its own). They are characterization
-// evidence for a later policy decision, not a statement of desired behavior;
-// see `docs/development/run-error-characterization.md` for the row mapping.
+// These tests pin the finite `cflx run` contract: the orchestrator executes
+// exactly once, and every outcome — a returned `Err`, normal success, or
+// signal cancellation during managed work — goes through the same lifecycle
+// and endpoint cleanup before the process returns its original result. A
+// returned `Err` exits 1 on its own; there is no retry to wait for. The earlier
+// characterization of the historical wait-for-retry behavior is kept, labelled
+// historical, in `docs/development/run-error-characterization.md`.
 //
 // Every case drives the real compiled binary against a disposable committed Git
 // repository with an external configuration, an empty disposable HOME/XDG
 // tree, and a cleared environment, so no global configuration, credential, AI
 // command, or shared owner is reachable. The error stimulus is a real
 // target-classification `Err`: `--change absent-char-target --dry-run` passes
-// startup and is rejected inside `Orchestrator::run` before any AI command.
+// startup and is rejected inside `Orchestrator::run` before any agent. The
+// signal stimulus is a real managed apply process — an external shell script
+// that records its own PID and a background child's PID, then waits.
 //
-// Lifecycle events recorded by a local adapter are the state barrier; elapsed
-// time is never used as liveness evidence, and the generous deadlines below only
-// turn a hang into a failure.
+// Lifecycle events recorded by a local adapter and marker files written by the
+// fixture's own scripts are the state barriers; elapsed time is never used as
+// liveness evidence, and the generous deadlines below only turn a hang into a
+// failure.
 
 /// Safeguard deadline for every observable barrier; never a correctness bound.
 #[cfg(all(unix, feature = "web-monitoring"))]
@@ -2960,13 +3022,28 @@ const CHAR_DEADLINE: Duration = Duration::from_secs(60);
 #[cfg(all(unix, feature = "web-monitoring"))]
 const CHAR_ABSENT_TARGET: &str = "absent-char-target";
 
-/// One disposable characterization fixture.
+/// The committed proposal the managed-work fixture dispatches.
+#[cfg(all(unix, feature = "web-monitoring"))]
+const CHAR_MANAGED_TARGET: &str = "char-managed-work";
+
+/// What the fixture's `apply_command` does.
+#[cfg(all(unix, feature = "web-monitoring"))]
+enum CharApply {
+    /// Leaves an `apply-ran` marker and fails: proof that no agent was spawned
+    /// whenever the marker is absent.
+    Marker,
+    /// A managed, long-lived workload: records its own PID, a background
+    /// child's PID, and a `started` barrier, then waits for both.
+    ManagedWorkload,
+}
+
+/// One disposable fixture.
 ///
 /// Layout under a private temporary parent:
 /// `repo/` (the only Git worktree), `home/` (empty HOME and XDG roots),
-/// `rec/` (adapter recording, EOF marker, and captured cflx output),
-/// `adapter.sh`, and `config.jsonc`. Runtime and recording artifacts therefore
-/// live outside the fixture worktree.
+/// `rec/` (adapter recording, EOF marker, apply markers, and captured cflx
+/// output), `adapter.sh`, `apply.sh`, and `config.jsonc`. Runtime and recording
+/// artifacts therefore live outside the fixture worktree.
 #[cfg(all(unix, feature = "web-monitoring"))]
 struct CharFixture {
     _root: tempfile::TempDir,
@@ -2977,8 +3054,15 @@ struct CharFixture {
 }
 
 #[cfg(all(unix, feature = "web-monitoring"))]
+fn write_executable(path: &Path, content: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::write(path, content).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(all(unix, feature = "web-monitoring"))]
 impl CharFixture {
-    fn new() -> Self {
+    fn new(apply: CharApply) -> Self {
         let root = tempfile::tempdir().expect("fixture root");
         let repo = root.path().join("repo");
         let home = root.path().join("home");
@@ -2988,6 +3072,10 @@ impl CharFixture {
         }
         fs::create_dir_all(repo.join("openspec/changes")).unwrap();
         init_git_repo(&repo);
+        if matches!(apply, CharApply::ManagedWorkload) {
+            add_change(&repo, CHAR_MANAGED_TARGET);
+            git(&repo, &["add", "openspec"]);
+        }
         git(
             &repo,
             &["commit", "--quiet", "--allow-empty", "-m", "initial"],
@@ -2997,27 +3085,37 @@ impl CharFixture {
         // the per-line redirect) to the external recording, and a separate EOF
         // marker is written once stdin closes.
         let adapter = root.path().join("adapter.sh");
-        fs::write(
+        write_executable(
             &adapter,
-            format!(
+            &format!(
                 "#!/bin/sh\nwhile IFS= read -r line; do printf '%s\\n' \"$line\" >> '{events}'; done\necho eof >> '{eof}'\n",
                 events = rec.join("events.jsonl").display(),
                 eof = rec.join("adapter-eof").display(),
             ),
-        )
-        .unwrap();
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&adapter, fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        );
 
-        // Every command that could reach an agent is `false`; acceptance is
-        // disabled and LLM analysis is off.
+        let apply_script = root.path().join("apply.sh");
+        let apply_body = match apply {
+            CharApply::Marker => format!(
+                "#!/bin/sh\necho ran >> '{marker}'\nexit 1\n",
+                marker = rec.join("apply-ran").display(),
+            ),
+            CharApply::ManagedWorkload => format!(
+                "#!/bin/sh\necho $$ >> '{leader}'\nsleep 600 &\necho $! >> '{child}'\necho started >> '{started}'\nwait\n",
+                leader = rec.join("leader-pids").display(),
+                child = rec.join("child-pids").display(),
+                started = rec.join("started").display(),
+            ),
+        };
+        write_executable(&apply_script, &apply_body);
+
+        // Every other command that could reach an agent is `false`; acceptance
+        // is disabled, LLM analysis is off, and no hook is configured.
         let config = root.path().join("config.jsonc");
         fs::write(
             &config,
             serde_json::json!({
-                "apply_command": "false",
+                "apply_command": apply_script.display().to_string(),
                 "archive_command": "false",
                 "analyze_command": "false",
                 "resolve_command": "false",
@@ -3057,17 +3155,16 @@ impl CharFixture {
         command
     }
 
-    /// Spawn `cflx run <args> --dry-run --config <external>` with stdout and
-    /// stderr redirected to external files, so a deliberately waiting child can
-    /// never stall on a full pipe.
-    fn spawn_run(&self, args: &[&str], web: bool) -> CharChild {
+    /// Spawn `cflx run <args> [--dry-run] --config <external>` with stdout and
+    /// stderr redirected to external files, so a long-lived child can never
+    /// stall on a full pipe.
+    fn spawn_run(&self, args: &[&str], web: bool, dry_run: bool) -> CharChild {
         let mut command = self.command();
-        command
-            .arg("run")
-            .args(args)
-            .arg("--dry-run")
-            .arg("--config");
-        command.arg(&self.config);
+        command.arg("run").args(args);
+        if dry_run {
+            command.arg("--dry-run");
+        }
+        command.arg("--config").arg(&self.config);
         if web {
             command.args(["--web", "--web-port", "0"]);
         }
@@ -3101,6 +3198,16 @@ impl CharFixture {
         String::from_utf8_lossy(&fs::read(self.rec.join("stderr")).unwrap_or_default()).into()
     }
 
+    /// Non-empty lines of an external recording file.
+    fn record_lines(&self, name: &str) -> Vec<String> {
+        fs::read_to_string(self.rec.join(name))
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(str::to_string)
+            .collect()
+    }
+
     /// Complete recorded lifecycle lines; a trailing partial line is ignored.
     fn events(&self) -> Vec<serde_json::Value> {
         let raw = fs::read_to_string(self.rec.join("events.jsonl")).unwrap_or_default();
@@ -3114,25 +3221,24 @@ impl CharFixture {
             .collect()
     }
 
-    /// Wait (bounded) until the recording satisfies `ready`.
-    fn wait_for_events(
-        &self,
-        what: &str,
-        ready: impl Fn(&[serde_json::Value]) -> bool,
-    ) -> Vec<serde_json::Value> {
+    /// Wait (bounded) until the managed workload has recorded its leader PID,
+    /// its child PID, and its `started` barrier, in that order.
+    fn wait_for_workload_started(&self) -> (libc::pid_t, libc::pid_t) {
         let start = Instant::now();
-        loop {
-            let events = self.events();
-            if ready(&events) {
-                return events;
-            }
+        while self.record_lines("started").is_empty() {
             assert!(
                 start.elapsed() < CHAR_DEADLINE,
-                "{what} never recorded; events={events:?} stderr={}",
+                "the managed workload never started; stderr={}",
                 self.stderr()
             );
             std::thread::sleep(Duration::from_millis(20));
         }
+        let parse = |name: &str| -> libc::pid_t {
+            let lines = self.record_lines(name);
+            assert_eq!(lines.len(), 1, "{name} recorded once: {lines:?}");
+            lines[0].trim().parse().expect("recorded pid")
+        };
+        (parse("leader-pids"), parse("child-pids"))
     }
 
     /// Wait (bounded) for the adapter to acknowledge stdin EOF.
@@ -3214,7 +3320,108 @@ impl Drop for CharChild {
     }
 }
 
-/// Assert a lifecycle prefix: versioned, `run` mode, the child's PID, and
+/// Emergency guard for the fixture's own managed workload.
+///
+/// If an assertion fails before cflx has cleaned the workload up, this kills
+/// exactly the process group the fixture's apply script recorded, plus its
+/// recorded child. It never touches any other process and is never the
+/// asserted cleanup route.
+#[cfg(all(unix, feature = "web-monitoring"))]
+struct ManagedWorkloadGuard {
+    pgid: libc::pid_t,
+    pids: Vec<libc::pid_t>,
+}
+
+#[cfg(all(unix, feature = "web-monitoring"))]
+impl Drop for ManagedWorkloadGuard {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            unsafe {
+                libc::kill(-self.pgid, libc::SIGKILL);
+                for pid in &self.pids {
+                    libc::kill(*pid, libc::SIGKILL);
+                }
+            }
+        }
+    }
+}
+
+/// True while `pid` names a live (non-zombie) process.
+#[cfg(all(unix, feature = "web-monitoring"))]
+fn process_alive(pid: libc::pid_t) -> bool {
+    if unsafe { libc::kill(pid, 0) } != 0 {
+        return false;
+    }
+    // A zombie still answers kill(0) until its (new) parent reaps it; it no
+    // longer runs anything, so it does not count as a surviving process.
+    #[cfg(target_os = "linux")]
+    if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) {
+        if let Some(state) = stat
+            .rsplit(')')
+            .next()
+            .and_then(|rest| rest.split_whitespace().next())
+        {
+            return state != "Z" && state != "X";
+        }
+    }
+    true
+}
+
+/// True while any process remains in process group `pgid`.
+#[cfg(all(unix, feature = "web-monitoring"))]
+fn process_group_alive(pgid: libc::pid_t) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        // Scan /proc for a live, non-zombie member of the group.
+        let Ok(entries) = fs::read_dir("/proc") else {
+            return unsafe { libc::kill(-pgid, 0) } == 0;
+        };
+        for entry in entries.flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse::<libc::pid_t>().ok())
+            else {
+                continue;
+            };
+            let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                continue;
+            };
+            let Some(rest) = stat.rsplit(')').next() else {
+                continue;
+            };
+            let fields: Vec<&str> = rest.split_whitespace().collect();
+            // fields[0] = state, fields[2] = pgrp
+            if fields.len() > 2
+                && fields[2].parse::<libc::pid_t>().ok() == Some(pgid)
+                && fields[0] != "Z"
+                && fields[0] != "X"
+            {
+                return true;
+            }
+        }
+        false
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        unsafe { libc::kill(-pgid, 0) == 0 }
+    }
+}
+
+/// Wait (bounded) until `alive` turns false.
+#[cfg(all(unix, feature = "web-monitoring"))]
+fn wait_until_gone(what: &str, alive: impl Fn() -> bool) {
+    let start = Instant::now();
+    while alive() {
+        assert!(
+            start.elapsed() < CHAR_DEADLINE,
+            "{what} survived the run's cleanup"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Assert a lifecycle sequence: versioned, `run` mode, the child's PID, and
 /// gap-free sequence numbers starting at 1, with the given kinds/states.
 #[cfg(all(unix, feature = "web-monitoring"))]
 fn assert_lifecycle(events: &[serde_json::Value], pid: u32, expected: &[(&str, Option<&str>)]) {
@@ -3251,9 +3458,9 @@ fn working_count(events: &[serde_json::Value]) -> usize {
 /// Linux only: the signal dispositions the child has actually installed.
 ///
 /// The signal-handler tasks are spawned before `working`, but each registers
-/// inside its own task, so `blocked` alone is not a registration barrier. The
+/// inside its own task, so no lifecycle event is a registration barrier. The
 /// caught-signal mask is. Other Unix targets have no equivalent here and are
-/// left uncharacterized rather than assumed.
+/// left unverified rather than assumed.
 #[cfg(all(target_os = "linux", feature = "web-monitoring"))]
 fn wait_for_caught_signals(pid: u32, signals: &[libc::c_int]) {
     let start = Instant::now();
@@ -3281,30 +3488,7 @@ fn wait_for_caught_signals(pid: u32, signals: &[libc::c_int]) {
 #[cfg(all(unix, feature = "web-monitoring", not(target_os = "linux")))]
 fn wait_for_caught_signals(_pid: u32, _signals: &[libc::c_int]) {
     // Handler registration is not observable here; this boundary is documented
-    // as uncharacterized outside Linux.
-}
-
-/// One HTTP GET over loopback TCP; true only for a `200` reply.
-#[cfg(all(unix, feature = "web-monitoring"))]
-fn tcp_health_ok(port: u16) -> bool {
-    use std::io::{Read, Write};
-    let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", port)) else {
-        return false;
-    };
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .expect("read timeout");
-    if stream
-        .write_all(b"GET /api/v2/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-        .is_err()
-    {
-        return false;
-    }
-    let mut raw = String::new();
-    if stream.read_to_string(&mut raw).is_err() {
-        return false;
-    }
-    raw.starts_with("HTTP/1.1 200")
+    // as unverified outside Linux.
 }
 
 /// The loopback port of an `http://localhost:<port>` endpoint.
@@ -3316,157 +3500,16 @@ fn http_endpoint_port(endpoint: &str) -> u16 {
         .unwrap_or_else(|| panic!("not a loopback http endpoint: {endpoint}"))
 }
 
-/// Shared body of rows 1–4: error wait, live checkpoint, then one signal.
+/// After the child is reaped: the adapter saw EOF, the advertised endpoints are
+/// closed, the socket entry is gone, and the repository lock is reacquirable.
+///
+/// Endpoints are taken from the run's own stdout advertisement; retained owner
+/// metadata is read only as identity, never as liveness.
 #[cfg(all(unix, feature = "web-monitoring"))]
-fn characterize_error_then_signal(web: bool, signal: libc::c_int) {
-    let fixture = CharFixture::new();
-    let socket = fixture.socket();
-    let mut child = fixture.spawn_run(&["--change", CHAR_ABSENT_TARGET], web);
-    let pid = child.pid();
-
-    // Blocked checkpoint: the real orchestrator Err has been published.
-    let events = fixture.wait_for_events("lifecycle blocked", |events| {
-        events.iter().any(|event| event["state"] == "blocked")
-    });
-    assert_lifecycle(
-        &events,
-        pid,
-        &[
-            ("process_started", None),
-            ("state_changed", Some("working")),
-            ("state_changed", Some("blocked")),
-        ],
-    );
-    assert!(child.is_running(), "the child must be live at blocked");
-    wait_for_caught_signals(pid, &[libc::SIGTERM, libc::SIGINT]);
-
-    // Endpoints discovered from the owner metadata the live child published.
-    let metadata = fixture
-        .owner_metadata()
-        .expect("owner metadata while blocked");
-    assert_eq!(metadata.pid, Some(pid), "metadata names the blocked child");
-    let endpoints: Vec<String> = metadata
-        .available_endpoints()
-        .into_iter()
-        .map(str::to_string)
-        .collect();
-    assert_eq!(
-        endpoints.first().map(String::as_str),
-        Some(format!("unix://{}", socket.display()).as_str()),
-        "the default repository socket is the first endpoint: {endpoints:?}"
-    );
-    assert!(
-        socket_health_ok(&socket),
-        "the Unix endpoint must answer while blocked"
-    );
-    let tcp_port = if web {
-        assert_eq!(endpoints.len(), 2, "web adds exactly one TCP endpoint");
-        let port = http_endpoint_port(&endpoints[1]);
-        assert!(
-            tcp_health_ok(port),
-            "the TCP endpoint must answer while blocked"
-        );
-        Some(port)
-    } else {
-        assert_eq!(
-            endpoints.len(),
-            1,
-            "no TCP endpoint without --web: {endpoints:?}"
-        );
-        None
-    };
-
-    // Read-only owner: a client start is refused, and nothing is admitted.
-    let refused = fixture
-        .command()
-        .args(["client", "--project-dir"])
-        .arg(&fixture.repo)
-        .args(["start", "--json"])
-        .output()
-        .expect("client start");
-    let envelope: serde_json::Value = serde_json::from_slice(&refused.stdout)
-        .unwrap_or_else(|e| panic!("client envelope: {e}; stdout={:?}", refused.stdout));
-    assert_eq!(envelope["operation"], "control_start", "{envelope}");
-    assert_eq!(
-        envelope["outcome"], "owner_not_command_capable",
-        "{envelope}"
-    );
-    assert_eq!(refused.status.code(), Some(7), "{envelope}");
-    assert!(child.is_running(), "the refusal must not end the child");
-    let events = fixture.events();
-    assert_eq!(working_count(&events), 1, "no second working: {events:?}");
-    assert_eq!(events.len(), 3, "nothing after blocked yet: {events:?}");
-
-    // One signal, then a direct-child reap.
-    child.signal(signal);
-    let status = child.reap();
-    assert!(
-        !status.success(),
-        "signal after Err must return Err: {status:?}"
-    );
-    assert_eq!(status.code(), Some(1), "Err exit status: {status:?}");
-    let stderr = fixture.stderr();
-    assert!(
-        stderr.contains(&format!("unknown change IDs: {CHAR_ABSENT_TARGET}")),
-        "the unknown-target diagnostic is preserved: {stderr}"
-    );
-
+fn assert_owned_resources_released(fixture: &CharFixture, web: bool) {
     fixture.wait_for_adapter_eof();
-    let events = fixture.events();
-    assert_lifecycle(
-        &events,
-        pid,
-        &[
-            ("process_started", None),
-            ("state_changed", Some("working")),
-            ("state_changed", Some("blocked")),
-            ("process_stopping", None),
-        ],
-    );
 
-    assert!(!socket.exists(), "the owned socket must be removed");
-    assert!(std::os::unix::net::UnixStream::connect(&socket).is_err());
-    if let Some(port) = tcp_port {
-        assert!(
-            std::net::TcpStream::connect(("127.0.0.1", port)).is_err(),
-            "the TCP listener must be closed after exit"
-        );
-    }
-    let lock = repo_lock::acquire(&fixture.repo, InvocationMode::Run).expect("lock");
-    assert!(lock.is_some(), "the repository lock must be reacquirable");
-}
-
-/// Shared body of rows 5–6: normal success exits without a signal.
-#[cfg(all(unix, feature = "web-monitoring"))]
-fn characterize_normal_success(web: bool) {
-    let fixture = CharFixture::new();
     let socket = fixture.socket();
-    let mut child = fixture.spawn_run(&["--all"], web);
-    let pid = child.pid();
-
-    let status = child.reap();
-    assert_eq!(
-        status.code(),
-        Some(0),
-        "success exits 0 without a signal: stderr={}",
-        fixture.stderr()
-    );
-
-    fixture.wait_for_adapter_eof();
-    let events = fixture.events();
-    assert_lifecycle(
-        &events,
-        pid,
-        &[
-            ("process_started", None),
-            ("state_changed", Some("working")),
-            ("process_stopping", None),
-        ],
-    );
-    assert!(events.iter().all(|event| event["state"] != "blocked"));
-
-    // Endpoints captured from the run's own output; the retained metadata is
-    // inspected for what it says, not assumed live.
     let stdout = fixture.stdout();
     let unix_uri = format!("unix://{}", socket.display());
     assert!(stdout.contains(&unix_uri), "stdout={stdout}");
@@ -3495,54 +3538,218 @@ fn characterize_normal_success(web: bool) {
     }
 
     assert!(!socket.exists(), "the owned socket must be removed");
+    assert!(std::os::unix::net::UnixStream::connect(&socket).is_err());
     let lock = repo_lock::acquire(&fixture.repo, InvocationMode::Run).expect("lock");
     assert!(lock.is_some(), "the repository lock must be reacquirable");
 }
 
-/// Row 1: orchestrator Err, then SIGTERM, without `--web`.
-#[test]
+/// Shared body of rows 1–2: a returned orchestrator `Err` exits 1 on its own.
 #[cfg(all(unix, feature = "web-monitoring"))]
-#[cfg_attr(not(feature = "heavy-tests"), ignore)]
-fn run_error_characterization_err_waits_then_sigterm_exits_non_web() {
-    characterize_error_then_signal(false, libc::SIGTERM);
+fn fatal_unknown_target(web: bool) {
+    let fixture = CharFixture::new(CharApply::Marker);
+    let mut child = fixture.spawn_run(&["--change", CHAR_ABSENT_TARGET], web, true);
+    let pid = child.pid();
+
+    // No signal is ever sent: the run must end by itself.
+    let status = child.reap();
+    let stderr = fixture.stderr();
+    assert_eq!(
+        status.code(),
+        Some(1),
+        "Err exit status: {status:?} stderr={stderr}"
+    );
+    assert!(
+        stderr.contains(&format!("unknown change IDs: {CHAR_ABSENT_TARGET}")),
+        "the unknown-target diagnostic is preserved: {stderr}"
+    );
+
+    assert_owned_resources_released(&fixture, web);
+    let events = fixture.events();
+    assert_lifecycle(
+        &events,
+        pid,
+        &[
+            ("process_started", None),
+            ("state_changed", Some("working")),
+            ("state_changed", Some("blocked")),
+            ("process_stopping", None),
+        ],
+    );
+    assert_eq!(working_count(&events), 1, "no retry: {events:?}");
+    assert!(
+        !fixture.rec.join("apply-ran").exists(),
+        "the pre-dispatch failure must spawn no agent"
+    );
 }
 
-/// Row 2: orchestrator Err, then SIGTERM, with `--web`.
-#[test]
+/// Shared body of rows 3–4: normal success exits 0 without a signal.
 #[cfg(all(unix, feature = "web-monitoring"))]
-#[cfg_attr(not(feature = "heavy-tests"), ignore)]
-fn run_error_characterization_err_waits_then_sigterm_exits_web() {
-    characterize_error_then_signal(true, libc::SIGTERM);
+fn finite_success(web: bool) {
+    let fixture = CharFixture::new(CharApply::Marker);
+    let mut child = fixture.spawn_run(&["--all"], web, true);
+    let pid = child.pid();
+
+    let status = child.reap();
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "success exits 0 without a signal: stderr={}",
+        fixture.stderr()
+    );
+
+    assert_owned_resources_released(&fixture, web);
+    let events = fixture.events();
+    assert_lifecycle(
+        &events,
+        pid,
+        &[
+            ("process_started", None),
+            ("state_changed", Some("working")),
+            ("process_stopping", None),
+        ],
+    );
+    assert!(events.iter().all(|event| event["state"] != "blocked"));
+    assert!(!fixture.rec.join("apply-ran").exists(), "nothing to apply");
 }
 
-/// Row 3: orchestrator Err, then SIGINT, without `--web`.
-#[test]
+/// Shared body of rows 5–8: one signal during managed work cancels the run,
+/// which keeps the scheduler's existing `Ok` result and cleans up the managed
+/// leader and its child.
 #[cfg(all(unix, feature = "web-monitoring"))]
-#[cfg_attr(not(feature = "heavy-tests"), ignore)]
-fn run_error_characterization_err_waits_then_sigint_exits_non_web() {
-    characterize_error_then_signal(false, libc::SIGINT);
+fn signal_during_managed_work(web: bool, signal: libc::c_int) {
+    let fixture = CharFixture::new(CharApply::ManagedWorkload);
+    let mut child = fixture.spawn_run(&["--change", CHAR_MANAGED_TARGET], web, false);
+    let pid = child.pid();
+
+    // Readiness: the managed workload is running and the handlers are caught.
+    let (leader, workload_child) = fixture.wait_for_workload_started();
+    let pgid = unsafe { libc::getpgid(leader) };
+    assert!(
+        pgid > 0,
+        "the managed leader {leader} must be alive at start"
+    );
+    let _guard = ManagedWorkloadGuard {
+        pgid,
+        pids: vec![leader, workload_child],
+    };
+    assert_ne!(
+        pgid,
+        unsafe { libc::getpgid(pid as libc::pid_t) },
+        "the managed workload runs in its own process group"
+    );
+    assert!(process_alive(workload_child), "the workload child is live");
+    wait_for_caught_signals(pid, &[libc::SIGTERM, libc::SIGINT]);
+    assert!(child.is_running(), "cflx must be live during managed work");
+    let events = fixture.events();
+    assert!(
+        events.iter().all(|event| event["state"] != "blocked"),
+        "nothing failed before the signal: {events:?}"
+    );
+
+    // Exactly one signal, then a direct-child reap.
+    child.signal(signal);
+    let status = child.reap();
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "signal cancellation keeps the scheduler's Ok result: {status:?} stderr={}",
+        fixture.stderr()
+    );
+
+    // Reaping proof from externally recorded PIDs, not adapter EOF.
+    wait_until_gone("the managed leader", || process_alive(leader));
+    wait_until_gone("the managed child", || process_alive(workload_child));
+    wait_until_gone("the managed process group", || process_group_alive(pgid));
+
+    assert_owned_resources_released(&fixture, web);
+    let events = fixture.events();
+    assert_eq!(
+        events.first().map(|event| event["kind"].clone()),
+        Some(serde_json::json!("process_started")),
+        "{events:?}"
+    );
+    assert_eq!(
+        events.last().map(|event| event["kind"].clone()),
+        Some(serde_json::json!("process_stopping")),
+        "{events:?}"
+    );
+    for (index, event) in events.iter().enumerate() {
+        assert_eq!(event["mode"], "run", "{event}");
+        assert_eq!(event["pid"], pid, "{event}");
+        assert_eq!(event["sequence"], index as u64 + 1, "{event}");
+    }
+    assert!(
+        events.iter().all(|event| event["state"] != "blocked"),
+        "cancellation publishes no blocked: {events:?}"
+    );
+    assert_eq!(working_count(&events), 1, "no restart: {events:?}");
+    assert_eq!(
+        fixture.record_lines("started").len(),
+        1,
+        "the workload must not be started a second time"
+    );
 }
 
-/// Row 4: orchestrator Err, then SIGINT, with `--web`.
+/// Row 1: unknown target returns `Err` and exits 1, without `--web`.
 #[test]
 #[cfg(all(unix, feature = "web-monitoring"))]
 #[cfg_attr(not(feature = "heavy-tests"), ignore)]
-fn run_error_characterization_err_waits_then_sigint_exits_web() {
-    characterize_error_then_signal(true, libc::SIGINT);
+fn run_fatal_exit_unknown_target_non_web() {
+    fatal_unknown_target(false);
 }
 
-/// Row 5: normal success exits without a signal, without `--web`.
+/// Row 2: unknown target returns `Err` and exits 1, with `--web`.
 #[test]
 #[cfg(all(unix, feature = "web-monitoring"))]
 #[cfg_attr(not(feature = "heavy-tests"), ignore)]
-fn run_error_characterization_success_exits_without_signal_non_web() {
-    characterize_normal_success(false);
+fn run_fatal_exit_unknown_target_web() {
+    fatal_unknown_target(true);
 }
 
-/// Row 6: normal success exits without a signal, with `--web`.
+/// Row 3: normal success exits without a signal, without `--web`.
 #[test]
 #[cfg(all(unix, feature = "web-monitoring"))]
 #[cfg_attr(not(feature = "heavy-tests"), ignore)]
-fn run_error_characterization_success_exits_without_signal_web() {
-    characterize_normal_success(true);
+fn run_fatal_exit_success_non_web() {
+    finite_success(false);
+}
+
+/// Row 4: normal success exits without a signal, with `--web`.
+#[test]
+#[cfg(all(unix, feature = "web-monitoring"))]
+#[cfg_attr(not(feature = "heavy-tests"), ignore)]
+fn run_fatal_exit_success_web() {
+    finite_success(true);
+}
+
+/// Row 5: SIGTERM during managed work, without `--web`.
+#[test]
+#[cfg(all(unix, feature = "web-monitoring"))]
+#[cfg_attr(not(feature = "heavy-tests"), ignore)]
+fn run_fatal_exit_signal_sigterm_non_web() {
+    signal_during_managed_work(false, libc::SIGTERM);
+}
+
+/// Row 6: SIGTERM during managed work, with `--web`.
+#[test]
+#[cfg(all(unix, feature = "web-monitoring"))]
+#[cfg_attr(not(feature = "heavy-tests"), ignore)]
+fn run_fatal_exit_signal_sigterm_web() {
+    signal_during_managed_work(true, libc::SIGTERM);
+}
+
+/// Row 7: SIGINT during managed work, without `--web`.
+#[test]
+#[cfg(all(unix, feature = "web-monitoring"))]
+#[cfg_attr(not(feature = "heavy-tests"), ignore)]
+fn run_fatal_exit_signal_sigint_non_web() {
+    signal_during_managed_work(false, libc::SIGINT);
+}
+
+/// Row 8: SIGINT during managed work, with `--web`.
+#[test]
+#[cfg(all(unix, feature = "web-monitoring"))]
+#[cfg_attr(not(feature = "heavy-tests"), ignore)]
+fn run_fatal_exit_signal_sigint_web() {
+    signal_during_managed_work(true, libc::SIGINT);
 }

@@ -24,5 +24,6 @@ The repository SHALL maintain bounded isolated process tests of finite run fatal
 #### Scenario: Verification remains valid after archive
 - **WHEN** cargo test --locked --test run_exit_tests run_fatal_exit -- --include-ignored --nocapture runs
 - **THEN** all eight named matrix process tests execute with zero failures and zero ignored in the explicit run
+- **AND** the eight tests are run_fatal_exit_unknown_target_{non_web,web}, run_fatal_exit_success_{non_web,web}, run_fatal_exit_signal_sigterm_{non_web,web} and run_fatal_exit_signal_sigint_{non_web,web}, and no test keeps the run_error_characterization_ prefix
 - **AND** permanent documentation distinguishes historical results, current verified outcomes and unexercised routes
 - **AND** failure cleanup kills and reaps owned children without touching unrelated resources
