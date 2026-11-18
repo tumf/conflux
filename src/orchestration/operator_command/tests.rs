@@ -4043,3 +4043,124 @@ async fn requeue_retry_characterization_row9_stop_and_dequeue_clears_event_seede
 
 /// Candidate proposal refresh through the shared service.
 mod refresh;
+
+// ============================================================================
+// unify-requeue-retry-contract, row 5: Start-selected marked Error
+// ============================================================================
+
+/// Row 5 of the requeue/retry contract (`docs/development/
+/// requeue-retry-characterization.md`): a marked terminal Error in `Stopped`
+/// mode is retried through the shared Start transaction exactly once.
+///
+/// Integration-scoped over the real operator service and the real
+/// [`crate::orchestration::run_control::RunControlService`]; the scheduler is
+/// the shared recording double, so no boundary is spawned. This row proves the
+/// service-side effects only — one `RetryError`, one target-specific
+/// `TerminalError` edge, the restored mark, and refusal while stopping. Whether
+/// the scheduler releases budget for that edge is row 1's scheduler assertion
+/// (`parallel::tests::requeue_contract`), not this test's.
+#[tokio::test]
+async fn requeue_retry_contract_start_selected_error_publishes_one_edge() {
+    use crate::orchestration::run_control::testing::{RecordingScheduler, SchedulerCall};
+    use crate::orchestration::run_control::{
+        ResolveReservations, RunCommandKind, RunControlError, RunControlOutcome, RunControlService,
+        SchedulerEffect, StartEligibility,
+    };
+
+    let fixture = fixture(&[RRC_ALPHA, RRC_SIBLING]);
+    rrc_seed_error_with_history(&fixture.state, RRC_ALPHA).await;
+    let sibling_before = rrc_retained(&fixture.state, RRC_SIBLING).await;
+    let scheduler = Arc::new(RecordingScheduler::new());
+    let run_control = RunControlService::new(
+        fixture.state.clone(),
+        Arc::new(OperatorCommandService::new(
+            fixture.state.clone(),
+            fixture.queue.clone(),
+            fixture.hooks.clone(),
+            fixture.marks.clone(),
+        )),
+        scheduler.clone(),
+        Arc::new(ResolveReservations::new()),
+        Arc::new(StartEligibility::new()),
+    );
+    fixture.marks.set(RRC_ALPHA, true);
+    let error_before = rrc_retained(&fixture.state, RRC_ALPHA).await;
+    assert_eq!(error_before.display_status, "error");
+    assert_eq!(error_before.iteration_limit, Some((2, 2)));
+
+    // Refused while stopping, with no effect of any kind.
+    let snapshot_before = fixture.snapshot(RRC_ALPHA).await;
+    let refused = run_control
+        .start(OperatorMode::Stopping)
+        .await
+        .expect_err("Start is refused while the run is stopping");
+    assert!(
+        matches!(
+            refused,
+            RunControlError::InvalidMode {
+                command: RunCommandKind::Start,
+                mode: OperatorMode::Stopping,
+            }
+        ),
+        "unexpected refusal: {refused:?}"
+    );
+    assert_eq!(fixture.snapshot(RRC_ALPHA).await, snapshot_before);
+    assert_eq!(rrc_retained(&fixture.state, RRC_ALPHA).await, error_before);
+    assert!(fixture.queue.explicit_retry_edges().is_empty());
+    assert!(scheduler.calls().is_empty(), "no boundary was touched");
+
+    // Once stop settled, the same marked Error is a retry-class Start target.
+    let outcome = run_control
+        .start(OperatorMode::Stopped)
+        .await
+        .expect("a marked terminal Error is startable once stop settled");
+    assert_eq!(
+        outcome,
+        RunControlOutcome::RunDispatched {
+            change_ids: vec![RRC_ALPHA.to_string()],
+            explicit_retry: true,
+            scheduler: SchedulerEffect::Started,
+            excluded: Vec::new(),
+        }
+    );
+    assert_eq!(
+        fixture.queue.explicit_retry_edges(),
+        vec![(RRC_ALPHA.to_string(), RetryEdgeAuthority::TerminalError)],
+        "exactly one target-specific terminal-error edge"
+    );
+    assert_eq!(
+        scheduler.calls(),
+        vec![SchedulerCall::Started {
+            targets: vec![RRC_ALPHA.to_string()],
+            explicit_retry: true,
+        }],
+        "one boundary starts, with explicit-retry semantics"
+    );
+    assert!(
+        fixture.marks.is_marked(RRC_ALPHA),
+        "the accepted retry route restores the execution mark"
+    );
+    assert_eq!(
+        rrc_retained(&fixture.state, RRC_ALPHA).await,
+        RrcRetained {
+            display_status: "queued".to_string(),
+            apply_count: 0,
+            iteration_limit: None,
+            has_error_history: false,
+            stalled: false,
+        },
+        "one RetryError consumed the terminal Error and its retained evidence"
+    );
+    let repeated = fixture.state.write().await.apply_command(
+        crate::orchestration::state::ReducerCommand::RetryError(RRC_ALPHA.to_string()),
+    );
+    assert!(
+        matches!(repeated, crate::orchestration::state::ReduceOutcome::NoOp),
+        "the Error was already consumed by exactly one RetryError: {repeated:?}"
+    );
+    assert_eq!(
+        rrc_retained(&fixture.state, RRC_SIBLING).await,
+        sibling_before
+    );
+    assert!(!fixture.marks.is_marked(RRC_SIBLING));
+}

@@ -795,8 +795,12 @@ pub enum ApplyBudgetReservation {
 /// The single per-change, active-run owner of the configured `max_iterations`
 /// Apply-dispatch budget.
 ///
-/// One instance is created per process run and shared by CLI, TUI, and
-/// remote-controlled execution. Every configured Apply-agent dispatch for a change —
+/// One instance is owned by each scheduler boundary (one per
+/// `ParallelExecutor`), whichever of CLI, TUI, or remote-controlled execution
+/// started it; a later boundary in the same process owns a fresh one. Ordinary
+/// queue intent, marks, dequeue followed by requeue, acceptance-stall retry,
+/// reconciliation, and scheduler wake-up never reset it. Every configured
+/// Apply-agent dispatch for a change —
 /// ordinary implementation, command-failure recovery, Acceptance FAIL-to-Apply
 /// repair, task-format repair, empty-WIP escalation, and final-commit repair —
 /// reserves from the same per-change total. Command-queue transport retries stay
@@ -883,8 +887,9 @@ impl ApplyBudget {
 
     /// Drop all accounting for `change_id`.
     ///
-    /// Used by explicit lifecycle boundaries that restart a change's Apply
-    /// sequence within the same process; a process restart clears everything by
+    /// Called once per accepted terminal-error explicit-retry edge, when the
+    /// scheduler boundary that owns this budget consumes that edge; no other
+    /// route releases it. A later boundary or a process restart starts empty by
     /// construction because the map lives only in memory.
     pub fn reset(&self, change_id: &str) {
         self.lock().remove(change_id);
