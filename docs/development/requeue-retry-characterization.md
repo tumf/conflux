@@ -304,3 +304,21 @@ Tension, recorded rather than repaired: for an Error row with no live task,
 a stop marker that outlives `stop_and_dequeue` swallows the next ordinary
 requeue. Whether a later requeue then reaches dispatch-time budget exhaustion
 was not observed. Any change to this is a separate, explicitly approved change.
+
+#### Opt-in reproduction (diagnostic, not a contract)
+
+The first probe is now reproducible on the real persistent scheduler loop by
+two `#[ignore]` rows in `src/parallel/tests/requeue_contract.rs`:
+
+```
+cargo test --locked --lib idle_dequeue_requeue_diagnostic -- --include-ignored --nocapture
+```
+
+`…_partial_budget_reaches_one_apply` is deliberately RED: with `2/5` spent it
+expects one later Apply at attempt 3 and observes `ChangeDequeued`, zero
+executions, attempts still 2. `…_exhausted_budget_grants_no_allowance` passes:
+zero executions and attempts still `5/5`, though the requeue is swallowed by the
+same stop marker before the budget is consulted. The second probe's result is a
+fixture effect: a scheduler started with no changes and no queue intent returns
+`AllCompleted` at once, so the rows wait for `PersistentSchedulerIdle` first.
+The repair is proposed in OpenSpec change `fix-idle-dequeue-requeue`.

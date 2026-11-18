@@ -953,3 +953,257 @@ async fn requeue_retry_process_contract_stop_quiesces_then_one_reexecution() {
     assert_eq!(apply_started, 2, "two Apply starts were published in total");
     assert_eq!(fixture.pids("leader-pids").len(), 2);
 }
+
+// ============================================================================
+// Diagnostic (opt-in, RED): idle Error stop-and-dequeue, then ordinary requeue
+// ============================================================================
+//
+// OpenSpec change `fix-idle-dequeue-requeue` (Beads `conflux-4v92` residual).
+// Rows 1-7 above are unchanged. These rows drive the *real* persistent
+// scheduler loop for the one precondition row 2 bypasses and row 7 does not
+// have: a terminal Error row with no registered execution handle.
+
+/// What the full loop did with one ordinary requeue of an idle Error row that
+/// was stopped-and-dequeued while no execution handle was registered.
+#[cfg(unix)]
+#[derive(Debug)]
+struct IdleRequeueObservation {
+    /// `DynamicQueue::is_stopped` right after `stop_and_dequeue` returned.
+    stop_marker_after_dequeue: bool,
+    /// First scheduler decision for the requeued change: the stable variant
+    /// name of `ApplyStarted`, `ChangeDequeued`, or `ProcessingError`, or
+    /// `NoDecision` when none arrived within the safeguard.
+    first_decision: &'static str,
+    /// Variant names of every non-log event the scheduler published, in order.
+    trace: Vec<&'static str>,
+    /// Apply script executions recorded by the script itself.
+    executions: usize,
+    /// The scheduler's own Apply budget counter after the boundary closed.
+    attempts: u32,
+    /// The scheduler's own failed marker after the boundary closed.
+    failed_marker: bool,
+    /// Reducer display status after the boundary closed.
+    final_status: String,
+    /// `DynamicQueue::is_stopped` after the boundary closed.
+    stop_marker_at_close: bool,
+}
+
+/// Run one boundary: reducer Error with `pre_spent` Apply dispatches already
+/// reserved and a failed marker, no live task; `stop_and_dequeue`, then one
+/// `add_to_queue`. Every wait is an event or state barrier guarded by
+/// [`ProcessFixture::DEADLINE`]; nothing is asserted on elapsed time.
+#[cfg(unix)]
+async fn observe_idle_error_dequeue_then_requeue(pre_spent: u32) -> IdleRequeueObservation {
+    let fixture = ProcessFixture::new();
+    let config = OrchestratorConfig {
+        apply_command: Some(format!("{} {{change_id}}", fixture.apply_script.display())),
+        archive_command: Some("false".to_string()),
+        analyze_command: Some("false".to_string()),
+        acceptance_command: Some("false".to_string()),
+        resolve_command: Some("false".to_string()),
+        workspace_base_dir: Some(fixture.workspace_base.to_string_lossy().to_string()),
+        max_iterations: Some(MAX_ITERATIONS),
+        command_queue_stagger_delay_ms: Some(0),
+        command_queue_max_retries: Some(0),
+        command_queue_retry_delay_ms: Some(0),
+        command_queue_retry_if_duration_under_secs: Some(0),
+        command_inactivity_timeout_secs: Some(0),
+        command_inactivity_timeout_max_retries: Some(0),
+        command_max_runtime_secs: Some(0),
+        ..Default::default()
+    };
+
+    // Reducer: a settled terminal Error, never admitted in this boundary.
+    let state = Arc::new(RwLock::new(OrchestratorState::new(
+        vec![ALPHA.to_string()],
+        MAX_ITERATIONS,
+    )));
+    state
+        .write()
+        .await
+        .apply_execution_event(&ExecutionEvent::ProcessingError {
+            id: ALPHA.to_string(),
+            error: "apply failed".to_string(),
+        });
+    let queue = Arc::new(DynamicQueue::new());
+    let service = OperatorCommandService::new(
+        state.clone(),
+        queue.clone(),
+        Arc::new(NoopQueueHooks),
+        Arc::new(ExecutionMarkStore::new()),
+    );
+
+    // The dispatch owner applies every scheduler event to the shared reducer
+    // and republishes its variant name as the barrier the test waits on.
+    let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(1024);
+    let (decision_tx, mut decision_rx) = tokio::sync::mpsc::unbounded_channel::<&'static str>();
+    let forwarder_state = state.clone();
+    let forwarder = tokio::spawn(async move {
+        let mut trace = Vec::new();
+        while let Some(event) = event_rx.recv().await {
+            let (name, ownership) = crate::events::classify_event(&event);
+            let about_alpha = match &event {
+                ExecutionEvent::ApplyStarted { change_id, .. }
+                | ExecutionEvent::ChangeDequeued { change_id } => change_id == ALPHA,
+                ExecutionEvent::ProcessingError { id, .. } => id == ALPHA,
+                _ => false,
+            };
+            if !matches!(ownership, crate::events::EventOwnership::Log) {
+                trace.push(name);
+            }
+            let parked = matches!(event, ExecutionEvent::PersistentSchedulerIdle);
+            crate::events::dispatch_event(&forwarder_state, &[], event).await;
+            if about_alpha || parked {
+                let _ = decision_tx.send(name);
+            }
+        }
+        trace
+    });
+
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let mut executor = ParallelExecutor::new(fixture.repo.clone(), config, Some(event_tx));
+    executor.set_shared_orchestrator_state(state.clone());
+    executor.set_dynamic_queue(queue.clone());
+    executor.set_scheduler_lifetime(crate::parallel::SchedulerLifetime::Persistent);
+    executor.set_cancel_token(cancel.clone());
+    for _ in 0..pre_spent {
+        assert!(matches!(
+            executor.apply_budget.reserve(ALPHA, MAX_ITERATIONS),
+            ApplyBudgetReservation::Reserved { .. }
+        ));
+    }
+    executor.failed_tracker.mark_failed(ALPHA);
+    let analyzer = counting_analyzer(Arc::new(AtomicUsize::new(0)));
+    let scheduler = tokio::spawn(async move {
+        let _ = executor
+            .execute_with_order_based_reanalysis(vec![test_change(ALPHA)], analyzer)
+            .await;
+        executor
+    });
+
+    // Startup barrier: the scheduler refused the settled Error row and parked.
+    // A scheduler started with nothing to do returns `AllCompleted` at once,
+    // and a requeue sent to it would be observed by nobody.
+    let parked = tokio::time::timeout(ProcessFixture::DEADLINE, decision_rx.recv())
+        .await
+        .expect("the persistent scheduler parks within the safeguard");
+    assert_eq!(
+        parked,
+        Some("PersistentSchedulerIdle"),
+        "the settled Error row is not dispatched before the operator acts"
+    );
+    assert_eq!(fixture.executions(), 0);
+
+    // No live task: nothing was dispatched and no handle is registered.
+    assert_eq!(queue.registered_execution_count().await, 0);
+    assert_eq!(service.display_status(ALPHA).await, "error");
+    let dequeued = tokio::time::timeout(ProcessFixture::DEADLINE, service.stop_and_dequeue(ALPHA))
+        .await
+        .expect("stop-and-dequeue settles")
+        .expect("an idle Error row is dequeued without a handle");
+    assert!(
+        matches!(dequeued, OperatorOutcome::Dequeued { .. }),
+        "unexpected outcome: {dequeued:?}"
+    );
+    assert_eq!(service.display_status(ALPHA).await, "not queued");
+    let stop_marker_after_dequeue = queue.is_stopped(ALPHA).await;
+
+    // One ordinary queue addition.
+    let requeued = service
+        .add_to_queue(ALPHA)
+        .await
+        .expect("an idle not-queued row accepts ordinary queue intent");
+    assert!(requeued.reducer_changed && requeued.dynamic_queue_mutated);
+
+    // Barrier: the scheduler's first decision about the requeued change.
+    // An elapsed safeguard is itself an observation (`NoDecision`), so the
+    // boundary is still closed and its trace reported.
+    let first_decision = tokio::time::timeout(ProcessFixture::DEADLINE, async {
+        loop {
+            match decision_rx.recv().await {
+                Some("PersistentSchedulerIdle") => continue,
+                Some(name) => break name,
+                None => break "NoDecision",
+            }
+        }
+    })
+    .await
+    .unwrap_or("NoDecision");
+    if first_decision == "ApplyStarted" {
+        fixture.wait_for_executions(1).await;
+    }
+
+    cancel.cancel();
+    queue.notify_scheduler();
+    let executor = tokio::time::timeout(ProcessFixture::DEADLINE, scheduler)
+        .await
+        .expect("the cancelled scheduler returns")
+        .expect("scheduler task must not panic");
+    let observation_tail = (
+        executor.apply_budget.attempts(ALPHA),
+        executor.failed_tracker.failed_changes().contains(ALPHA),
+    );
+    drop(executor);
+    let trace = tokio::time::timeout(ProcessFixture::DEADLINE, forwarder)
+        .await
+        .expect("the event stream closes with the scheduler")
+        .expect("forwarder must not panic");
+
+    let final_status = service.display_status(ALPHA).await;
+    let observation = IdleRequeueObservation {
+        final_status,
+        stop_marker_after_dequeue,
+        first_decision,
+        trace,
+        executions: fixture.executions(),
+        attempts: observation_tail.0,
+        failed_marker: observation_tail.1,
+        stop_marker_at_close: queue.is_stopped(ALPHA).await,
+    };
+    eprintln!("idle_dequeue_requeue pre_spent={pre_spent} {observation:?}");
+    observation
+}
+
+/// RED diagnostic for `fix-idle-dequeue-requeue`: a partially spent
+/// (`2 < 5`) Error row with no live task, stopped-and-dequeued and then
+/// requeued once, is expected to reach exactly one later Apply that reserves
+/// attempt 3, with the failed marker untouched.
+///
+/// At the commit that introduced this row the scheduler instead answers the
+/// requeue with `ChangeDequeued` and dispatches nothing. It stays `#[ignore]`
+/// so default CI is not RED; run it with
+/// `cargo test --locked --lib idle_dequeue_requeue_diagnostic -- --include-ignored --nocapture`.
+#[cfg(unix)]
+#[ignore = "RED diagnostic for fix-idle-dequeue-requeue; run with --include-ignored"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn idle_dequeue_requeue_diagnostic_partial_budget_reaches_one_apply() {
+    let seen = observe_idle_error_dequeue_then_requeue(2).await;
+    assert_eq!(
+        (seen.first_decision, seen.executions, seen.attempts),
+        ("ApplyStarted", 1, 3),
+        "one ordinary requeue reaches exactly one Apply on the retained budget: {seen:?}"
+    );
+    assert!(seen.failed_marker, "an ordinary requeue releases no marker");
+    assert!(
+        !seen.stop_marker_at_close,
+        "no stop marker outlives the boundary"
+    );
+}
+
+/// Safety companion: with the budget exhausted (`5/5`) the same sequence must
+/// never grant a fresh allowance. No Apply runs, the counter stays at the
+/// ceiling, and the failed marker stays. Which event settles the requeue is
+/// recorded by the observation, not asserted: it is not yet a contract.
+#[cfg(unix)]
+#[ignore = "real scheduler fixture for fix-idle-dequeue-requeue; run with --include-ignored"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn idle_dequeue_requeue_diagnostic_exhausted_budget_grants_no_allowance() {
+    let seen = observe_idle_error_dequeue_then_requeue(MAX_ITERATIONS).await;
+    assert_ne!(seen.first_decision, "ApplyStarted", "{seen:?}");
+    assert_eq!(
+        (seen.executions, seen.attempts),
+        (0, MAX_ITERATIONS),
+        "an exhausted budget is never refreshed by dequeue plus requeue: {seen:?}"
+    );
+    assert!(seen.failed_marker, "an ordinary requeue releases no marker");
+}
