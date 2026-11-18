@@ -1382,17 +1382,25 @@ async fn idle_dequeue_requeue_loop_two_idle_stops_then_one_requeue_reach_one_app
 /// execution, and the terminal-error gate holds it after the failure. This
 /// pins the existing gates' treatment of a leftover hint; it does not prove
 /// marker release for a real slot waiter.
+///
+/// The row starts at `4/5` so the single remaining attempt makes the in-task
+/// Apply loop run the failing script exactly once. A second dispatch would
+/// still be visible: at an exhausted budget it reaches workspace preparation
+/// before the reservation refuses it (row 2), so it would count as a second
+/// `WorkspacePreparationStarted`.
 #[cfg(unix)]
 #[ignore = "real scheduler and process fixture; run with --include-ignored"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn idle_dequeue_requeue_loop_leftover_queue_hint_does_not_dispatch_twice() {
-    let seen = observe_idle_error_dequeue_then_requeue(2, IdleRequeueScenario::LeftoverHint).await;
+    let seen = observe_idle_error_dequeue_then_requeue(4, IdleRequeueScenario::LeftoverHint).await;
     assert_eq!(seen.first_decision, "ApplyStarted", "{seen:?}");
     assert_eq!(
         (seen.preparations, seen.executions),
         (1, 1),
         "exactly one preparation and one execution: {seen:?}"
     );
-    assert_eq!(seen.attempts, 3, "{seen:?}");
+    assert_eq!(seen.attempts, 5, "{seen:?}");
+    assert_eq!(seen.iteration_limit, Some((5, 5)), "{seen:?}");
+    assert_eq!(seen.scheduler_dequeues, 0, "{seen:?}");
     assert_eq!(seen.final_status, "error", "{seen:?}");
 }

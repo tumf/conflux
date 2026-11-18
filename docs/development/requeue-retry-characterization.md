@@ -338,16 +338,17 @@ Loop rows: `…_partial_budget_reaches_one_apply` (2/5 → one `ApplyStarted`,
 attempt 3, failed marker kept, no scheduler `ChangeDequeued`);
 `…_exhausted_budget_is_refused_by_the_reservation` (5/5 → preparation, then
 the typed iteration-limit refusal); `…_two_idle_stops_then_one_requeue_reach_one_apply`;
-`…_leftover_queue_hint_does_not_dispatch_twice` (pins the in-flight and
-terminal-error gates' treatment of a leftover hint).
+`…_leftover_queue_hint_does_not_dispatch_twice` (4/5 → one preparation and
+one execution, attempt 5, iteration-limit record 5/5, no scheduler
+`ChangeDequeued`; pins the in-flight and terminal-error gates' treatment of a
+leftover hint).
 
-Observed during Apply, recorded for review: in the leftover-hint row with the
-designed 2/5 pre-spent budget, the trace has one `WorkspacePreparationStarted`
-and one `ApplyStarted`, but the failing Apply script is executed three times
-inside that single dispatch (the in-task Apply loop re-runs the failed command
-until the budget reaches 5/5), so the designed "one execution" assertion does
-not hold. With 4/5 pre-spent the same row records exactly one preparation and
-one execution. The row is left as designed pending that decision.
+Leftover-hint row budget: the row starts at 4/5 rather than 2/5. At 2/5 the
+in-task Apply loop re-runs the failing script inside the single dispatch
+until the budget reaches 5/5 (one preparation, three executions), which says
+nothing about the hint. With one attempt left the script runs exactly once,
+and a second dispatch stays observable, because at an exhausted budget it
+still reaches `WorkspacePreparationStarted` before the reservation refuses it.
 
 #### Fixture versus live limits
 
