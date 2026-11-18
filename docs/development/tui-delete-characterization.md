@@ -97,9 +97,10 @@ process lifetime.
 A `JoinError` from the deletion task — in practice a panic in the worker — is
 an **unknown outcome**: never a success, a failure, or a cancellation, and it
 says nothing about whether a teardown script or `git` child the task had spawned
-was terminated. The TUI clears the marker, shows T3 in the failure popup and
-the log, sets `should_quit`, leaves through the ordered cleanup, and exits with
-an error carrying T4 (an `OrchestratorError::AgentCommand`, the variant the
+was terminated. The TUI clears the marker, records T3 in the AppState failure
+popup and log, and sets `should_quit`. The production loop does not draw another
+frame, so T3 is not an operator-visible popup in this exit path. It leaves
+through the ordered cleanup and exits with an operator-facing error carrying T4 (an `OrchestratorError::AgentCommand`, the variant the
 sibling cleanup-unconfirmed path already uses). It exits rather than continues
 because the process-wide panic hook installed by `run_tui` has already restored
 the terminal underneath the loop; the hook is unchanged.
@@ -111,7 +112,7 @@ the terminal underneath the loop; the hook is unchanged.
 | T1 | `Worktree delete not started for '{path}': another worktree deletion is still in progress` | Logs panel (warn) and status line |
 | T1b | `Worktree delete not started for '{path}': the TUI is shutting down` | Logs panel (warn) |
 | T2 | `Waiting for worktree deletion before exit: {path}` | Logs panel (warn, once) and status line (every quiescing frame) |
-| T3 | `Worktree deletion for '{path}' ended without a result; whether the worktree or its branch was removed is unknown. Inspect the worktree list before retrying.` | Warning popup under `Worktree delete failed`; Logs panel (error) |
+| T3 | `Worktree deletion for '{path}' ended without a result; whether the worktree or its branch was removed is unknown. Inspect the worktree list before retrying.` | AppState warning-popup state under `Worktree delete failed` and error log; not painted before exit (operator report: T4) |
 | T4 | `Worktree deletion for '{path}' ended without a result before the TUI exited: the outcome is unknown. …` | Process error text and `tracing` |
 
 ## Executable rows
@@ -172,7 +173,7 @@ evidence.
 | F3 | `failure_popup_after_held_teardown` | 100x24 | badge while held; afterwards `Worktree delete failed` painted, no badge, entry retained |
 | F4 | `narrow_pending_row_keeps_pending_style` | 60x24 | the pending row keeps fg Yellow and renders without panic |
 | F5 | `quit_wait_status_is_painted_and_fits` | 100x24, 60x24 | Ctrl+C routed, `BeganQuiescing`; footer status cells from the inner left edge equal the leading cells of T2 in fg Yellow; the literal `Waiting for worktree deletion before exit:` is fully visible at both sizes, the whole path at 100x24; `again` appears nowhere; a suppressed second Ctrl+C paints the same status |
-| F6 | `unknown_outcome_popup_is_painted_and_fits` | 100x24, 60x24 | a real `JoinError`; the popup titled `Worktree delete failed` has a body that begins with `Worktree deletion for '<path>` and contains `ended without a result` and `is unknown`, in fg Yellow; no `Deleted worktree` text |
+| F6 | `unknown_outcome_popup_is_painted_and_fits` | 100x24, 60x24 | **Renderer fit only**, not a production-loop paint or real-terminal proof: a real `JoinError`; the popup titled `Worktree delete failed` has a body that begins with `Worktree deletion for '<path>` and contains `ended without a result` and `is unknown`, in fg Yellow; no `Deleted worktree` text |
 
 F4 observation, recorded and not changed: at 60x24 the pending row paints as
 `│> worktree → <branch> [merged] [Deletin│` — the badge text is truncated at
