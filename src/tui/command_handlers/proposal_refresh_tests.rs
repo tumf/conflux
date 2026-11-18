@@ -68,6 +68,7 @@ async fn candidate_proposal_refresh_tui_submits_the_same_intent_the_api_submits(
     let (feedback_tx, mut feedback_rx) = mpsc::channel::<CommandFeedback>(16);
     let config = OrchestratorConfig::default();
     let worktree_service = build_worktree_service(&git.root, &config, &tx);
+    let deletes = DeleteLifecycle::new();
 
     let mut app = AppState::new(vec![crate::openspec::Change {
         id: CHANGE.to_string(),
@@ -93,6 +94,7 @@ async fn candidate_proposal_refresh_tui_submits_the_same_intent_the_api_submits(
             submissions: &submissions_tx,
             feedback: &feedback_tx,
             worktree_service: &worktree_service,
+            deletes: &deletes,
         };
         handle_tui_command(preview_command, &mut ctx, &state)
             .await
@@ -120,6 +122,7 @@ async fn candidate_proposal_refresh_tui_submits_the_same_intent_the_api_submits(
             submissions: &submissions_tx,
             feedback: &feedback_tx,
             worktree_service: &worktree_service,
+            deletes: &deletes,
         };
         handle_tui_command(apply_command, &mut ctx, &state)
             .await

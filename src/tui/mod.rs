@@ -9,6 +9,7 @@
 pub mod clipboard;
 mod command_handlers;
 pub mod config;
+mod delete_lifecycle;
 mod events;
 mod key_handlers;
 pub mod lifecycle;

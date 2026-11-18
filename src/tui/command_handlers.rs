@@ -14,17 +14,18 @@ use crate::orchestration::run_control::{
 };
 #[cfg(test)]
 use crate::parallel::PostArchiveAction;
+use crate::tui::delete_lifecycle::{
+    self, DeleteAdmission, DeleteLifecycle, DeleteResult, DeleteSettlement,
+};
 use crate::tui::events::{LogEntry, OrchestratorEvent, TuiCommand};
 #[cfg(test)]
 use crate::tui::queue::DynamicQueue;
 use crate::tui::state::AppState;
 use crate::tui::types::DeleteIntent;
-use std::path::Path;
-#[cfg(test)]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::mpsc;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 /// TUI ↔ `/api/v2` parity, verified over one recording runtime.
 #[cfg(all(test, feature = "web-monitoring"))]
@@ -41,6 +42,14 @@ mod mark_settlement_tests;
 /// Inline TUI delete suspension, characterized against gated backend phases.
 #[cfg(test)]
 mod delete_characterization_tests;
+
+/// Runner-owned deletion lifecycle: ownership, frame, and quit rows.
+#[cfg(test)]
+mod delete_lifecycle_tests;
+
+/// Runner-owned deletion lifecycle against disposable real Git repositories.
+#[cfg(test)]
+mod delete_lifecycle_git_tests;
 
 /// Candidate proposal refresh: the TUI adapter submits the shared intent.
 #[cfg(all(test, feature = "web-monitoring"))]
@@ -59,6 +68,9 @@ mod idle_start_running_tests;
 enum DeleteWorktreeTestOutcome {
     Success,
     Failure(String),
+    /// Panic inside the backend phase, so a spawned deletion task ends with a
+    /// genuine `JoinError` rather than a result.
+    Panic,
 }
 
 /// What the stub backend observes and does for one registered worktree.
@@ -119,6 +131,9 @@ struct DeleteWorktreeTestGate {
     stage: DeleteGateStage,
     probe: Arc<DeleteGateProbe>,
     release: Arc<tokio::sync::Notify>,
+    /// Notified once when the held phase sets `probe.reached`, so a test can
+    /// await the held phase of a deletion the runtime — not the test — polls.
+    reached_signal: Arc<tokio::sync::Notify>,
     /// What `teardown()` returns once released (or immediately, when the gate
     /// holds removal instead).
     teardown: DeleteWorktreeTestOutcome,
@@ -227,9 +242,11 @@ fn set_delete_worktree_test_ahead(
 
 use super::worktrees::load_worktrees_with_conflict_check;
 use crate::worktree_ops::service::{
-    ConflictPolicy, DeleteOptions, ExpectedTarget, WorktreeBackend, WorktreeEventSink,
-    WorktreeOpError, WorktreeOperationEvent, WorktreeService,
+    ConflictPolicy, WorktreeBackend, WorktreeEventSink, WorktreeOpError, WorktreeOperationEvent,
+    WorktreeService,
 };
+#[cfg(test)]
+use crate::worktree_ops::service::{DeleteOptions, ExpectedTarget};
 
 /// Log line for a merge the shared service refused or failed.
 ///
@@ -481,6 +498,11 @@ pub struct TuiCommandContext<'a> {
     /// keypress and a remote command serialize against each other instead of
     /// racing through two independent guards over the same repository.
     pub worktree_service: &'a Arc<WorktreeService>,
+    /// The runner-owned single-flight deletion slot.
+    ///
+    /// A confirmed deletion is handed here instead of being awaited, so the
+    /// frame keeps drawing and reading keys while teardown and removal run.
+    pub deletes: &'a DeleteLifecycle,
 }
 
 /// Queue one intent for the shared transaction.
@@ -616,39 +638,76 @@ pub async fn handle_start_processing_command(ids: Vec<String>, ctx: &mut TuiComm
     submit(ctx, OperatorIntent::Start, describe_start(retry));
 }
 
-/// Handle a confirmed worktree deletion.
+/// Submit a confirmed worktree deletion to the runner-owned slot.
 ///
-/// Adapter only: the shared service owns the delete guards, the teardown/removal
-/// split, the second observation, branch cleanup, and the refresh event. What
-/// this function owns is the *escalation* — the one refusal the TUI answers with
-/// a second confirmation instead of a warning.
+/// Adapter only, and synchronous: the shared service owns the delete guards,
+/// the teardown/removal split, the second observation, branch cleanup, and the
+/// refresh event, and it runs on the slot's own task. This function only reports
+/// whether a task was started; nothing here waits for the service.
 ///
-/// The identity the modal confirmed travels with the command so the service can
+/// The identity the modal confirmed travels with the intent so the service can
 /// revalidate it under its own mutation guard: the pre-dispatch modal check is
 /// necessary but not sufficient, since the path can be re-occupied between
 /// confirmation and mutation.
-async fn handle_delete_worktree_command(intent: DeleteIntent, ctx: &mut TuiCommandContext<'_>) {
-    let mut expected = ExpectedTarget::on_branch(intent.branch.clone());
-    if let Some(identity) = intent.identity.clone() {
-        expected = expected.with_identity(identity);
+fn submit_delete_worktree(intent: DeleteIntent, ctx: &mut TuiCommandContext<'_>) {
+    let path = intent.path.clone();
+    match ctx.deletes.submit(intent, ctx.worktree_service) {
+        DeleteAdmission::Started(_) => {
+            // Idempotent: the confirmation already set it.
+            ctx.app.mark_worktree_deleting(path);
+        }
+        DeleteAdmission::Duplicate => {
+            ctx.app.warning_message = Some("Worktree is already being deleted".to_string());
+        }
+        DeleteAdmission::Busy { .. } => {
+            ctx.app.clear_worktree_deleting(&path);
+            let text = delete_lifecycle::busy_text(&path);
+            ctx.app.add_log(LogEntry::warn(text.clone()));
+            ctx.app.warning_message = Some(text);
+        }
+        DeleteAdmission::Closed => refuse_closed_delete(ctx.app, &path),
     }
-    if let Some(head) = intent.head.clone() {
-        expected = expected.with_head(head);
-    }
+}
 
-    let options = if intent.allow_commits_ahead {
-        DeleteOptions::local_discarding_ahead(intent.skip_teardown, intent.allow_known_dirty)
-    } else if intent.allow_known_dirty {
-        DeleteOptions::local_discarding_dirty(intent.skip_teardown)
-    } else {
-        DeleteOptions::local(intent.skip_teardown)
+/// A deletion refused because the TUI is shutting down.
+fn refuse_closed_delete(app: &mut AppState, path: &PathBuf) {
+    app.clear_worktree_deleting(path);
+    app.add_log(LogEntry::warn(delete_lifecycle::closed_text(path)));
+}
+
+/// Apply one finished deletion to the TUI, exactly once.
+///
+/// What this function owns is the *escalation* — the one refusal the TUI
+/// answers with a second confirmation instead of a warning — and it escalates
+/// only when no other typed modal is open: a destructive confirmation must
+/// never silently replace a different confirmation.
+pub(crate) fn apply_delete_settlement(app: &mut AppState, settlement: DeleteSettlement) {
+    let DeleteSettlement { id, intent, result } = settlement;
+    debug!(
+        "applying worktree deletion settlement {:?} for {}",
+        id,
+        intent.path.display()
+    );
+    app.clear_worktree_deleting(&intent.path);
+
+    let delete_result = match result {
+        DeleteResult::Settled(delete_result) => delete_result,
+        // The task ended without a result. That is neither a success, a
+        // failure, nor a cancellation, and it says nothing about what a
+        // process the task had spawned did.
+        DeleteResult::Unknown(cause) => {
+            let text = delete_lifecycle::unknown_outcome_text(&intent.path);
+            error!(
+                "worktree deletion task ended without a result ({:?}): {}",
+                cause,
+                intent.path.display()
+            );
+            app.show_warning_popup("Worktree delete failed", text.clone());
+            app.add_log(LogEntry::error(text));
+            app.should_quit = true;
+            return;
+        }
     };
-
-    let delete_result = ctx
-        .worktree_service
-        .delete_worktree(&intent.path, &expected, options)
-        .await;
-    ctx.app.clear_worktree_deleting(&intent.path);
 
     match delete_result {
         // The worktree is gone but its branch is not. That is a success with a
@@ -660,7 +719,7 @@ async fn handle_delete_worktree_command(intent: DeleteIntent, ctx: &mut TuiComma
                 "Worktree deleted but its branch was retained: {}",
                 intent.path.display()
             );
-            ctx.app.add_log(LogEntry::warn(format!(
+            app.add_log(LogEntry::warn(format!(
                 "Partially deleted worktree: {} ({})",
                 intent.path.display(),
                 outcome.detail
@@ -668,7 +727,7 @@ async fn handle_delete_worktree_command(intent: DeleteIntent, ctx: &mut TuiComma
         }
         Ok(outcome) => {
             info!("Worktree deleted successfully: {}", intent.path.display());
-            ctx.app.add_log(LogEntry::success(format!(
+            app.add_log(LogEntry::success(format!(
                 "Deleted worktree: {} ({})",
                 intent.path.display(),
                 outcome.detail
@@ -679,18 +738,22 @@ async fn handle_delete_worktree_command(intent: DeleteIntent, ctx: &mut TuiComma
         // answer is a second confirmation naming exactly what the service just
         // observed. `allow_known_dirty` was already granted here only if the
         // refusal is about something else, so this never loops.
-        Err(WorktreeOpError::Dirty { target, .. }) if !intent.allow_known_dirty => {
-            ctx.app
-                .open_dirty_discard_confirmation(&target, intent.skip_teardown);
+        Err(WorktreeOpError::Dirty { target, .. })
+            if !intent.allow_known_dirty && app.modal.is_none() =>
+        {
+            app.open_dirty_discard_confirmation(&target, intent.skip_teardown);
         }
         // The second escalation, on the same terms: a known-ahead refusal opens
         // the confirmation that names the branch and its unmerged commits.
-        Err(WorktreeOpError::CommitsAhead { target, .. }) if !intent.allow_commits_ahead => {
-            ctx.app
-                .open_ahead_discard_confirmation(&target, intent.skip_teardown);
+        Err(WorktreeOpError::CommitsAhead { target, .. })
+            if !intent.allow_commits_ahead && app.modal.is_none() =>
+        {
+            app.open_ahead_discard_confirmation(&target, intent.skip_teardown);
         }
+        // Every other refusal — and an escalation that met an open modal — is
+        // reported through the existing failure popup. Nothing is resubmitted.
         Err(e) => {
-            ctx.app.show_warning_popup(
+            app.show_warning_popup(
                 "Worktree delete failed",
                 format!(
                     "Failed to delete worktree '{}': {}",
@@ -698,12 +761,45 @@ async fn handle_delete_worktree_command(intent: DeleteIntent, ctx: &mut TuiComma
                     e
                 ),
             );
-            ctx.app.add_log(LogEntry::error(format!(
+            app.add_log(LogEntry::error(format!(
                 "Worktree delete failed for '{}': {}",
                 intent.path.display(),
                 e
             )));
         }
+    }
+}
+
+/// The runner's command step for one frame.
+///
+/// Not quiescing: every queued command is dispatched through
+/// [`handle_tui_command`]. Quiescing: every queued command is drained without
+/// being dispatched — a deletion is refused as `Closed` and anything else is
+/// dropped. Either way, a finished deletion is then taken and applied once;
+/// an unfinished one is never awaited.
+pub(crate) async fn run_command_frame(
+    cmd_rx: &mut mpsc::Receiver<TuiCommand>,
+    ctx: &mut TuiCommandContext<'_>,
+    shared_state: &Arc<tokio::sync::RwLock<crate::orchestration::state::OrchestratorState>>,
+    quiescing: bool,
+) {
+    if quiescing {
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            match cmd {
+                TuiCommand::DeleteWorktree(intent) => refuse_closed_delete(ctx.app, &intent.path),
+                other => debug!("TUI is shutting down; command not dispatched: {:?}", other),
+            }
+        }
+    } else {
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            if let Err(e) = handle_tui_command(cmd, ctx, shared_state).await {
+                ctx.app
+                    .add_log(LogEntry::error(format!("Command handling error: {}", e)));
+            }
+        }
+    }
+    if let Some(settlement) = ctx.deletes.take_settled().await {
+        apply_delete_settlement(ctx.app, settlement);
     }
 }
 
@@ -782,7 +878,7 @@ pub async fn handle_tui_command(
             });
         }
         TuiCommand::DeleteWorktree(intent) => {
-            handle_delete_worktree_command(intent, ctx).await;
+            submit_delete_worktree(intent, ctx);
         }
         TuiCommand::Stop => {
             // Adapter only: the shared transaction owns the mode matrix, the
@@ -1128,11 +1224,16 @@ mod tests {
             gate.probe.teardown_entered.fetch_add(1, SeqCst);
             if gate.stage == DeleteGateStage::Teardown {
                 gate.probe.reached.store(true, SeqCst);
+                gate.reached_signal.notify_one();
                 gate.release.notified().await;
+            }
+            if let DeleteWorktreeTestOutcome::Panic = gate.teardown {
+                panic!("stubbed teardown panic for {}", path.display());
             }
             gate.probe.teardown_completed.fetch_add(1, SeqCst);
             match gate.teardown {
                 DeleteWorktreeTestOutcome::Success => Ok(()),
+                DeleteWorktreeTestOutcome::Panic => unreachable!("panicked above"),
                 DeleteWorktreeTestOutcome::Failure(message) => {
                     Err(WorktreeOpError::Internal(format!(
                         "stubbed teardown failure for {}: {}",
@@ -1151,6 +1252,7 @@ mod tests {
                 gate.probe.removal_entered.fetch_add(1, SeqCst);
                 if gate.stage == DeleteGateStage::Removal {
                     gate.probe.reached.store(true, SeqCst);
+                    gate.reached_signal.notify_one();
                     gate.release.notified().await;
                 }
             }
@@ -1168,6 +1270,9 @@ mod tests {
                 DeleteWorktreeTestOutcome::Failure(message) => Err(WorktreeOpError::Internal(
                     format!("stubbed delete failure for {}: {}", path.display(), message),
                 )),
+                DeleteWorktreeTestOutcome::Panic => {
+                    panic!("stubbed removal panic for {}", path.display())
+                }
             }
         }
 
@@ -1347,6 +1452,8 @@ mod tests {
         feedback_rx: std::sync::Mutex<mpsc::Receiver<CommandFeedback>>,
         /// The one shared worktree service, built the same way production does.
         pub(super) worktree_service: Arc<WorktreeService>,
+        /// The runner-owned deletion slot a production frame would hold.
+        pub(super) deletes: DeleteLifecycle,
     }
 
     /// Frontends attached to the dispatch owner after it was built.
@@ -1536,6 +1643,7 @@ mod tests {
                 feedback_tx,
                 feedback_rx: std::sync::Mutex::new(feedback_rx),
                 worktree_service,
+                deletes: DeleteLifecycle::new(),
             }
         }
 
@@ -1587,6 +1695,16 @@ mod tests {
                 submissions: &self.submissions_tx,
                 feedback: &self.feedback_tx,
                 worktree_service: &self.worktree_service,
+                deletes: &self.deletes,
+            }
+        }
+
+        /// Settle the runner-owned deletion the way a production frame does:
+        /// once its task has finished, take its result and apply it once.
+        pub(super) async fn settle_delete(&self, app: &mut AppState) {
+            self.deletes.wait_finished().await;
+            if let Some(settlement) = self.deletes.take_settled().await {
+                apply_delete_settlement(app, settlement);
             }
         }
 
@@ -1717,6 +1835,8 @@ mod tests {
             )
             .await;
 
+        harness.settle_delete(&mut app).await;
+
         assert!(!app.is_worktree_deleting(&path));
         assert!(app
             .logs
@@ -1746,6 +1866,8 @@ mod tests {
                 )),
             )
             .await;
+
+        harness.settle_delete(&mut app).await;
 
         assert!(
             !app.is_worktree_deleting(&path),
@@ -1780,6 +1902,8 @@ mod tests {
                 )),
             )
             .await;
+
+        harness.settle_delete(&mut app).await;
 
         assert!(!app.is_worktree_deleting(&path));
         assert!(
@@ -1825,6 +1949,8 @@ mod tests {
                     )),
                 )
                 .await;
+
+            harness.settle_delete(&mut app).await;
 
             // The refusal is an escalation, not a failure: no warning popup, and
             // the confirmation carries the *service's* observation.
@@ -1881,6 +2007,8 @@ mod tests {
             )
             .await;
 
+        harness.settle_delete(&mut app).await;
+
         assert!(
             app.modal.is_none(),
             "a granted discard must not re-escalate"
@@ -1924,6 +2052,8 @@ mod tests {
                 )),
             )
             .await;
+
+        harness.settle_delete(&mut app).await;
 
         assert!(
             app.modal.is_none(),
@@ -1982,6 +2112,8 @@ mod tests {
                         )),
                     )
                     .await;
+
+                harness.settle_delete(&mut app).await;
 
                 assert!(
                     app.warning_popup.is_none(),
@@ -2042,6 +2174,8 @@ mod tests {
             )
             .await;
 
+        harness.settle_delete(&mut app).await;
+
         assert!(
             app.modal.is_none(),
             "a granted discard must not re-escalate"
@@ -2095,6 +2229,8 @@ mod tests {
             )
             .await;
 
+        harness.settle_delete(&mut app).await;
+
         // Removal and branch deletion are distinct outcomes: the worktree is
         // gone even though the branch survived.
         assert!(
@@ -2145,6 +2281,8 @@ mod tests {
             )
             .await;
 
+        harness.settle_delete(&mut app).await;
+
         assert!(
             app.modal.is_none(),
             "an unobservable ahead state must never offer a discard confirmation"
@@ -2194,6 +2332,8 @@ mod tests {
                 )),
             )
             .await;
+
+        harness.settle_delete(&mut app).await;
         drop(guard);
 
         assert!(
@@ -2206,6 +2346,130 @@ mod tests {
         assert!(app.logs.iter().any(|entry| entry
             .message
             .contains("another worktree operation is already mutating this repository")));
+    }
+
+    /// Events the drift pin ignores: no real-Git refresh may run here.
+    struct DiscardDeleteEvents;
+
+    #[async_trait::async_trait]
+    impl WorktreeEventSink for DiscardDeleteEvents {
+        async fn emit(&self, _event: WorktreeOperationEvent) {}
+    }
+
+    /// Baseline pin P1: the literal typed error the unchanged shared service
+    /// returns when a fact drifts while teardown is held.
+    ///
+    /// Calls `WorktreeService::delete_worktree` directly — no dispatcher and no
+    /// runner-owned lifecycle — so the TUI deletion rows can assert these exact
+    /// literals on the settlement they receive instead of comparing the service
+    /// with itself.
+    #[tokio::test]
+    async fn worktree_delete_drift_during_held_teardown_pins_typed_errors() {
+        #[derive(Clone, Copy, Debug)]
+        enum Drift {
+            Branch,
+            Dirty,
+            Ahead,
+        }
+
+        for drift in [Drift::Branch, Drift::Dirty, Drift::Ahead] {
+            let dir = tempfile::Builder::new()
+                .prefix("worktree-delete-drift-")
+                .tempdir()
+                .expect("allocate a unique worktree key");
+            let path = dir.path().join("worktree");
+            let branch = format!("worktree-delete-drift-{drift:?}-{}", std::process::id());
+            let probe = Arc::new(DeleteGateProbe::default());
+            let release = Arc::new(tokio::sync::Notify::new());
+            let reached_signal = Arc::new(tokio::sync::Notify::new());
+            set_delete_worktree_test_outcome(path.clone(), DeleteWorktreeTestOutcome::Success);
+            set_delete_worktree_test_branch(path.clone(), &branch);
+            set_delete_worktree_test_gate(
+                path.clone(),
+                DeleteWorktreeTestGate {
+                    stage: DeleteGateStage::Teardown,
+                    probe: probe.clone(),
+                    release: release.clone(),
+                    reached_signal: reached_signal.clone(),
+                    teardown: DeleteWorktreeTestOutcome::Success,
+                },
+            );
+            let service = Arc::new(WorktreeService::new(
+                Arc::new(StubWorktreeBackend),
+                Arc::new(DiscardDeleteEvents),
+                dir.path().to_path_buf(),
+            ));
+
+            let task = {
+                let service = service.clone();
+                let path = path.clone();
+                let expected = ExpectedTarget::on_branch(branch.clone());
+                tokio::spawn(async move {
+                    service
+                        .delete_worktree(&path, &expected, DeleteOptions::local(false))
+                        .await
+                })
+            };
+            tokio::time::timeout(
+                std::time::Duration::from_secs(60),
+                reached_signal.notified(),
+            )
+            .await
+            .expect("watchdog: the teardown is reached");
+            assert_eq!(probe.teardown_entered.load(SeqCst), 1);
+            assert_eq!(probe.teardown_completed.load(SeqCst), 0);
+
+            match drift {
+                Drift::Branch => set_delete_worktree_test_branch(path.clone(), "drifted-branch"),
+                Drift::Dirty => set_delete_worktree_test_dirty(
+                    path.clone(),
+                    crate::worktree_ops::service::DirtyState::Dirty,
+                ),
+                Drift::Ahead => set_delete_worktree_test_ahead(
+                    path.clone(),
+                    crate::worktree_ops::service::SafetyFact::Yes,
+                ),
+            }
+            release.notify_one();
+            let result = tokio::time::timeout(std::time::Duration::from_secs(60), task)
+                .await
+                .expect("watchdog: released delete settles")
+                .expect("the delete task returns a result");
+
+            match (drift, result) {
+                (Drift::Branch, Err(WorktreeOpError::NotFound(text))) => {
+                    assert!(text.contains("is no longer at this path"), "{text}");
+                }
+                (Drift::Dirty, Err(WorktreeOpError::Ineligible(text))) => {
+                    assert!(
+                        text.contains("uncommitted-change state changed from"),
+                        "{text}"
+                    );
+                    assert!(
+                        text.ends_with("while it was being torn down; nothing was removed"),
+                        "{text}"
+                    );
+                }
+                (Drift::Ahead, Err(WorktreeOpError::Ineligible(text))) => {
+                    assert!(text.contains("commits-ahead state changed from"), "{text}");
+                    assert!(
+                        text.ends_with("while it was being torn down; nothing was removed"),
+                        "{text}"
+                    );
+                }
+                (drift, other) => panic!("{drift:?}: unexpected result {other:?}"),
+            }
+            assert_eq!(probe.teardown_completed.load(SeqCst), 1, "{drift:?}");
+            assert_eq!(probe.removal_entered.load(SeqCst), 0, "{drift:?}");
+            assert_eq!(probe.removal_completed.load(SeqCst), 0, "{drift:?}");
+            assert!(
+                DELETE_WORKTREE_TEST_OUTCOMES
+                    .lock()
+                    .expect("delete worktree test outcomes lock")
+                    .contains_key(&path),
+                "{drift:?}: a drift refusal retains the entry"
+            );
+        }
     }
 
     // ── Queue intent ────────────────────────────────────────────────────────
@@ -3452,6 +3716,7 @@ mod run_supervisor_tests {
         core_mode.set(app.operator_mode());
         app.changes[0].selected = true;
         let worktree_service = build_worktree_service(&root, &config, &tx);
+        let deletes = DeleteLifecycle::new();
 
         {
             let mut ctx = TuiCommandContext {
@@ -3461,6 +3726,7 @@ mod run_supervisor_tests {
                 submissions: &submissions_tx,
                 feedback: &feedback_tx,
                 worktree_service: &worktree_service,
+                deletes: &deletes,
             };
             // A remote `start` carries no IDs either; Error mode turns both into
             // the same explicit retry.
