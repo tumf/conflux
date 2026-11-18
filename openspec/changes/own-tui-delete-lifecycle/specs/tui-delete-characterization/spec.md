@@ -21,9 +21,26 @@ The development test suite SHALL exercise the real TUI delete dispatcher, the ru
 #### Scenario: Painted frames and real repository effects are proven separately
 
 - **WHEN** the lifecycle tests are complete
-- **THEN** rows that claim painted output drive the real key router and the production renderer into a deterministic terminal buffer while a phase is held
+- **THEN** rows that claim painted output drive the real key router and the unedited production renderer into a deterministic terminal buffer
+- **AND** each new painted state is checked for visibility and fit at both 100x24 and 60x24
 - **AND** rows that claim worktree or branch effects run against a disposable temporary Git repository and never an existing managed worktree
-- **AND** the development note distinguishes backend-double evidence, painted-buffer evidence, real Git evidence, and operational observations that remain unverified
+- **AND** the development note distinguishes backend-double evidence, painted-buffer evidence, real Git evidence, callable-seam evidence, and operational observations that remain unverified
+
+#### Scenario: Quit and exit are proven through the functions the runner calls
+
+- **WHEN** the quit and exit tests run
+- **THEN** they call the same production quit gate and exit barrier that the runner calls at both of its quit points and at its single exit, with no test-only copy of that logic
+- **AND** while a backend phase is held, a first or repeated quit intent never yields an exit, and the exit barrier stays pending and the shutdown step is not invoked
+- **AND** an injected failure of drawing, of polling, and of reading each returns the original error only after the held deletion has ended
+- **AND** a deletion task that ends without a result yields a non-zero exit with an unknown-outcome diagnostic and no result log
+- **AND** a check of the runner's source text fails if the runner bypasses those functions
+- **AND** these rows are not presented as evidence about a real terminal, real key delivery, or real signal delivery
+
+#### Scenario: Drift during teardown is pinned to the service's typed error
+
+- **WHEN** a target's branch, uncommitted-change state, or commits-ahead state changes while teardown is held
+- **THEN** a test-only row added before any production edit pins the unchanged shared service's typed refusal for each case
+- **AND** the lifecycle row asserts that same literal refusal on the settled result, with nothing removed
 
 #### Scenario: Safety boundaries are preserved
 

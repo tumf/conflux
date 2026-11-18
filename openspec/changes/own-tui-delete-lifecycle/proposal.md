@@ -28,7 +28,7 @@ references:
   - src/web/remote_control_api/tests/confirmed_delete_tests.rs
 verifications:
   - id: delete-consent-regression
-    requirement: Every accepted consent, cancel, stale, active, unknown-fact, shared-guard, duplicate-suppression, marker, and partial-success row selected by the worktree_delete filter still runs and passes, with the row count not lower than the count recorded at the base before any source edit, and with no assertion edited other than the single inserted settlement step described in design.md
+    requirement: Every accepted consent, cancel, stale, active, unknown-fact, shared-guard, duplicate-suppression, marker, and partial-success row selected by the worktree_delete filter still runs and passes, with a nonzero selected count equal to the count recorded at the base before any source edit plus the one test-only baseline pin P1 that fixes the literal typed drift errors of the unchanged service, and with no assertion edited other than the single inserted settlement step described in design.md
     phase: pre-integration
     owner: conflux-acceptance
     trigger: pull-request-validation
@@ -50,7 +50,7 @@ verifications:
     execution_class: repository-local
     completion_role: change-blocking
   - id: delete-lifecycle-ownership
-    requirement: The thirteen tui_delete_owned rows of acceptance-matrix.md pass with 0 ignored, proving single-flight ownership, duplicate and busy admission, exactly-once settlement on the UI side, unchanged intent delivery to the shared service, stale and drift refusal, fresh-confirmation escalation without resubmission, modal preservation, shared root guard serialization, partial success, panic as unknown outcome, and closed admission
+    requirement: The thirteen tui_delete_owned rows of acceptance-matrix.md pass with 0 ignored, proving single-flight ownership, duplicate and busy admission, exactly-once settlement on the UI side, unchanged intent delivery to the shared service, stale refusal, drift refusal with the literal typed errors NotFound for a changed branch and Ineligible for changed dirty or ahead facts, fresh-confirmation escalation without resubmission, modal preservation, shared root guard serialization, partial success, a task that ends without a result as an unknown outcome, and closed admission
     phase: pre-integration
     owner: conflux-acceptance
     trigger: pull-request-validation
@@ -83,7 +83,7 @@ verifications:
     execution_class: repository-local
     completion_role: change-blocking
   - id: delete-frame-progress
-    requirement: The four tui_delete_frame rows pass with 0 ignored, driving the real key router, the production command frame function, and the production renderer into a ratatui test backend while a backend phase is held, and asserting painted cells, colours, selection movement, modal and popup text by barrier ordering rather than elapsed time
+    requirement: The six tui_delete_frame rows pass with 0 ignored, driving the real key router, the production command frame function, and the unedited production renderer into a ratatui test backend, asserting painted cells, colours, selection movement, modal and popup text by barrier ordering rather than elapsed time, and asserting that the quit-waiting status and the unknown-outcome popup are painted and fit at both 100x24 and 60x24
     phase: pre-integration
     owner: conflux-acceptance
     trigger: pull-request-validation
@@ -94,18 +94,18 @@ verifications:
     execution_class: repository-local
     completion_role: change-blocking
   - id: delete-quit-settlement
-    requirement: The six tui_delete_quit rows pass with 0 ignored, proving that a quit request closes delete admission and does not reach the exit decision while a deletion is held, that a repeated request exits with an unconfirmed report and no fabricated result, that a late settlement is reported as settled, that a worker panic exits unconfirmed, and that external requests are counted
+    requirement: The six tui_delete_quit rows pass with 0 ignored through the production quit gate and exit barrier the runner calls, proving that a first or repeated quit intent by key or external flag never reaches exit while a deletion is held, that the settlement is applied once before exit, that the exit barrier stays pending until the deletion settles and only then lets cleanup run, that quiescing suppresses every key and every new command, that a task ending without a result exits non-zero as an unknown outcome with no fabricated result, and that an injected draw, poll, or read error joins the held deletion and returns the original error, with a textual guard that the runner has no bypassing call site
     phase: pre-integration
     owner: conflux-acceptance
     trigger: pull-request-validation
-    automation: src/tui/run_supervisor.rs
+    automation: src/tui/runner.rs
     evidence: cargo test --locked --lib tui_delete_quit -- --test-threads=1
     rerun: cargo test --locked --lib tui_delete_quit -- --test-threads=1
     prerequisites: []
     execution_class: repository-local
     completion_role: change-blocking
   - id: delete-real-git
-    requirement: The five tui_delete_git rows pass with 0 ignored under the heavy-tests feature against disposable temporary Git repositories only, asserting on-disk worktree, git worktree list, and branch ref effects for success, dirty refusal, retained-branch partial success, quit waiting on a real held teardown, and repeated quit reported as unconfirmed while the resources still exist
+    requirement: The five tui_delete_git rows pass with 0 ignored under the heavy-tests feature against disposable temporary Git repositories only, asserting on-disk worktree, git worktree list, and branch ref effects for success, dirty refusal, retained-branch partial success through the unchanged production service on the upstream-behind arrangement, repeated quit intent unable to exit while a real held teardown's resources still exist, and the production exit barrier staying pending until that teardown has settled on disk
     phase: pre-integration
     owner: conflux-acceptance
     trigger: pull-request-validation
@@ -127,7 +127,7 @@ verifications:
     execution_class: repository-local
     completion_role: change-blocking
   - id: delete-render-regression
-    requirement: The accepted deterministic renderer rows for the deleting badge with footer status, the ordinary delete confirmation modal, and the warning popup rendered above an interaction modal remain selected and passing with no edit to their assertions
+    requirement: The accepted deterministic renderer rows for the deleting badge with footer status, the ordinary delete confirmation modal, and the warning popup rendered above an interaction modal remain selected and passing with no edit to their assertions, with exactly 3 rows selected
     phase: pre-integration
     owner: conflux-acceptance
     trigger: pull-request-validation
@@ -155,6 +155,9 @@ Read from the source at the base, not from the preparation note:
 - The shared service takes its root guard with `try_lock` and answers `RootBusy` immediately (`src/worktree_ops/service.rs:1616`). It never queues.
 - A warning popup is separate state from the typed modal and is already rendered above it (`warning_popup_renders_above_an_interaction_modal`). The two escalations, `open_dirty_discard_confirmation` (`src/tui/state.rs:1515`) and `open_ahead_discard_confirmation` (`:1590`), assign `app.modal` unconditionally.
 - `run_tui` installs a process-wide panic hook that restores the terminal (`src/tui/runner.rs:399`). A panic in any spawned task runs it.
+- The frame loop has exactly three fallible terminal calls, each returning with `?` past the ordered cleanup: `terminal.draw` (`src/tui/runner.rs:1157`), `event::poll` (`:1160`), and `event::read` (`:1161`). Its only other exits are the two `if app.should_quit { break; }` sites (`:1198`, `:1283`). Once a deletion is a separate task, each of the three `?` would return while it is live.
+- The Ctrl+C key handler sets `should_quit` and cancels the running local orchestration's own token at the keypress (`request_local_tui_quit`, `src/tui/key_handlers.rs:146`). The external signal request is an idempotent boolean (`ExternalShutdownRequest`, `src/tui/run_supervisor.rs:154`). The post-loop owner cleanup starts at `src/tui/runner.rs:1289`.
+- After a held teardown, the service re-observes and classifies in a fixed order — identity, then drift, then eligibility (`src/worktree_ops/service.rs:1237`–`:1240`): a changed branch is `WorktreeOpError::NotFound` (`:603`–`:636`), a changed dirty or ahead fact is `WorktreeOpError::Ineligible` (`:697`).
 - The existing ordered submission worker (`src/tui/runner.rs:818`) is spawned without a retained handle. It is not the model for this change and is not modified by it.
 
 ## Proposed Solution
@@ -163,41 +166,47 @@ One runner-owned, single-flight deletion slot. The dispatcher stops awaiting the
 
 Decisions, all taken in `design.md`:
 
-1. **Ownership**: the `JoinHandle` is the single completion carrier and is held until `run_tui_loop` returns. Nothing is detached and `abort()` is never called.
+1. **Ownership**: the `JoinHandle` is the single completion carrier and stays in the slot until the task has finished and its result has been taken. Nothing is detached, `abort()` is never called, and `run_tui_loop` has one way out — `leave_frame_loop` — whose first step awaits any handle still in the slot, without a timeout, before it returns or starts cleanup.
 2. **Concurrency**: single-flight. Same target while in flight is a duplicate (existing wording). A different target while in flight is an explicit `Busy` refusal that unmarks that target. No queue.
 3. **Authority**: the service's root guard, two-phase revalidation, and typed errors stay authoritative. The runner slot only decides whether a task is started; it never decides whether a deletion is safe.
 4. **Escalation**: a dirty or ahead refusal opens the existing destructive confirmation only when no typed modal is open. Otherwise it is reported through the existing failure popup and error log, and the operator asks again. No refusal is ever resubmitted with wider permissions.
-5. **Quit**: a quit request (Ctrl+C key, SIGINT, SIGTERM) while a deletion is in flight closes delete admission and keeps the loop running — drawing and draining, keys not routed — until the deletion settles, then leaves through the unchanged cleanup. This wait is unbounded by design, and it is no worse than today, where the same deletion blocks the loop and no quit can even be read. A second quit request received during that wait is the operator's explicit decision to stop waiting: the runner leaves through the unchanged ordered cleanup, re-reads the slot once at the end, and exits non-zero with an *unconfirmed outcome* diagnostic if the deletion has still not settled. This change claims non-cancellation only for the first path and bounded exit only for the second; it does not claim both at once.
-6. **Panic**: a worker panic is an unknown outcome, never a failure or a success. It is surfaced, and the TUI then leaves through the ordered cleanup and exits non-zero, because the process panic hook has already restored the terminal underneath the loop.
+5. **Quit**: a quit intent (Ctrl+C key, SIGINT, SIGTERM) while a deletion is in flight closes delete admission and keeps the loop running — drawing and draining, with every key and every new command suppressed — until the deletion settles and its result has been applied once, then leaves through the unchanged cleanup. A repeated key or signal changes nothing: it keeps the waiting status painted and never makes the exit eligible. There is no second-quit escape and no force quit. The wait is unbounded by design, and it is no worse than today, where the same deletion blocks the loop and no quit can even be read. One quit intent, carried by the existing `should_quit` and the existing idempotent signal flag, is sufficient; `src/tui/run_supervisor.rs` is not modified. The Ctrl+C key's existing cancellation of the running local orchestration at the keypress is preserved; it is distinct from the post-loop owner cleanup, none of which begins while the deletion task is live.
+6. **Terminal I/O failure**: the three fallible terminal calls go through one `frame_input` call. On an error the loop records the original `std::io::Error` and leaves through the same `leave_frame_loop`, which awaits the deletion, applies its typed result to state without drawing, reports the real settlement through `tracing`, and returns the original error unchanged. As at the base, the ordered cleanup is not run on this path. This join is a deliberate exceptional exit, outside the rule that a healthy interactive frame never awaits an unfinished deletion.
+7. **Task ended without a result**: a `JoinError` — in practice a worker panic — is an *unknown outcome*, never a success, a failure, or a cancellation, and says nothing about whether a process the task had spawned was terminated. The TUI then leaves through the ordered cleanup and exits non-zero, because the process panic hook has already restored the terminal underneath the loop. The hook is not changed.
+
+Stated limitations, not features: SIGKILL, a panic that unwinds the runner itself, and destruction of the runtime outside these two exit routes end the process without a join or a report, and Conflux gives no guarantee about arbitrary external descendants in those cases.
 
 No durable state is added. The slot, the admission flag, and the settlement are in-memory values of one process lifetime (Constitution law 1); nothing is written to a worktree (law 4).
 
 ## Scope
 
-In scope: `src/tui/delete_lifecycle.rs` (new), `src/tui/mod.rs`, `src/tui/command_handlers.rs`, `src/tui/runner.rs`, `src/tui/run_supervisor.rs`, a `cfg(test)` routing helper in `src/tui/key_handlers.rs`, the test modules named in `design.md`, `docs/development/tui-delete-characterization.md`, and the two spec deltas.
+In scope: `src/tui/delete_lifecycle.rs` (new), `src/tui/mod.rs`, `src/tui/command_handlers.rs`, `src/tui/runner.rs`, a `cfg(test)` routing helper in `src/tui/key_handlers.rs`, the test modules named in `design.md`, `docs/development/tui-delete-characterization.md`, and the two spec deltas.
 
-Out of scope, and not to be touched: `src/worktree_ops/**` production code, `src/vcs/**`, `src/web/**`, `src/tui/render.rs` production code, `src/tui/state.rs` production code, the merge and create handlers, the ordered submission worker, a teardown deadline, a general worker framework, any UI redesign, `conflux-server`, and the live owner.
+Out of scope, and not to be touched: `src/tui/run_supervisor.rs` in its entirety, `src/worktree_ops/**`, `src/vcs/**`, `src/web/**`, `src/tui/render.rs` production code, `src/tui/state.rs` production code, the panic hook, the ordered cleanup's order and calls, cleanup on a terminal I/O error, the merge and create handlers, the ordered submission worker, a teardown deadline, a force quit, a general worker framework, any UI redesign, `conflux-server`, and the live owner.
 
 ## UI authority
 
-Baseline: the exact renderer at `2f94e5b89ed389138519bc98954a72b5118ddd48`. The intentional visible change is that the existing deleting state is actually painted while pending. Four operator strings are new, each bound to an existing renderer owner; the inventory with stable IDs, sizes, owners, transitions, and verification is in `design.md` ("Screen and state inventory"). No layout, colour, key hint, or modal is redesigned.
+Baseline and immutable source authority: the exact renderer at `2f94e5b89ed389138519bc98954a72b5118ddd48`; no production renderer code is edited. The intentional visible change is that the existing deleting state is actually painted while pending. Five strings are new: four on existing TUI owners (T1, T1b, T2, T3) and one process error text (T4). The inventory with stable IDs, sizes, owners, transitions, and verification is in `design.md` ("Screen and state inventory"); the two new painted states are proven through the production renderer at 100x24 and 60x24 (F5, F6). No layout, colour, key hint, or modal is redesigned.
 
 ## Explicit Completion Conditions
 
 - Every verification in the front matter passes with its named rows selected, 0 failed, 0 ignored. A filter that selects no row is a failure.
-- `git diff 2f94e5b89 -- src/worktree_ops src/vcs src/web` shows no production change, and `src/tui/render.rs` and `src/tui/state.rs` differ only inside `cfg(test)` items, if at all.
+- `git diff --quiet 2f94e5b89 -- src/web src/worktree_ops src/vcs src/tui/run_supervisor.rs` exits 0, and `src/tui/render.rs` and `src/tui/state.rs` differ only inside `cfg(test)` items, if at all.
 - `tui_delete_responsiveness` no longer carries `#[ignore]`.
-- No `abort(` call and no dropped-handle `tokio::spawn` is introduced for deletion.
+- No `abort(`, no timeout, and no dropped-handle `tokio::spawn` is introduced for deletion, and the runner has no exit from the frame loop other than through `leave_frame_loop`.
+- The three distinct consents, the stale, active, and unknown-fact refusals with their revalidation, and the remote API are unchanged.
 
 ## Parent integration acceptance (not Apply tasks)
 
 Performed by the parent on the committed candidate, in an isolated clone with its own Cargo target; recorded by the parent, never claimed by this proposal or by an Apply iteration:
 
-- `cargo fmt --all -- --check`, `cargo check --locked --all-targets`, `cargo check --locked --all-targets --all-features`, `cargo clippy --locked --all-targets --all-features -- -D warnings`. The tracked pre-commit Rust hooks are path-scoped, so a proposal-only or amend commit does not run them; the parent owns running them explicitly.
+- `cargo fmt --all -- --check`, `cargo check --locked --all-targets`, `cargo check --locked --all-targets --all-features`, `cargo clippy --locked --all-targets --all-features -- -D warnings`, and the full test suite. The tracked pre-commit Rust hooks are path-selected, so a proposal-only or amend commit does not run them; the parent owns running them explicitly.
 - Rerun of every verification above.
-- Whole-delta rollback rehearsal: revert the entire logical implementation — every WIP, Apply, and Archive commit, the active and archived change directories, and both canonical spec edits — to the first-parent pre-change tree, and require the tree to equal that parent. Reverting only the last Apply commit is not a rollback. The proposal may be retained separately for comparison.
-- Isolated actual TUI acceptance against a disposable repository with a blocking `.wt/teardown`: that the real terminal repaints and accepts keys while held, that Ctrl+C waits and a second Ctrl+C exits non-zero with the unconfirmed diagnostic, that `kill -TERM` twice does the same, and the numeric exit status. These are operational observations, not repository-local evidence, and stay **unverified** until the parent records them.
+- Whole-delta rollback rehearsal: revert the entire logical implementation — every WIP, Apply, and Archive commit, the active and archived change directories, and both canonical spec edits — to the first-parent pre-change tree, and require the tree to equal that parent. Reverting only the last Apply commit is not a rollback. The proposal may be retained separately for comparison. A source revert restores code only: a worktree, branch, or untracked file that a deletion already removed is not restored by any Git revert of this change.
+- Isolated actual TUI acceptance against a disposable repository with a blocking `.wt/teardown`: that the real terminal repaints and accepts keys while held; that Ctrl+C, a repeated Ctrl+C, and `kill -INT` / `kill -TERM` once and repeatedly all keep the TUI waiting with the waiting status shown; that the TUI exits through the ordinary shutdown only after the teardown is released; and the numeric exit status. These are operational observations, not repository-local evidence; they stay **unverified** until the parent records them, they are required independently before the issue is closed, and they are not packaged as an Apply gate.
 - Independent implementation review at a fixed commit.
+
+Repository-local rows prove the production functions the runner calls and, textually, that it calls them. They are not a substitute for the actual TUI run above.
 
 ## Rollback limits
 
@@ -205,4 +214,4 @@ A source revert restores code and specs only. It cannot restore a deleted worktr
 
 ## Risk statement
 
-E4/R4/P8 is recommended to stand. The change moves an irreversible operation across a task boundary, adds a quit path whose worst case is an honestly reported unconfirmed deletion, and edits the runner loop, which has no repository-local end-to-end test. The preparation reduces discovery cost, not consequence. See `design.md` ("Open material unknowns").
+E4/R4/P8 stands; nothing here lowers it, and the accepted preparation `conflux-jfu8` is not a ground for lowering it. The change moves an irreversible operation across a task boundary, makes quit and every terminal-I/O exit wait without bound on that operation, has a worst case of an honestly reported unknown outcome after a task panic, and restructures the exits of the runner loop, which has no repository-local end-to-end test. The preparation reduces discovery cost, not consequence. See `design.md` ("Open material unknowns").

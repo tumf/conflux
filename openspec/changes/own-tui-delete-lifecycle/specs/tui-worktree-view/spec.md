@@ -2,7 +2,7 @@
 
 ### Requirement: Worktree deletion progress is visible in TUI
 
-When a user confirms manual worktree deletion from the TUI Worktrees view, the TUI MUST show that deletion is in progress for the target worktree from the confirmation until the deletion settles, and it MUST keep painting frames and handling unrelated input during that time. The deleting state MUST be painted by the existing worktree row and footer renderers while the deletion's teardown or removal is still running.
+When a user confirms manual worktree deletion from the TUI Worktrees view, the TUI MUST show that deletion is in progress for the target worktree from the confirmation until the deletion settles, and it MUST keep painting frames during that time and MUST keep handling unrelated input until a quit is requested. The deleting state MUST be painted by the existing worktree row and footer renderers while the deletion's teardown or removal is still running.
 
 The TUI MUST NOT report success, failure, or partial success before the shared worktree service has returned a result for that deletion.
 
@@ -65,9 +65,11 @@ The progress state MUST be transient UI state only. It MUST NOT be persisted or 
 
 ### Requirement: TUI worktree deletion is owned by the runner
 
-The TUI runner SHALL own at most one in-flight worktree deletion at a time as a task whose handle it retains until the runner returns. The deletion task MUST NOT be detached and MUST NOT be aborted by the TUI. The confirmed intent — path, branch, identity, HEAD, and the three separate permissions for skipping teardown, discarding known uncommitted work, and discarding known commits ahead — MUST reach the shared worktree service unchanged, and the shared service's root guard, two-phase revalidation, and typed results MUST remain the only authority for whether the deletion is safe. The event loop MUST NOT await an unfinished deletion, and the deletion task MUST NOT hold or mutate TUI state.
+The TUI runner SHALL own at most one in-flight worktree deletion at a time as a task whose handle it retains until that task has finished and its result has been taken. The deletion task MUST NOT be detached and MUST NOT be aborted, cancelled, or timed out by the TUI, and the runner MUST NOT return or begin its shutdown while that task is still running. The confirmed intent — path, branch, identity, HEAD, and the three separate permissions for skipping teardown, discarding known uncommitted work, and discarding known commits ahead — MUST reach the shared worktree service unchanged, and the shared service's root guard, two-phase revalidation, and typed results MUST remain the only authority for whether the deletion is safe. While the terminal is healthy, an interactive frame of the event loop MUST NOT await an unfinished deletion. The deletion task MUST NOT hold or mutate TUI state.
 
-The settled result MUST be applied on the event loop exactly once: the deleting marker is cleared and feedback is produced there, and nowhere else. The TUI MUST NOT retry a deletion and MUST NOT widen its permissions.
+The settled result MUST be applied by the runner exactly once: the deleting marker is cleared and feedback is produced there, and nowhere else. The TUI MUST NOT retry a deletion and MUST NOT widen its permissions.
+
+A deletion task that ends without returning a result MUST be reported as an unknown outcome. The TUI MUST NOT report it as succeeded, failed, or cancelled, and MUST NOT claim that any process the task had started was terminated.
 
 #### Scenario: Same target submitted twice starts one deletion
 
@@ -108,9 +110,10 @@ The settled result MUST be applied on the event loop exactly once: the deleting 
 
 #### Scenario: Stale or drifted target refuses
 
-- **GIVEN** a confirmed intent whose branch, identity, or HEAD no longer matches, or whose target changes while teardown is running
+- **GIVEN** a confirmed intent whose branch, identity, or HEAD no longer matches, or whose target's branch, uncommitted-change state, or commits-ahead state changes while teardown is running
 - **WHEN** the shared service revalidates it
-- **THEN** the worktree is not removed and the refusal is reported as a failure
+- **THEN** the worktree is not removed and the shared service's own typed refusal is reported as a failure
+- **AND** no destructive confirmation is opened for a change detected during teardown
 
 #### Scenario: Remote and TUI deletions serialize on one root guard
 
@@ -124,18 +127,24 @@ The settled result MUST be applied on the event loop exactly once: the deleting 
 - **WHEN** the result settles
 - **THEN** the TUI reports a partial deletion and does not report a full deletion
 
-#### Scenario: Worker panic is an unknown outcome
+#### Scenario: Deletion task that ends without a result is an unknown outcome
 
-- **GIVEN** a deletion task that ends by panicking
-- **WHEN** the event loop observes it
-- **THEN** the marker is cleared and the TUI reports that the outcome is unknown, neither success nor an ordinary failure
-- **AND** the TUI leaves through its ordered shutdown and exits with a non-zero status
+- **GIVEN** a deletion task that ends by panicking instead of returning a result
+- **WHEN** the runner observes that the task has ended
+- **THEN** the marker is cleared and the TUI reports that the outcome is unknown, neither success, nor an ordinary failure, nor a cancellation
+- **AND** the TUI leaves through its ordered shutdown and then exits with a non-zero status and a diagnostic naming the worktree
 
 ### Requirement: TUI quit settles an in-flight worktree deletion
 
-When a quit is requested by key, SIGINT, or SIGTERM while a worktree deletion is in flight, the TUI SHALL stop admitting deletion requests, SHALL keep painting, and SHALL NOT begin releasing owner resources — local orchestration shutdown, worktree sessions, listeners, or the worktree service and its root guard — until that deletion has settled and its result has been applied. This wait has no deadline, and the TUI MUST NOT abort the deletion to end it. Existing local orchestrator and worktree session shutdown behavior MUST be otherwise unchanged.
+When a quit is requested by key, SIGINT, or SIGTERM while a worktree deletion is in flight, the TUI SHALL stop admitting deletion requests, SHALL stop acting on key input and on any newly submitted command, SHALL keep painting with a status stating that it is waiting for the deletion, and SHALL NOT begin its post-loop owner shutdown — cancellation of TUI-scoped tasks, worktree session shutdown, shutdown of the supervised local run, closing of listeners, or release of the worktree service and its root guard — until that deletion task has ended and its result has been applied. This wait has no deadline. The TUI MUST NOT abort, cancel, or abandon the deletion to end the wait.
 
-A second quit request received during that wait SHALL end the wait: the TUI leaves through the same ordered shutdown without a result, re-reads the deletion once after that shutdown, and, if it has still not settled, exits with a non-zero status and a diagnostic stating that the outcome is unconfirmed and that teardown, removal, or branch cleanup may be incomplete or still running. The TUI MUST NOT report that deletion as succeeded, failed, or cancelled. Further quit requests have no additional effect.
+A repeated quit request of any kind during that wait SHALL NOT change when the TUI exits: it leaves the waiting status shown and has no other effect. One quit request is sufficient, and the TUI SHALL exit on its own once the deletion has settled.
+
+The cancellation of a running local orchestration that the quit key already performs at the keypress is existing behavior, is not part of the post-loop owner shutdown, and MUST remain unchanged. Existing local orchestrator and worktree session shutdown behavior MUST be otherwise unchanged.
+
+When drawing a frame or reading terminal input fails while a deletion is in flight, the TUI SHALL wait for that deletion task to end before returning, SHALL record the deletion's real result in its diagnostics without presenting it as painted feedback, and SHALL return the original terminal error unchanged. This wait is an exceptional exit path and is not subject to the interactive-frame rule above.
+
+Termination of the process by SIGKILL, a panic of the runner itself, or destruction of its runtime outside these exit paths is outside this requirement; the TUI provides no forced exit for a deletion that does not return.
 
 #### Scenario: Quit waits for a held deletion
 
@@ -145,18 +154,34 @@ A second quit request received during that wait SHALL end the wait: the TUI leav
 - **AND** a new deletion request is refused and its worktree is not marked as deleting
 - **AND** when the deletion settles its result is applied once and the TUI then exits through the unchanged shutdown
 
-#### Scenario: Repeated quit exits with an unconfirmed outcome
+#### Scenario: Repeated quit does not end the wait
 
 - **GIVEN** the TUI is waiting for a held deletion after a quit request
-- **WHEN** a second quit request arrives
-- **THEN** the TUI exits with a non-zero status and an unconfirmed-outcome diagnostic naming the worktree
-- **AND** no success, failure, or cancellation of that deletion is reported
+- **WHEN** further quit requests arrive by key or by signal
+- **THEN** the TUI keeps showing that it is waiting and does not exit
+- **AND** the worktree, its listing, and its branch are still present for as long as the deletion is held
+- **AND** the deletion is neither aborted nor reported as succeeded, failed, or cancelled
 
-#### Scenario: Deletion that settles during shutdown is reported as settled
+#### Scenario: Input and new commands are not acted on while waiting to quit
 
-- **GIVEN** a second quit request has ended the wait
-- **WHEN** the deletion settles before the ordered shutdown finishes
-- **THEN** the exit reports the settled result and no unconfirmed-outcome diagnostic
+- **GIVEN** the TUI is waiting for a held deletion after a quit request
+- **WHEN** keys are pressed or commands of any kind are submitted
+- **THEN** no key reaches the key handler and no command is dispatched
+- **AND** before the quit request, unrelated input during the same held deletion was handled normally
+
+#### Scenario: Shutdown does not start before the deletion has ended
+
+- **GIVEN** the runner is leaving its event loop while a deletion task is still running
+- **WHEN** the runner reaches its exit
+- **THEN** it waits for the task without a deadline and applies the result
+- **AND** only then does the ordered shutdown begin, and no deletion task is running when the runner returns
+
+#### Scenario: Terminal failure while a deletion is held
+
+- **GIVEN** a deletion whose teardown has started and has not returned
+- **WHEN** drawing the frame, polling for input, or reading input fails
+- **THEN** the runner does not return until the deletion has ended
+- **AND** it returns the original terminal error, and the deletion's real result is recorded without any claim that it was painted
 
 #### Scenario: Quit with nothing in flight is unchanged
 
