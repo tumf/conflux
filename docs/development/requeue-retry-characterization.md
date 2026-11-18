@@ -213,8 +213,12 @@ non-ignored tests and the second exactly the one ignored process test.
 | Direct Dequeue / stop-and-dequeue | terminal cleared to idle `not queued` with dequeue guard; diagnostics retained | no edge, nothing released |
 | Ordinary AddToQueue, mark, mark settlement, wake-up, reconciliation | queue intent only; NoOp on terminal rows | no edge, nothing released, no redispatch of a settled Error |
 
-Requeue after dequeue is an ordinary addition: it carries the cumulative Apply
-count already spent in this scheduler boundary and keeps any failed marker.
+Requeue after dequeue is an ordinary addition: it does not release the Apply
+count already spent in this scheduler boundary or any failed marker. Row 2
+uses direct pass-step reconciliation and budget reservation, bypassing the
+full-loop admission gate. Its next reservation of attempt 3 is not evidence
+that a real requeue dispatches; the no-live-task stop-marker precondition below
+also applies to its partially spent setup, not only exhausted budgets.
 Each fresh budget requires one accepted operator command on a settled terminal
 Error, so automatic Apply dispatch per change per boundary stays at most
 `max_iterations` per operator retry. A later boundary owns a fresh budget.
@@ -224,7 +228,7 @@ Error, so automatic Apply dispatch per change per boundary stays at most
 | Row | Test | Asserts |
 |---|---|---|
 | 1 | `parallel::tests::requeue_contract::requeue_retry_contract_terminal_error_edge_releases_budget_and_failed_marker_once` | real `retry_change` → one drained edge → `apply_budget.attempts` 2 → 0, failed marker cleared, next reservation is attempt 1; a refused second retry publishes no edge and a later spend and failure stand |
-| 2 | `…requeue_retry_contract_ordinary_requeue_after_dequeue_releases_nothing` | partially spent `k = 2 < 5`; `stop_and_dequeue` then `add_to_queue`: no edge, reconciliation re-adds the change, attempts stay 2, failed marker kept, next reservation is attempt 3 |
+| 2 | `…requeue_retry_contract_ordinary_requeue_after_dequeue_releases_nothing` | partially spent `k = 2 < 5`; `stop_and_dequeue` then `add_to_queue`: no edge, reconciliation re-adds the change, attempts stay 2, failed marker kept, a directly invoked budget reservation is attempt 3 (not a full-loop dispatch) |
 | 3 | `…requeue_retry_contract_acceptance_stall_edge_releases_nothing` | stall route publishes one edge, bypass armed, attempts and (synthetic) failed marker unchanged |
 | 4 | `…requeue_retry_contract_dependent_stays_blocked_until_repository_evidence` | edge clears the failed marker, but the dependent stays `DependencyBlocked` and unselected until the archive commit is on the base |
 | 5 | `orchestration::operator_command::tests::requeue_retry_contract_start_selected_error_publishes_one_edge` | `Stopping` refuses with no effect; `Stopped` Start yields one `RetryError` (second is NoOp), one `(alpha, TerminalError)` edge, one `Started { explicit_retry: true }`, mark restored. Budget release is row 1's claim |
@@ -278,7 +282,7 @@ frontends. Existing caller tests (for example the
 `settled_apply_limit_*` cases in `web::remote_control_api::tests`) remain the
 compatibility checks for them.
 
-### Observed: exhausted dequeue / requeue (not a contract)
+### Observed: no-live-task dequeue / requeue (not a contract)
 
 Recorded from two one-off local probes during Apply. The probes were not
 committed and nothing below is asserted. The setup in both was: real
