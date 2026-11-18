@@ -178,3 +178,125 @@ These are recorded, not resolved. Desired behavior is decided separately
 - Each test finishes well under one second. Timeout cases use a paused tokio
   clock, and ordering is proven with oneshot barriers rather than wall-clock
   latency.
+
+## Requeue / retry contract (unify-requeue-retry-contract)
+
+Status: **normative**. OpenSpec change `unify-requeue-retry-contract`
+(Beads `conflux-4v92`) adopts the implemented contract that archived change
+`2026-08-23-retire-apply-limit-retry-gate` already promoted into
+`operator-command-execution`, `cli`, and `remote-control-api`. It reconciles
+the stale `configuration` requirements to that contract and pins it with the
+tests below. No reducer or scheduler behavior changed; the only production
+edits are doc comments on `ApplyBudget` in `src/execution/apply.rs`. Explicit
+terminal-error Retry and Dequeue stay separate policies: no shared reducer
+helper exists, Dequeue is not a NoOp, does not force a retry, and releases no
+budget.
+
+### How to run
+
+```bash
+cargo test --locked --lib requeue_retry_contract -- --nocapture
+cargo test --locked --lib requeue_retry_process_contract -- --include-ignored --nocapture
+cargo test --locked --lib requeue_retry_characterization -- --nocapture
+```
+
+The scheduler rows live in module `parallel::tests::requeue_contract`, whose
+name contains neither filter prefix, so the first filter selects exactly six
+non-ignored tests and the second exactly the one ignored process test.
+
+### Contract matrix
+
+| Route | Reducer effect | Scheduler effect |
+|---|---|---|
+| Explicit Retry of terminal Error (individual, bulk, retry-class Start, per-target Error queue alias) | `RetryError`: Error cleared, Queued, dequeue guard off, iteration-limit diagnostic / stall / history consumed; NoOp on non-Error | one `TerminalError` edge: failed marker, blocker fingerprint, and proposal-error epoch cleared, Apply budget reset once, analysis bypass latched |
+| Acceptance-stall retry | hold reconciled to queue intent | one `AnalysisBypass` edge: analysis bypass only, no budget or failed-marker release |
+| Direct Dequeue / stop-and-dequeue | terminal cleared to idle `not queued` with dequeue guard; diagnostics retained | no edge, nothing released |
+| Ordinary AddToQueue, mark, mark settlement, wake-up, reconciliation | queue intent only; NoOp on terminal rows | no edge, nothing released, no redispatch of a settled Error |
+
+Requeue after dequeue is an ordinary addition: it carries the cumulative Apply
+count already spent in this scheduler boundary and keeps any failed marker.
+Each fresh budget requires one accepted operator command on a settled terminal
+Error, so automatic Apply dispatch per change per boundary stays at most
+`max_iterations` per operator retry. A later boundary owns a fresh budget.
+
+### Test mapping
+
+| Row | Test | Asserts |
+|---|---|---|
+| 1 | `parallel::tests::requeue_contract::requeue_retry_contract_terminal_error_edge_releases_budget_and_failed_marker_once` | real `retry_change` → one drained edge → `apply_budget.attempts` 2 → 0, failed marker cleared, next reservation is attempt 1; a refused second retry publishes no edge and a later spend and failure stand |
+| 2 | `…requeue_retry_contract_ordinary_requeue_after_dequeue_releases_nothing` | partially spent `k = 2 < 5`; `stop_and_dequeue` then `add_to_queue`: no edge, reconciliation re-adds the change, attempts stay 2, failed marker kept, next reservation is attempt 3 |
+| 3 | `…requeue_retry_contract_acceptance_stall_edge_releases_nothing` | stall route publishes one edge, bypass armed, attempts and (synthetic) failed marker unchanged |
+| 4 | `…requeue_retry_contract_dependent_stays_blocked_until_repository_evidence` | edge clears the failed marker, but the dependent stays `DependencyBlocked` and unselected until the archive commit is on the base |
+| 5 | `orchestration::operator_command::tests::requeue_retry_contract_start_selected_error_publishes_one_edge` | `Stopping` refuses with no effect; `Stopped` Start yields one `RetryError` (second is NoOp), one `(alpha, TerminalError)` edge, one `Started { explicit_retry: true }`, mark restored. Budget release is row 1's claim |
+| 6 | `…requeue_retry_contract_automatic_wake_never_redispatches_exhausted_change` | exhausted Error, marked and notified; four production wake passes dispatch nothing, the counter stays `(5, 5)`, failed marker kept, no edge |
+| 7 | `…requeue_retry_process_contract_stop_quiesces_then_one_reexecution` (`#[ignore]`, `#[cfg(unix)]`, no feature gate) | real persistent scheduler, managed runner, and shell apply script; recorded leader and child absent at the first observation of the committed dequeue; one `add_to_queue` yields exactly one more execution |
+
+Specification scenarios covered by existing tests rather than new ones:
+
+- *Hook failure does not consume evidence*:
+  `tui::orchestrator::…::settled_iteration_limit_record_survives_a_failing_finish_hook`.
+- *Explicit retry consumes the prior evidence* (a consumed record is not
+  reported as a current iteration limit):
+  `orchestration::operator_command::tests::settled_apply_limit_diagnostic_stays_observable_until_explicit_retry`
+  asserts that `parallel_finish_report()` moves from `("iteration_limit", 50)`
+  to `("completed", 0)` after the accepted retry. That is the same function
+  both finish-hook owners read (`src/tui/orchestrator.rs`
+  `run_tui_parallel_finish_hook` and `src/orchestrator.rs`).
+- *Retry racing an exited scheduler does not notify it*:
+  `orchestration::run_control::tests::settled_apply_limit_retry_after_task_exit_starts_a_later_boundary`
+  (no `Notified` call, one `Started`), plus
+  `web::remote_control_api::tests::parallel_control_tests::settled_apply_limit_after_task_exit_starts_a_later_run_for_both_adapters`.
+
+### Fixture versus live limits
+
+- Rows 1-4 and 6 drive the production pass steps of one real
+  `ParallelExecutor` (`consume_explicit_retry_edges`, reconciliation,
+  classification, dispatch selection, and the re-analysis/dispatch
+  evaluation). They do not run the scheduler loop and spawn no process.
+- Row 5 uses the real `RunControlService` and `OperatorCommandService` over
+  the shared recording scheduler. No boundary is spawned.
+- Row 7 is a library-level fixture. Its leader is the script's own shell PID,
+  and its child is one background `sleep` in the same process group. A zombie
+  counts as absent. Grandchildren outside the group, reaping, other platforms,
+  a live CLI, a deployed owner, and a real agent are not proved. It observes the
+  committed dequeue after `stop_and_dequeue` returns, not the service's
+  internal pre-commit instant; characterization row 9a owns that ordering.
+  In the recorded run the settlement reported `cancelled_phase: None`: the
+  forwarded scheduler stop events had already settled the row before the
+  commit read it.
+- Mutation check: with `self.apply_budget.reset(change_id);` in
+  `consume_explicit_retry_edges` temporarily removed, row 1 failed at the
+  attempts assertion. The line was restored and `git diff
+  src/parallel/queue_state.rs` was empty afterwards.
+
+### Unexercised caller paths
+
+TUI keys, `/api/v2` commands, `cflx client` verbs, and MCP `cflx_control` all
+reach the same `OperatorCommandService` and `RunControlService`. Sharing that
+routing is not caller-path evidence. These rows do not drive any of those
+frontends. Existing caller tests (for example the
+`settled_apply_limit_*` cases in `web::remote_control_api::tests`) remain the
+compatibility checks for them.
+
+### Observed: exhausted dequeue / requeue (not a contract)
+
+Recorded from two one-off local probes during Apply. The probes were not
+committed and nothing below is asserted. The setup in both was: real
+persistent scheduler, real `DynamicQueue` and operator service, budget
+pre-spent to `5/5`, reducer Error, no live task.
+
+1. First probe: `stop_and_dequeue` returned `Dequeued` with the row `not
+   queued`. `add_to_queue` was accepted (`queued`). The scheduler re-analysed
+   it, but its admission gate found the stop marker that `request_cancellation`
+   leaves even when no handle is registered. The gate cleared the marker and
+   emitted `ChangeDequeued`, so the row settled `not queued` again. No Apply
+   was dispatched (0 executions), and the budget was never consulted.
+2. Second probe (adding a second requeue): the persistent scheduler published
+   `AllCompleted` without evaluating the requeue. The row stayed `queued` with
+   0 executions for the 20 s window, so no dispatch outcome was observed. The
+   result is inconclusive and was not retried.
+
+Tension, recorded rather than repaired: for an Error row with no live task,
+a stop marker that outlives `stop_and_dequeue` swallows the next ordinary
+requeue. Whether a later requeue then reaches dispatch-time budget exhaustion
+was not observed. Any change to this is a separate, explicitly approved change.

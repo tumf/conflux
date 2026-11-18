@@ -42,6 +42,8 @@ mod queued_proposal_diagnostic;
 mod reanalysis_trigger_lifetime;
 #[cfg(test)]
 mod reducer_snapshot_contention;
+#[cfg(test)]
+mod requeue_contract;
 
 mod run_command_scope;
 #[cfg(test)]
