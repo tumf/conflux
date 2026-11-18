@@ -293,7 +293,7 @@ The evidence is fixture-level in the library test process plus isolated disposab
 2. Changed `on_finish` status for three classes. Observable by the orchestrator rows and by process rows 3-5.
 3. The adapter has no production caller after the change and needs a dead-code allowance in non-test builds (precedent: `DynamicQueue::mark_stopped`). The review accepted keeping it; removing it would rewrite the five accepted service rows and is not done here.
 4. A process exit after the shared cleanup could skip a later step. Observable by the process rows asserting released endpoints, a reacquirable lock, and `process_stopping` as the last lifecycle event.
-5. The base columns of the process rows are source-derived and were not executed for this revision. If the old binary disagrees, task 2 fails closed before any production edit and the proposal returns to review.
+5. The base columns of the process rows were source-derived and have since been executed at the test-only commit P `dfb9bffe0776677b64280e853704475f9d9935be` (6 passed, 0 failed, 0 ignored; receipt `/home/tumf/tmp/work/el1a-evidence/base-probe/receipt.json`). The first fixture, whose `fail` workload failed in apply, did not reach its classes (3 of 6 rows failed at the 60 s safeguard); one fixture-only correction made the workload fail in the delegated resolve after archive, with no base or after value, class proof, or release assertion changed. The rows therefore cover a resolve failure only, not every way a change can fail. If a rerun at P disagrees, work stops before any production edit and the proposal returns to review.
 
 ### Rollback unit
 
@@ -330,6 +330,7 @@ The one partial rollback offered is **mapping-only**: a forward edit to the bodi
 | N1 | base probe is the test-only commit P in an isolated clone; P-only provenance of the declared command; immutable receipt; parent repeats once; task 7 diff limited to outcomes of rows 3-6 | frontmatter `terminal-report-base-probe`; acceptance 1; tasks 2 and 7 |
 | N2 | rehearsal `candidate..final` tolerance; exact OpenSpec path list; post-merge tree equals `merge^1`, 13/6/8 only, new filters select 0 on reverted source | "Rollback unit"; task 13; tasks Final Validation |
 | N3 | at most three fixture-only corrections with transcripts; blocker conditions bounded | acceptance 1; task 2 |
+| N4 | documentation matched to the executed fixture at P: the `fail` workload is a failed delegated resolve after archive, not an apply/stall failure; try 1 failure and correction 1 of 3 recorded from the immutable receipt; stall threshold and ceilings pinned but not causal; no expectation, class proof, or release assertion changed | design.md workload table, rows 3, 4, 6, base derivation, limits; tasks 2, 7, 9, Notes; risk 5 |
 
 Optional items: O1 (signal before dispatch) and O2 (the `Orchestrator finished` log survives the exit) are adopted in design.md. O3 (weakening the adapter wording in the characterization spec) is not adopted; the requirement keeps naming the adapter.
 
