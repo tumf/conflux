@@ -4,9 +4,9 @@
 //! `ParallelTargets::All` holding one sentinel change, so the unchanged
 //! empty-target early return cannot hide the finish hook. A single-use
 //! [`TerminalReportFixture`] is moved into the service that `run_parallel`
-//! constructs; everything after it — the real callback mapping, `result?`, the
-//! real `run_parallel_finish_hook`, and the returned `Result` — is production
-//! code. These tests record current behavior and repair nothing.
+//! constructs; everything after it — the real typed callback entry, `result?`,
+//! the terminal line, the real `run_parallel_finish_hook`, and the returned
+//! `Result<SchedulerRunReport>` — is production code.
 //!
 //! Unix-only because the fixed hook runs through `sh`. The hook writes only the
 //! constant relative `on-finish.marker` inside the owned `TempDir` the replaced
@@ -65,6 +65,16 @@ fn orchestrator(
     hooks: Option<HooksConfig>,
     result: crate::error::Result<SchedulerRunReport>,
 ) -> (Orchestrator, Arc<AtomicUsize>) {
+    orchestrator_with_fixture(temp, hooks, |invocations| {
+        TerminalReportFixture::new(result, Vec::new(), invocations)
+    })
+}
+
+fn orchestrator_with_fixture(
+    temp: &TempDir,
+    hooks: Option<HooksConfig>,
+    fixture: impl FnOnce(Arc<AtomicUsize>) -> TerminalReportFixture,
+) -> (Orchestrator, Arc<AtomicUsize>) {
     let config = OrchestratorConfig {
         apply_command: Some("xkna-fixture-apply-must-not-run".to_string()),
         archive_command: Some("xkna-fixture-archive-must-not-run".to_string()),
@@ -76,15 +86,11 @@ fn orchestrator(
     orchestrator.hooks = HookRunner::new(hooks.unwrap_or_default(), temp.path());
 
     let invocations = Arc::new(AtomicUsize::new(0));
-    orchestrator.terminal_report_fixture = Some(TerminalReportFixture::new(
-        result,
-        Vec::new(),
-        invocations.clone(),
-    ));
+    orchestrator.terminal_report_fixture = Some(fixture(invocations.clone()));
     (orchestrator, invocations)
 }
 
-async fn run(orchestrator: &mut Orchestrator) -> Result<()> {
+async fn run(orchestrator: &mut Orchestrator) -> Result<SchedulerRunReport> {
     tokio::time::timeout(
         HANG_GUARD,
         orchestrator.run_parallel(
@@ -108,38 +114,42 @@ fn marker_lines(temp: &TempDir) -> Option<Vec<String>> {
     })
 }
 
-async fn assert_report_runs_completed_hook_once(report: SchedulerRunReport) {
+async fn assert_report_runs_hook_once(report: SchedulerRunReport, hook_line: &str) {
     let temp = TempDir::new().unwrap();
     let (mut orchestrator, invocations) =
         orchestrator(&temp, Some(on_finish_hook(0, false)), Ok(report));
 
     let result = run(&mut orchestrator).await;
 
-    // Current behavior: every non-error report becomes Ok(()), and on_finish
-    // reports `completed 0` absent an iteration-limit observation.
-    assert!(matches!(result, Ok(())), "got {result:?}");
+    // Every non-error report is returned as-is, and on_finish reports the
+    // report's own class token absent an iteration-limit observation.
+    assert_eq!(result.unwrap(), report);
     assert_eq!(invocations.load(Ordering::SeqCst), 1);
-    assert_eq!(marker_lines(&temp), Some(vec!["completed 0".to_string()]));
+    assert_eq!(marker_lines(&temp), Some(vec![hook_line.to_string()]));
 }
 
 #[tokio::test]
 async fn scheduler_terminal_characterization_orchestrator_completed() {
-    assert_report_runs_completed_hook_once(SchedulerRunReport::Completed).await;
+    assert_report_runs_hook_once(SchedulerRunReport::Completed, "completed 0").await;
 }
 
 #[tokio::test]
 async fn scheduler_terminal_characterization_orchestrator_stopped() {
-    assert_report_runs_completed_hook_once(SchedulerRunReport::Stopped).await;
+    assert_report_runs_hook_once(SchedulerRunReport::Stopped, "cancelled 0").await;
 }
 
 #[tokio::test]
 async fn scheduler_terminal_characterization_orchestrator_completed_with_errors() {
-    assert_report_runs_completed_hook_once(SchedulerRunReport::CompletedWithErrors).await;
+    assert_report_runs_hook_once(
+        SchedulerRunReport::CompletedWithErrors,
+        "completed_with_errors 0",
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn scheduler_terminal_characterization_orchestrator_blocked_or_stalled() {
-    assert_report_runs_completed_hook_once(SchedulerRunReport::BlockedOrStalled).await;
+    assert_report_runs_hook_once(SchedulerRunReport::BlockedOrStalled, "blocked 0").await;
 }
 
 #[tokio::test]
@@ -202,7 +212,7 @@ async fn scheduler_terminal_characterization_tolerated_hook_failure() {
 
     let result = run(&mut orchestrator).await;
 
-    assert!(matches!(result, Ok(())), "got {result:?}");
+    assert_eq!(result.unwrap(), SchedulerRunReport::Completed);
     assert_eq!(invocations.load(Ordering::SeqCst), 1);
     assert_eq!(marker_lines(&temp), Some(vec!["completed 0".to_string()]));
 }
@@ -215,7 +225,73 @@ async fn scheduler_terminal_characterization_unconfigured_hook() {
 
     let result = run(&mut orchestrator).await;
 
-    assert!(matches!(result, Ok(())), "got {result:?}");
+    assert_eq!(result.unwrap(), SchedulerRunReport::Completed);
     assert_eq!(invocations.load(Ordering::SeqCst), 1);
     assert_eq!(marker_lines(&temp), None, "no hook side effect");
+}
+
+// ── Typed report at the orchestrator boundary ───────────────────────────────
+
+#[tokio::test]
+async fn scheduler_terminal_report_orchestrator_iteration_limit_outranks_report() {
+    let temp = TempDir::new().unwrap();
+    let (mut orchestrator, invocations) =
+        orchestrator_with_fixture(&temp, Some(on_finish_hook(0, false)), |invocations| {
+            TerminalReportFixture::new(
+                Ok(SchedulerRunReport::BlockedOrStalled),
+                Vec::new(),
+                invocations,
+            )
+            .with_apply_iteration_limit(SENTINEL_CHANGE, 7, 7)
+        });
+
+    let result = run(&mut orchestrator).await;
+
+    assert_eq!(result.unwrap(), SchedulerRunReport::BlockedOrStalled);
+    assert_eq!(invocations.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        marker_lines(&temp),
+        Some(vec!["iteration_limit 7".to_string()]),
+        "a recorded limit outranks the report's own token, once"
+    );
+}
+
+#[tokio::test]
+async fn scheduler_terminal_report_orchestrator_strict_hook_failure_outranks_incomplete_report() {
+    let temp = TempDir::new().unwrap();
+    let (mut orchestrator, invocations) = orchestrator(
+        &temp,
+        Some(on_finish_hook(7, false)),
+        Ok(SchedulerRunReport::CompletedWithErrors),
+    );
+
+    let result = run(&mut orchestrator).await;
+
+    match result {
+        Err(OrchestratorError::HookFailed { hook_type, .. }) => {
+            assert_eq!(hook_type, "on_finish");
+        }
+        other => panic!("expected HookFailed for on_finish, got {other:?}"),
+    }
+    assert_eq!(invocations.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        marker_lines(&temp),
+        Some(vec!["completed_with_errors 0".to_string()])
+    );
+}
+
+#[tokio::test]
+async fn scheduler_terminal_report_orchestrator_tolerated_hook_failure_keeps_report() {
+    let temp = TempDir::new().unwrap();
+    let (mut orchestrator, invocations) = orchestrator(
+        &temp,
+        Some(on_finish_hook(7, true)),
+        Ok(SchedulerRunReport::BlockedOrStalled),
+    );
+
+    let result = run(&mut orchestrator).await;
+
+    assert_eq!(result.unwrap(), SchedulerRunReport::BlockedOrStalled);
+    assert_eq!(invocations.load(Ordering::SeqCst), 1);
+    assert_eq!(marker_lines(&temp), Some(vec!["blocked 0".to_string()]));
 }

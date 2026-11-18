@@ -85,6 +85,10 @@ pub(crate) struct TerminalReportFixture {
     result: Result<SchedulerRunReport>,
     events: Vec<ParallelEvent>,
     invocations: Arc<std::sync::atomic::AtomicUsize>,
+    /// Optional `(change_id, attempts, max)` Apply-ceiling observation recorded
+    /// on the shared reducer before the result is returned, standing in for the
+    /// workspace task's typed observation during a real run.
+    apply_iteration_limit: Option<(String, u32, u32)>,
 }
 
 #[cfg(test)]
@@ -106,12 +110,34 @@ impl TerminalReportFixture {
             result,
             events,
             invocations,
+            apply_iteration_limit: None,
         }
     }
 
-    async fn deliver(self, event_tx: &mpsc::Sender<ParallelEvent>) -> Result<SchedulerRunReport> {
+    /// Record an Apply-ceiling observation on the shared reducer during delivery.
+    pub(crate) fn with_apply_iteration_limit(
+        mut self,
+        change_id: &str,
+        attempts: u32,
+        max: u32,
+    ) -> Self {
+        self.apply_iteration_limit = Some((change_id.to_string(), attempts, max));
+        self
+    }
+
+    async fn deliver(
+        self,
+        event_tx: &mpsc::Sender<ParallelEvent>,
+        shared_state: &tokio::sync::RwLock<crate::orchestration::state::OrchestratorState>,
+    ) -> Result<SchedulerRunReport> {
         self.invocations
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some((change_id, attempts, max)) = &self.apply_iteration_limit {
+            shared_state
+                .write()
+                .await
+                .record_apply_iteration_limit(change_id, *attempts, *max);
+        }
         for event in self.events {
             let _ = event_tx.send(event).await;
         }
@@ -494,12 +520,36 @@ impl ParallelRunService {
     /// This method now uses `execute_with_reanalysis` for dynamic re-analysis,
     /// matching the TUI behavior and aligning with the spec requirement for
     /// unified CLI/TUI execution paths.
+    ///
+    /// Legacy callback entry kept as a compatibility adapter: it discards the
+    /// typed terminal report of [`Self::run_parallel_reporting`].
+    #[cfg_attr(not(test), allow(dead_code))]
     pub async fn run_parallel<F>(
         &self,
         changes: Vec<Change>,
         cancel_token: Option<CancellationToken>,
         event_handler: F,
     ) -> Result<()>
+    where
+        F: Fn(ParallelEvent) + Send + Sync + 'static,
+    {
+        self.run_parallel_reporting(changes, cancel_token, event_handler)
+            .await
+            .map(|_report| ())
+    }
+
+    /// Typed callback entry: same execution as [`Self::run_parallel`], but the
+    /// scheduler's terminal report is returned to the caller.
+    ///
+    /// When every change is rejected before execution starts, the result is
+    /// `Completed`, the same value the shared body returns when nothing is left
+    /// after the committed filter.
+    pub async fn run_parallel_reporting<F>(
+        &self,
+        changes: Vec<Change>,
+        cancel_token: Option<CancellationToken>,
+        event_handler: F,
+    ) -> Result<SchedulerRunReport>
     where
         F: Fn(ParallelEvent) + Send + Sync + 'static,
     {
@@ -527,7 +577,7 @@ impl ParallelRunService {
                 while let Some(event) = event_rx.recv().await {
                     event_handler(event);
                 }
-                return Ok(());
+                return Ok(SchedulerRunReport::Completed);
             }
         };
 
@@ -592,9 +642,9 @@ impl ParallelRunService {
         // Wait for event forwarding to complete
         let _ = forward_handle.await;
 
-        // The callback API reports through events; the typed terminal report is
-        // consumed by boundaries that publish their own completion transition.
-        result.map(|_report| ())
+        // Events are forwarded through the callback; the typed terminal report
+        // is returned so the boundary can publish its own terminal transition.
+        result
     }
 
     /// Run parallel execution with an mpsc sender for events and optional shared queue change state.
@@ -649,7 +699,9 @@ impl ParallelRunService {
         // fixture's typed result. Callers' result mapping and forwarding stay real.
         #[cfg(test)]
         if let Some(fixture) = self.take_terminal_report_fixture() {
-            return fixture.deliver(&event_tx).await;
+            return fixture
+                .deliver(&event_tx, &self.shared_orchestrator_state)
+                .await;
         }
 
         // Prepare changes using the common helper (sends warning event if needed).

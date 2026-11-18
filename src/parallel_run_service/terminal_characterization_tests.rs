@@ -346,3 +346,177 @@ async fn scheduler_terminal_characterization_scheduler_error() {
     assert_eq!(channel_events, expected);
     assert_eq!(channel_calls.load(Ordering::SeqCst), 1);
 }
+
+// ── Typed callback entry (`run_parallel_reporting`) ─────────────────────────
+//
+// The same fixtures and forwarding as the legacy rows above, driven through
+// the typed entry: the report is returned instead of being erased.
+
+/// Drive the typed callback entry; returns its result and every event the real
+/// forwarder delivered, read only after the entry joined that forwarder.
+async fn run_typed(service: &ParallelRunService) -> (Result<SchedulerRunReport>, Vec<String>) {
+    let captured: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let sink = captured.clone();
+    let result = tokio::time::timeout(
+        HANG_GUARD,
+        service.run_parallel_reporting(vec![sentinel_change()], None, move |event| {
+            sink.lock().unwrap().push(describe(&event));
+        }),
+    )
+    .await
+    .expect("hang safeguard: typed callback entry must return");
+    let events = captured.lock().unwrap().clone();
+    (result, events)
+}
+
+async fn assert_typed_report(
+    report: SchedulerRunReport,
+    injected: Vec<ParallelEvent>,
+    expected: Vec<&str>,
+) {
+    let temp = TempDir::new().unwrap();
+    let (service, calls) = installed(&temp, Ok(report), injected);
+    let (result, events) = run_typed(&service).await;
+    assert_eq!(result.unwrap(), report);
+    assert_eq!(events, expected);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn scheduler_terminal_report_typed_completed() {
+    assert_typed_report(
+        SchedulerRunReport::Completed,
+        vec![
+            info_log("fixture progress before completion"),
+            ParallelEvent::AllCompleted,
+        ],
+        vec![
+            "log:Info:fixture progress before completion",
+            "all_completed",
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn scheduler_terminal_report_typed_stopped() {
+    assert_typed_report(
+        SchedulerRunReport::Stopped,
+        vec![
+            info_log("fixture progress before stop"),
+            ParallelEvent::Stopped,
+        ],
+        vec!["log:Info:fixture progress before stop", "stopped"],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn scheduler_terminal_report_typed_completed_with_errors() {
+    assert_typed_report(
+        SchedulerRunReport::CompletedWithErrors,
+        vec![
+            warn_log("fixture change-local failure retained"),
+            ParallelEvent::AllCompleted,
+        ],
+        vec![
+            "log:Warn:fixture change-local failure retained",
+            "all_completed",
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn scheduler_terminal_report_typed_blocked_or_stalled() {
+    assert_typed_report(
+        SchedulerRunReport::BlockedOrStalled,
+        vec![warn_log("fixture remaining work blocked")],
+        vec!["log:Warn:fixture remaining work blocked"],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn scheduler_terminal_report_typed_scheduler_error() {
+    let temp = TempDir::new().unwrap();
+    let (service, calls) = installed(
+        &temp,
+        Err(OrchestratorError::AgentCommand(
+            SCHEDULER_ERROR_SENTINEL.to_string(),
+        )),
+        vec![
+            info_log("fixture progress before failure"),
+            ParallelEvent::Error {
+                message: SCHEDULER_ERROR_SENTINEL.to_string(),
+            },
+        ],
+    );
+    let (result, events) = run_typed(&service).await;
+    assert_scheduler_error_sentinel(result);
+    assert_eq!(
+        events,
+        vec![
+            "log:Info:fixture progress before failure".to_string(),
+            format!("error:{SCHEDULER_ERROR_SENTINEL}"),
+        ]
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+fn git(cwd: &std::path::Path, args: &[&str]) {
+    let status = std::process::Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .env("GIT_AUTHOR_NAME", "terminal-report")
+        .env("GIT_AUTHOR_EMAIL", "terminal-report@example.invalid")
+        .env("GIT_COMMITTER_NAME", "terminal-report")
+        .env("GIT_COMMITTER_EMAIL", "terminal-report@example.invalid")
+        .status()
+        .expect("git must be available for the all-rejected row");
+    assert!(status.success(), "git {args:?} failed");
+}
+
+/// No fixture: the real committed filter rejects every change before
+/// execution, the rejection reaches the callback, and the typed result is the
+/// same `Completed` the shared body returns when nothing is left to run.
+#[tokio::test]
+async fn scheduler_terminal_report_typed_all_rejected_is_completed() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    git(root, &["init", "-q", "-b", "main"]);
+    git(root, &["config", "commit.gpgsign", "false"]);
+    let changes_dir = root.join("openspec/changes");
+    std::fs::create_dir_all(changes_dir.join("placeholder")).unwrap();
+    std::fs::write(changes_dir.join("placeholder/proposal.md"), "placeholder").unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "initial commit"]);
+    // The sentinel change exists only in the working tree, never in HEAD.
+    std::fs::create_dir_all(changes_dir.join(SENTINEL_CHANGE)).unwrap();
+    std::fs::write(
+        changes_dir.join(SENTINEL_CHANGE).join("proposal.md"),
+        "test",
+    )
+    .unwrap();
+
+    let service = service(&temp);
+    let captured: Arc<std::sync::Mutex<Vec<ParallelEvent>>> = Arc::default();
+    let sink = captured.clone();
+    let result = tokio::time::timeout(
+        HANG_GUARD,
+        service.run_parallel_reporting(vec![sentinel_change()], None, move |event| {
+            sink.lock().unwrap().push(event);
+        }),
+    )
+    .await
+    .expect("hang safeguard: typed callback entry must return");
+
+    assert_eq!(result.unwrap(), SchedulerRunReport::Completed);
+    let events = captured.lock().unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, ParallelEvent::ParallelStartRejected { .. })),
+        "the rejection must reach the callback: {events:?}"
+    );
+}

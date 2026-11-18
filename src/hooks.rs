@@ -351,7 +351,13 @@ pub struct HookContext {
     /// cumulative per-change Apply-dispatch count reported by the sole budget
     /// owner. Expanded as both `{apply_count}` and `{iteration}`.
     pub apply_count: u32,
-    /// Finish status (for on_finish: "completed", "iteration_limit", "cancelled")
+    /// Finish status (for on_finish).
+    ///
+    /// A finite `cflx run` reports `completed`, `cancelled`,
+    /// `completed_with_errors`, or `blocked` from the scheduler's terminal
+    /// report, and `iteration_limit` (outranking every report) when an
+    /// Apply-dispatch ceiling was recorded. Other finish paths (the TUI among
+    /// them) keep reporting `completed`, `iteration_limit`, or `cancelled`.
     pub status: Option<String>,
     /// Error message (for on_error hook)
     pub error: Option<String>,
