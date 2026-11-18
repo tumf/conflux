@@ -19,7 +19,10 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-use super::command_handlers::{handle_tui_command, TuiCommandContext};
+use super::command_handlers::{run_command_frame, TuiCommandContext};
+use super::delete_lifecycle::{
+    frame_input, leave_frame_loop, DeleteLifecycle, DeleteQuitGate, FrameEnd, KeyRoute,
+};
 use super::events::{LogEntry, OrchestratorEvent, TuiCommand, TuiRefreshObservation};
 use super::key_handlers::{handle_key_event, KeyEventContext};
 use super::lifecycle::TuiLifecycleSnapshot;
@@ -1149,17 +1152,33 @@ async fn run_tui_loop(
 
     publish_lifecycle_state(&app);
 
-    loop {
+    // The runner-owned deletion slot and its quit gate. A confirmed deletion
+    // runs on the slot's own task; the frame keeps drawing and reading keys.
+    let mut deletes = DeleteLifecycle::new();
+    let mut gate = DeleteQuitGate::new();
+
+    // Every exit from the frame loop carries its reason out as a value, so the
+    // single exit barrier below can join an in-flight deletion first.
+    let frame_exit: std::io::Result<()> = loop {
         // Increment spinner frame for animation (updates every 100ms)
         app.spinner_frame = (app.spinner_frame + 1) % SPINNER_CHARS.len();
 
-        // Draw the UI
-        terminal.draw(|frame| render(frame, &mut app))?;
+        // Draw the UI, then handle events with timeout. The three fallible
+        // terminal calls are made in one place; an error leaves through the
+        // exit barrier instead of returning past a live deletion.
+        let input = match frame_input(
+            || terminal.draw(|frame| render(frame, &mut app)).map(|_| ()),
+            || event::poll(Duration::from_millis(100)),
+            event::read,
+        ) {
+            Ok(input) => input,
+            Err(io) => break Err(io),
+        };
 
-        // Handle events with timeout
-        if event::poll(Duration::from_millis(100))? {
-            match event::read()? {
-                Event::Key(key) if key.kind == KeyEventKind::Press => {
+        match input {
+            Some(Event::Key(key)) if key.kind == KeyEventKind::Press => {
+                // While a quit waits for a deletion, every key is suppressed.
+                if let KeyRoute::Deliver = gate.route_key(&key) {
                     // Create context for key event handling
                     let mut key_ctx = KeyEventContext {
                         app: &mut app,
@@ -1195,25 +1214,25 @@ async fn run_tui_loop(
                     apply_pending_mark_writes(&mut app, &operator_service).await;
 
                     // Check if app should quit (set by Ctrl+C)
-                    if app.should_quit {
-                        break;
+                    if let FrameEnd::Exit = gate.end_of_frame(&mut app, false, &deletes) {
+                        break Ok(());
                     }
                 }
-                Event::Mouse(mouse) => {
-                    match mouse.kind {
-                        MouseEventKind::ScrollUp => {
-                            // Scroll logs up (show older entries) - 3 lines at a time
-                            app.scroll_logs_up(3);
-                        }
-                        MouseEventKind::ScrollDown => {
-                            // Scroll logs down (show newer entries) - 3 lines at a time
-                            app.scroll_logs_down(3);
-                        }
-                        _ => {}
-                    }
-                }
-                _ => {}
             }
+            Some(Event::Mouse(mouse)) => {
+                match mouse.kind {
+                    MouseEventKind::ScrollUp => {
+                        // Scroll logs up (show older entries) - 3 lines at a time
+                        app.scroll_logs_up(3);
+                    }
+                    MouseEventKind::ScrollDown => {
+                        // Scroll logs down (show newer entries) - 3 lines at a time
+                        app.scroll_logs_down(3);
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
         }
 
         // Authoritative deliveries from the process-lifetime dispatch owner —
@@ -1240,8 +1259,9 @@ async fn run_tui_loop(
         // TUI command submissions. The coordinator work runs off this loop, so
         // neither the application gate nor a termination waiter is ever awaited
         // inside event processing or rendering; accepted outcomes return through
-        // the authoritative dispatch above.
-        while let Ok(cmd) = cmd_rx.try_recv() {
+        // the authoritative dispatch above. A finished deletion is applied here
+        // once; an unfinished one is never awaited.
+        {
             let mut cmd_ctx = TuiCommandContext {
                 app: &mut app,
                 tx: &tx,
@@ -1249,11 +1269,15 @@ async fn run_tui_loop(
                 submissions: &submission_tx,
                 feedback: &feedback_tx,
                 worktree_service: &worktree_service,
+                deletes: &deletes,
             };
-
-            if let Err(e) = handle_tui_command(cmd, &mut cmd_ctx, &shared_state).await {
-                app.add_log(LogEntry::error(format!("Command handling error: {}", e)));
-            }
+            run_command_frame(
+                &mut cmd_rx,
+                &mut cmd_ctx,
+                &shared_state,
+                gate.is_quiescing(),
+            )
+            .await;
         }
 
         // Wording for commands the worker settled since the last frame. The
@@ -1275,45 +1299,49 @@ async fn run_tui_loop(
         publish_lifecycle_state(&app);
 
         // An external SIGINT/SIGTERM is drained here as an ordinary quit
-        // request, so it reaches the same cleanup below that a keypress does.
-        if external_shutdown.is_requested() {
-            app.should_quit = true;
+        // request, so it reaches the same gate — and the same cleanup below —
+        // that a keypress does.
+        if let FrameEnd::Exit =
+            gate.end_of_frame(&mut app, external_shutdown.is_requested(), &deletes)
+        {
+            break Ok(());
         }
+    };
 
-        if app.should_quit {
-            break;
+    // The single way out: join any in-flight deletion, then — unless the frame
+    // loop ended on a terminal I/O error — run the ordered owner cleanup.
+    leave_frame_loop(frame_exit, &mut deletes, &mut app, || async move {
+        // Cleanup: cancel all TUI-scoped tasks and force-stop local orchestration launched by this TUI.
+        cancel_token.cancel();
+
+        // Wait for tasks to finish gracefully. Remote mode has no local orchestrator handle here;
+        // remote server-side work is stopped only by explicit Stop/ForceStop commands.
+        refresh_handle.abort();
+        // Owner shutdown terminates and reaps every configured-command session
+        // through the runner's own cancellation path, under one bounded deadline,
+        // before the listeners close. Scheduler stop never reaches here.
+        let session_cleanup = worktree_sessions
+            .shutdown(crate::worktree_ops::session::SHUTDOWN_DEADLINE)
+            .await;
+        if !session_cleanup.is_quiescent() {
+            warn!(
+                "worktree sessions were not all confirmed terminated at shutdown: {}",
+                session_cleanup.diagnostics()
+            );
         }
-    }
-
-    // Cleanup: cancel all TUI-scoped tasks and force-stop local orchestration launched by this TUI.
-    cancel_token.cancel();
-
-    // Wait for tasks to finish gracefully. Remote mode has no local orchestrator handle here;
-    // remote server-side work is stopped only by explicit Stop/ForceStop commands.
-    refresh_handle.abort();
-    // Owner shutdown terminates and reaps every configured-command session
-    // through the runner's own cancellation path, under one bounded deadline,
-    // before the listeners close. Scheduler stop never reaches here.
-    let session_cleanup = worktree_sessions
-        .shutdown(crate::worktree_ops::session::SHUTDOWN_DEADLINE)
-        .await;
-    if !session_cleanup.is_quiescent() {
-        warn!(
-            "worktree sessions were not all confirmed terminated at shutdown: {}",
-            session_cleanup.diagnostics()
-        );
-    }
-    // Remote mode has no local run, so the supervisor holds no handle and no
-    // scope and this is a no-op: closing a remote TUI client still sends no stop.
-    //
-    // The outcome is not discarded. Cleanup that could not prove the owned
-    // process groups empty means detached descendants may still be mutating the
-    // managed worktree, and reporting a clean exit there would tell the operator
-    // the opposite of what happened.
-    supervisor
-        .shutdown_run(LOCAL_ORCHESTRATOR_SHUTDOWN_GRACE)
-        .await
-        .into_exit_result()
+        // Remote mode has no local run, so the supervisor holds no handle and no
+        // scope and this is a no-op: closing a remote TUI client still sends no stop.
+        //
+        // The outcome is not discarded. Cleanup that could not prove the owned
+        // process groups empty means detached descendants may still be mutating the
+        // managed worktree, and reporting a clean exit there would tell the operator
+        // the opposite of what happened.
+        supervisor
+            .shutdown_run(LOCAL_ORCHESTRATOR_SHUTDOWN_GRACE)
+            .await
+            .into_exit_result()
+    })
+    .await
 }
 
 #[cfg(test)]

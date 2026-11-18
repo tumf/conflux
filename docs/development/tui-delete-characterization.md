@@ -1,295 +1,272 @@
-# TUI delete suspension and preserved consent — characterization
+# TUI worktree deletion — runner-owned lifecycle
 
-Status: **current behavior under characterization**. This note maps the
-inline TUI delete path to permanent executable tests and records one explicit,
-expected-failing desired-order test. It does not approve the observed
-suspension as desired behavior, and no runtime code was changed to produce it:
-every source addition is `cfg(test)`. The asynchronous delete repair is a
-separate change (Beads `conflux-hgzl`).
+Status: **implemented** by OpenSpec change `own-tui-delete-lifecycle` (Beads
+`conflux-hgzl`). The TUI no longer awaits the shared
+`WorktreeService::delete_worktree` inside its command drain. A confirmed
+deletion runs on one runner-owned task, the frame keeps drawing and reading
+keys, and the result is applied on the UI loop exactly once. This note maps
+that behavior to executable rows and states what those rows do *not* prove.
 
-Origin: OpenSpec change `characterize-tui-delete`, Beads `conflux-jfu8`
-(E4/R2/P16, preparation). Source characterized at develop `3b9071abf`; tests
-added on top of `abaf0b053` (proposal-only commits after `3b9071abf`, no
-runtime difference).
+History: the preparation change `characterize-tui-delete` (Beads `conflux-jfu8`)
+pinned the former inline suspension with rows D1–D3 and an ignored
+expected-failing desired-order row. That row is now R1 and passes; D1–D3 assert
+the repaired ordering under their original names.
 
-## What the code does today
+## Ordering
 
-- The production runner awaits `handle_tui_command` inside its command drain
-  (`src/tui/runner.rs`, the `handle_tui_command(cmd, &mut cmd_ctx, &shared_state).await`
-  call near line 1254).
-- `TuiCommand::DeleteWorktree` awaits `handle_delete_worktree_command`, which
-  awaits the shared `WorktreeService::delete_worktree` inline
-  (`src/tui/command_handlers.rs`), then clears the deleting marker and applies
-  feedback.
-- The transient deleting marker is set by the confirmation before the command
-  is emitted (`worktree_delete_confirmation_marks_before_emitting_delete_command`).
-
-Current ordering, per runner frame:
+Before (inline await, removed):
 
 ```text
 confirm (marker set) -> command drain -> handler await -> service teardown/removal
-                                            ... frame continuation waits here ...
+                                            ... no draw, key, or quit check ...
                      -> backend settles -> marker cleared + feedback -> frame continues
 ```
 
-Desired ordering (unimplemented, see [Future worker contract](#future-worker-contract-unimplemented)):
+Now:
 
 ```text
-confirm (marker set) -> submit owned delete -> frame continues (input/paint)
-                     ... backend phase held, same target suppressed ...
-                     -> typed completion applied on the UI loop -> marker cleared + feedback
+confirm (marker set) -> submit to the runner-owned slot -> handler returns -> frame continues
+                        (one spawned task; JoinHandle kept)   (draw, keys, events, quit gate)
+                     ... backend phase runs or is held; same target Duplicate, other target Busy ...
+                     -> task finished -> frame takes the result once -> marker cleared + feedback
 ```
 
-## How the proof works (and what it does not prove)
+## Design in one page
 
-`src/tui/command_handlers/delete_characterization_tests.rs` drives the **real**
-`handle_tui_command` dispatcher and the **real** shared `WorktreeService`
-(root guard, two-phase observation, drift/eligibility classification, branch-ref
-confirmation, branch cleanup, events) through the existing `AdapterHarness`.
-The backend is a double and the event sink is an in-memory recorder; the real
-service still emits the events. The existing `cfg(test)` `StubWorktreeBackend`
-gained an optional per-path `DeleteWorktreeTestGate` (stage, counters, a
-`tokio::sync::Notify` release, and a teardown outcome). Ungated paths behave
-exactly as before. Gate state is cloned out of the global map under its
-`std::sync::Mutex` and the guard is dropped before the release is awaited. A
-removal gate holds *before* the stub entry is retired, so the target stays
-observable while held.
+`src/tui/delete_lifecycle.rs` owns the slot:
 
-Each row pins a future that runs `handle_tui_command(DeleteWorktree)` and then
-increments a frame-continuation counter (standing in for the code after the
-runner's inline await). The first poll is manual, with
-`std::task::Waker::noop()` (std; clippy's `manual_noop_waker` refuses the
-hand-written `Wake` the design sketched, so the std equivalent was used — same
-behavior, no dependency). The row then requires: gate reached, `Pending`, the
-stage counters, continuation `0`. No `AppState` is read while the handler holds
-its borrow, so nothing is claimed about the marker *during* suspension beyond it
-being set before the future was built. The gate is then released, the future is
-awaited under a 60 s watchdog (hang guard only — never evidence), the borrow is
-dropped, and marker clearing plus feedback are asserted.
+- **`DeleteLifecycle`**: at most one in-flight deletion. `submit` is
+  synchronous: `Started` (one task spawned, its `JoinHandle` kept), `Duplicate`
+  (same path in flight), `Busy` (another path in flight; nothing queued), or
+  `Closed` (quit requested). The task calls the same `delete_worktree` with the
+  same `ExpectedTarget` / `DeleteOptions` mapping the inline handler used, and
+  receives no `AppState`. `take_settled` returns a result only once the handle
+  reports finished, so the healthy frame never awaits an unfinished deletion.
+  The handle is the single completion carrier: no channel, no queue, no retry,
+  no `abort`, no timeout.
+- **`DeleteQuitGate`**: one quit intent (`should_quit` from Ctrl+C, or the
+  existing idempotent SIGINT/SIGTERM flag) while a deletion is in flight closes
+  delete admission and turns the loop into *quiescing*: it keeps drawing, every
+  key is suppressed (Ctrl+C included), and every new command is drained without
+  being dispatched — a deletion is refused as `Closed`, anything else is dropped
+  with a debug line. The status line shows T2 on every quiescing frame. The loop
+  exits only after the deletion settled and was applied once.
+- **`frame_input`** is the single place the frame loop calls `terminal.draw`,
+  `event::poll`, and `event::read`.
+- **`leave_frame_loop`** is the runner's only exit from the frame loop. It
+  first joins any deletion still in the slot — awaiting the handle in place,
+  with no deadline — and applies its result to state. On a terminal I/O error it
+  then returns that original error unchanged and runs no cleanup (exactly as the
+  base `?` did). Otherwise it runs the ordered owner cleanup (unchanged order and
+  calls) and folds in the deletion's exit classification.
 
-Explicit limits:
+`src/tui/command_handlers.rs` keeps the adapter wording: `submit_delete_worktree`
+reports admission, `apply_delete_settlement` applies a finished result, and
+`run_command_frame` is the runner's command step. A dirty or ahead refusal opens
+the existing destructive confirmation only when no typed modal is open;
+otherwise it is reported through the existing `Worktree delete failed` popup and
+the operator asks again. No refusal is ever resubmitted with wider permissions.
 
-| Distinction | Proven here | Not proven here |
+The service's root guard, two-phase revalidation, and typed errors stay
+authoritative; the slot only decides whether a task is started. Nothing here is
+durable: the slot, admission flag, and settlement are in-memory values of one
+process lifetime.
+
+## Quit policy
+
+- One quit intent is sufficient. Repeated Ctrl+C is suppressed; a repeated
+  signal finds the flag already set. Neither changes the decision, and T2 stays
+  painted.
+- The wait is **unbounded by design**. There is no second-quit escape and no
+  force quit. Teardown (`.wt/teardown`) has no deadline for any frontend; with
+  the inline await, the same teardown blocked the loop before any quit could
+  even be read.
+- The Ctrl+C key's existing cancellation of the running local orchestration at
+  the keypress is preserved (the first key is delivered). None of the post-loop
+  owner cleanup — TUI token cancel, refresh abort, worktree session shutdown,
+  `shutdown_run`, listener and service drop — begins while the deletion task is
+  live.
+- Terminal I/O failure (draw, poll, or read) while a deletion is in flight: the
+  exit barrier waits, also without bound, applies the result to state without
+  drawing, reports it through `tracing`, and returns the original I/O error.
+  Nothing can be painted or read during that wait; the ordered cleanup is not
+  run on this path, as at the base.
+
+## Unknown outcome
+
+A `JoinError` from the deletion task — in practice a panic in the worker — is
+an **unknown outcome**: never a success, a failure, or a cancellation, and it
+says nothing about whether a teardown script or `git` child the task had spawned
+was terminated. The TUI clears the marker, shows T3 in the failure popup and
+the log, sets `should_quit`, leaves through the ordered cleanup, and exits with
+an error carrying T4 (an `OrchestratorError::AgentCommand`, the variant the
+sibling cleanup-unconfirmed path already uses). It exits rather than continues
+because the process-wide panic hook installed by `run_tui` has already restored
+the terminal underneath the loop; the hook is unchanged.
+
+## New operator text
+
+| ID | Text | Owner |
 |---|---|---|
-| Handler/frame continuation | The real handler future is `Pending` and the continuation has not run while a backend phase is held | Actual terminal input handling or redraw latency — **unmeasured** |
-| Deletion | Shared-service ordering against an in-memory backend double | Real Git worktree removal or branch deletion — **not executed**; no stub result is evidence that a real branch was deleted |
-| Marker | Set before submission; cleared after settlement | That `[Deleting...]` is *painted* while the handler awaits |
-| Worker | — | Any future worker behavior; the contract below is target, not current |
-
-Tension recorded, not resolved: `openspec/specs/tui-worktree-view/spec.md`
-("Normal delete shows deleting row immediately" / "Skip-teardown delete shows
-deleting row immediately") requires `[Deleting...]` to show before the command
-completes. The marker *state* exists before submission, but with the inline
-await it is not shown that a frame is painted in between. That canonical
-requirement is not rewritten here to legitimize the suspension; the repair must
-satisfy it and update these observations.
-
-The new fixtures replace `TuiCommandContext.worktree_service` locally with
-`WorktreeService::new(StubWorktreeBackend, RecordingDeleteEvents, temp_root)`.
-They do not modify the shared harness constructor or production wiring. This
-avoids the production `TuiWorktreeEvents::Refreshed` observer, which otherwise
-runs real Git even with a fake deletion backend. The recorder is empty before
-release; after settlement D1/D3 (and RED) require exactly `Deleted -> Refreshed`,
-while D2 requires no event. Existing UI logs and marker assertions remain.
-The production sink projection `Refreshed -> WorktreesRefreshed` is not
-exercised by these D1–D3/RED rows; emitted service events and handler feedback
-are the tested boundary, not that separate projection.
+| T1 | `Worktree delete not started for '{path}': another worktree deletion is still in progress` | Logs panel (warn) and status line |
+| T1b | `Worktree delete not started for '{path}': the TUI is shutting down` | Logs panel (warn) |
+| T2 | `Waiting for worktree deletion before exit: {path}` | Logs panel (warn, once) and status line (every quiescing frame) |
+| T3 | `Worktree deletion for '{path}' ended without a result; whether the worktree or its branch was removed is unknown. Inspect the worktree list before retrying.` | Warning popup under `Worktree delete failed`; Logs panel (error) |
+| T4 | `Worktree deletion for '{path}' ended without a result before the TUI exited: the outcome is unknown. …` | Process error text and `tracing` |
 
 ## Executable rows
 
-| ID | Test | Held stage | Before release | After release |
-|---|---|---|---|---|
-| D1 | `tui_delete_characterization_success_held_teardown` | teardown | reached, `Pending`, teardown entered 1 / completed 0, removal 0/0, continuation 0 | teardown 1/1 then removal 1/1, continuation 1, marker cleared, no popup, one `Deleted worktree … torn down and removed` log |
-| D2 | `tui_delete_characterization_failure_held_teardown` | teardown (fails on release) | same as D1 | teardown 1/1, removal 0/0, continuation 1, marker cleared, `Worktree delete failed` popup with `stubbed teardown failure`, one failure log, no success log, stub entry not retired |
-| D3 | `tui_delete_characterization_skip_teardown_held_removal` | removal (`skip_teardown`) | teardown 0/0, removal entered 1 / completed 0, `Pending`, continuation 0 | removal 1/1, continuation 1, marker cleared, no popup, one `Deleted worktree … removed without teardown` log |
+Seams: **SVC** the real `WorktreeService` over the `cfg(test)`
+`StubWorktreeBackend` with a recording event sink (no real Git); **DISP** the
+real `handle_tui_command` dispatcher and `DeleteLifecycle`; **FRAME** the real
+key router (`route_key_event_for_test` → `handle_key_event`), the production
+`run_command_frame`, and the unedited production `render` into a ratatui
+`TestBackend`; **GATE** production `DeleteQuitGate::route_key` /
+`end_of_frame`; **EXIT** production `frame_input` and `leave_frame_loop`;
+**GIT** the real `GitWorktreeBackend` in a disposable temporary repository.
 
-All three live in `tui::command_handlers::delete_characterization_tests`, are
-not ignored, and are not behind `heavy`.
+The stub gate holds a backend phase until an explicit release and records
+entered/completed counters per phase; `reached_signal` lets a row await the held
+phase of a task the runtime polls. Watchdogs are hang guards only, never
+evidence.
 
-### Initial positive gate (at merged `5ce14fb67`)
+### Converted rows — `delete_characterization_tests.rs` (DISP+SVC)
+
+| ID | Test | While held | After release |
+|---|---|---|---|
+| D1 | `tui_delete_characterization_success_held_teardown` | handler returned on first poll, continuation **1**, marker set, teardown 1/0, removal 0/0, no event, no result log | teardown 1/1, removal 1/1, events `Deleted → Refreshed`, marker cleared, no popup, one success log |
+| D2 | `tui_delete_characterization_failure_held_teardown` | as D1 | teardown 1/1, removal 0/0, no event, marker cleared, failure popup with `stubbed teardown failure`, one failure log, entry retained |
+| D3 | `tui_delete_characterization_skip_teardown_held_removal` | continuation **1**, teardown 0/0, removal 1/0 | removal 1/1, marker cleared, one `removed without teardown` log |
+| R1 | `tui_delete_responsiveness_continuation_precedes_release` | continuation before release **1**, teardown 1/0 | continuation 1, marker cleared |
+
+### Baseline pin — `command_handlers.rs` tests (SVC only)
+
+| ID | Test | Proves |
+|---|---|---|
+| P1 | `worktree_delete_drift_during_held_teardown_pins_typed_errors` | direct `service.delete_worktree` with teardown held: branch drift → `NotFound` (`is no longer at this path`); dirty drift → `Ineligible` (`uncommitted-change state changed from`); ahead drift → `Ineligible` (`commits-ahead state changed from`); both `Ineligible` texts end `while it was being torn down; nothing was removed`; removal 0/0, entry retained. Added before any production edit. |
+
+### Ownership rows — `delete_lifecycle_tests.rs`, `tui_delete_owned_*` (DISP+SVC)
+
+| ID | Suffix | Proves |
+|---|---|---|
+| O1 | `submit_returns_before_backend_release` | `submit` is synchronous `Started`; `take_settled` is `None` while held |
+| O2 | `same_target_is_duplicate_without_second_backend_entry` | `Duplicate`, teardown entered stays 1, marker kept, existing duplicate warning |
+| O3 | `different_target_is_busy_and_unmarked` | `Busy`, T1, refused target unmarked and never started, even after the first settles |
+| O4 | `settlement_is_taken_exactly_once` | one settlement, one success log across further frames |
+| O5 | `intent_reaches_service_unchanged` | `Y`, `S`, dirty `X`, dirty-only `X` on an ahead target, ahead `X`: the service answers exactly as for the submitted permissions; the settlement carries the submitted intent |
+| O6 | `stale_branch_identity_head_refuse_before_teardown` | wrong branch / identity / HEAD refuse with teardown 0/0 and removal 0/0 |
+| O7 | `change_during_held_teardown_settles_with_the_pinned_typed_error` | the three P1 literals arrive through the dispatcher settlement; no discard modal |
+| O8 | `escalation_needs_fresh_confirmation_and_never_resubmits` | dirty/ahead refusals open the existing modal, slot empty; only a routed `X` produces a second command; `N`/`Esc` produce none |
+| O9 | `escalation_does_not_replace_an_open_modal` | a refusal settling while another confirmation is open keeps that modal and shows the failure popup |
+| O10 | `remote_guard_holder_yields_root_busy` | both directions of the shared root guard |
+| O11 | `branch_retained_is_partial_success` | `Partially deleted worktree`, no success log, removal 1/1 |
+| O12 | `task_panic_is_unknown_outcome` | `Unknown(WorkerPanicked)`, T3 popup and log, `should_quit`, `outcome_unknown()` names the path, root guard released, admission closed |
+| O13 | `admission_closed_refuses_and_unmarks` | `Closed`, teardown 0, marker cleared, T1b |
+
+### Frame rows — `delete_lifecycle_tests.rs`, `tui_delete_frame_*` (FRAME+SVC)
+
+| ID | Suffix | Size | Proves (buffer read while the stage counters say entered and not completed) |
+|---|---|---|---|
+| F1 | `paints_deleting_and_moves_selection_while_teardown_held` | 100x24 | `D`, `y` routed; the target row shows `[Deleting...]` in fg Yellow and the footer `Deleting worktree:`; a cursor key moves the selection highlight to the other row while the badge stays; after release, no badge and one success log |
+| F2 | `skip_teardown_paints_deleting_while_removal_held` | 100x24 | `s` routed; badge painted with teardown 0/0, removal 1/0 |
+| F3 | `failure_popup_after_held_teardown` | 100x24 | badge while held; afterwards `Worktree delete failed` painted, no badge, entry retained |
+| F4 | `narrow_pending_row_keeps_pending_style` | 60x24 | the pending row keeps fg Yellow and renders without panic |
+| F5 | `quit_wait_status_is_painted_and_fits` | 100x24, 60x24 | Ctrl+C routed, `BeganQuiescing`; footer status cells from the inner left edge equal the leading cells of T2 in fg Yellow; the literal `Waiting for worktree deletion before exit:` is fully visible at both sizes, the whole path at 100x24; `again` appears nowhere; a suppressed second Ctrl+C paints the same status |
+| F6 | `unknown_outcome_popup_is_painted_and_fits` | 100x24, 60x24 | a real `JoinError`; the popup titled `Worktree delete failed` has a body that begins with `Worktree deletion for '<path>` and contains `ended without a result` and `is unknown`, in fg Yellow; no `Deleted worktree` text |
+
+F4 observation, recorded and not changed: at 60x24 the pending row paints as
+`│> worktree → <branch> [merged] [Deletin│` — the badge text is truncated at
+the list's right edge; the pending colour remains. No renderer code is edited
+by this change.
+
+### Quit rows — `delete_lifecycle_tests.rs`, `tui_delete_quit_*`
+
+| ID | Suffix | Seam | Proves |
+|---|---|---|---|
+| Q1 | `held_gate_never_exits_on_repeated_intent_then_exits_after_one_settlement` | GATE+DISP+SVC | first Ctrl+C delivered → `BeganQuiescing`, T2 once; three repeated intents (suppressed key and `external_requested`) → `KeepQuiescing`, teardown stays 1/0; after release the result is applied once, then `Exit`, then `leave_frame_loop` runs the cleanup once |
+| Q2 | `exit_barrier_is_pending_until_release_then_cleans_up_once` | EXIT+DISP+SVC | `leave_frame_loop(Ok(()))` is `Pending` on three polls with no cleanup; after release the cleanup runs once and observed teardown 1/1, removal 1/1 |
+| Q3 | `task_panic_exits_unknown_and_nonzero_after_cleanup` | GATE+EXIT+DISP+SVC | T3, `Exit`, cleanup once, then `Err(AgentCommand)` with the path and `the outcome is unknown`; a failing cleanup's text is kept too; no result log |
+| Q4 | `quiescing_gates_every_key_and_command_route` | GATE+FRAME+SVC | ordinary input works while held; while quiescing every key in the table is suppressed and a second deletion, queue-add, and queue-remove are drained without effect; T1b; the held deletion is untouched |
+| Q5 | `decision_table_and_runner_call_sites` | pure + source text | `quit_decision` over all eight inputs; the textual runner call-site guard (one `frame_input(`, one `leave_frame_loop(`, one `.route_key(`, one `run_command_frame(`, two `.end_of_frame(`, no terminal call with `?`, no `if app.should_quit {`, no `handle_tui_command(`), and no `abort(`/`timeout(` in `delete_lifecycle.rs` |
+| Q6 | `terminal_io_error_joins_the_deletion_and_returns_the_original_error` | EXIT+DISP+SVC | draw / poll / read subcases: later closures are not called; `leave_frame_loop(Err(io))` is `Pending` until release, never runs the cleanup, and returns the original error kind and text; the real result is in state |
+
+### Real Git rows — `delete_lifecycle_git_tests.rs`, `tui_delete_git_*` (GIT; Unix, `heavy-tests`)
+
+| ID | Suffix | Proves on disk and through `git` |
+|---|---|---|
+| G1 | `success_removes_worktree_and_branch_after_held_teardown` | while the real teardown is held on named pipes: directory, list entry, and branch ref exist, marker set, no success log; afterwards all three are gone and one success log |
+| G2 | `dirty_refusal_retains_worktree_and_branch` | a tracked-file modification: the discard modal opens; directory, content, list entry, and branch remain; `N` submits nothing |
+| G3 | `retained_branch_is_partial_success` | base C2, `victim` C2, `retention-upstream` C1 as `victim`'s upstream: the unchanged service removes the worktree, keeps the `victim` ref, and reports `Partially deleted worktree` |
+| G4 | `repeated_quit_cannot_exit_while_the_resource_exists` | three repeated quit intents keep `KeepQuiescing` while all three resources exist; `Exit` only after they are gone and the result was applied once |
+| G5 | `exit_barrier_joins_the_real_teardown_before_cleanup` | `leave_frame_loop` is `Pending` while the teardown is held; the cleanup closure, at the instant it ran, observed the directory absent, unlisted, and the branch absent |
+
+### Gates
 
 ```bash
-cargo test --locked --lib tui_delete_characterization -- --nocapture
+cargo test --locked --lib worktree_delete -- --test-threads=1
+cargo test --locked --lib tui::command_handlers::tests::test_delete_worktree_command -- --test-threads=1
+cargo test --locked --lib tui_delete_owned -- --test-threads=1
+cargo test --locked --lib tui_delete_characterization -- --test-threads=1
+cargo test --locked --lib tui_delete_responsiveness -- --test-threads=1
+cargo test --locked --lib tui_delete_frame -- --test-threads=1
+cargo test --locked --lib tui_delete_quit -- --test-threads=1
+cargo test --locked --features heavy-tests --lib tui_delete_git -- --test-threads=1
+cargo test --locked --features heavy-tests --lib remote_confirmed_delete -- --test-threads=1
 ```
 
-```text
-test tui::command_handlers::delete_characterization_tests::tui_delete_characterization_failure_held_teardown ... ok
-test tui::command_handlers::delete_characterization_tests::tui_delete_characterization_skip_teardown_held_removal ... ok
-test tui::command_handlers::delete_characterization_tests::tui_delete_characterization_success_held_teardown ... ok
-test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 5165 filtered out; finished in 0.01s
-```
+A filter that selects no row, or reports an ignored row, is a failure. The only
+edit to an accepted `worktree_delete` or `test_delete_worktree_command` row is
+one inserted `harness.settle_delete(&mut app).await` between its dispatch and
+its assertions.
 
-Exit status `0`. The filter does not select the RED test (its name does not
-contain `tui_delete_characterization`), so it is filtered away, not ignored.
+## Preserved consent and refusal contracts
 
-## Explicit desired-order RED
+Unchanged and re-proven over the same shared service:
 
-`tui_delete_responsiveness_red` is
-`#[ignore = "known inline-delete frame suspension; preparation evidence only"]`.
-It uses the D1 arrangement, polls once, requires reached and `Pending` as
-fixture preconditions, releases, settles fully (continuation 1, marker
-cleared), and only *then* asserts that the pre-release continuation was `1`.
-
-```bash
-cargo test --locked --lib tui_delete_responsiveness_red -- --ignored --nocapture
-```
-
-Initial recorded result (after cleanup, source at `5ce14fb67`):
-
-```text
-RED Observed { held: Stages { teardown_entered: 1, teardown_completed: 0, removal_entered: 0, removal_completed: 0 }, continuation_before_release: 0, settled: Stages { teardown_entered: 1, teardown_completed: 1, removal_entered: 1, removal_completed: 1 }, continuation_after: 1 }
-thread 'tui::command_handlers::delete_characterization_tests::tui_delete_responsiveness_red' panicked at src/tui/command_handlers/delete_characterization_tests.rs:379:5:
-continuation before release: expected 1, actual 0
-test tui::command_handlers::delete_characterization_tests::tui_delete_responsiveness_red ... FAILED
-test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 5167 filtered out; finished in 0.01s
-```
-
-Exit status `101`: one failed, zero passed, at the literal assertion
-`continuation before release: expected 1, actual 0` — not a compile error,
-deadlock, watchdog timeout, or fixture failure. This expected failure is **not**
-a successful CI gate and is not an acceptance failure of this preparation; the
-native verification schema cannot encode an expected non-zero exit, so it is
-recorded here and replayed by the parent. `--exact` is not the right selector
-because the test name is module-qualified. When the worker repair lands, this
-test should pass and lose its `#[ignore]`, and D1–D3's continuation-0
-assertions must be updated in the same change.
-
-## Preserved safety / regression mapping
-
-Run unchanged; no existing test was rewritten.
-
-```bash
-cargo test --locked --lib worktree_delete
-```
-
-```text
-test result: ok. 42 passed; 0 failed; 0 ignored; 0 measured; 5126 filtered out; finished in 0.03s
-```
-
-```bash
-cargo test --locked --lib tui::command_handlers::tests::test_delete_worktree_command
-```
-
-```text
-test tui::command_handlers::tests::test_delete_worktree_command_clears_marker_on_failure ... ok
-test tui::command_handlers::tests::test_delete_worktree_command_clears_marker_on_success ... ok
-test tui::command_handlers::tests::test_delete_worktree_command_refuses_a_stale_confirmed_branch ... ok
-test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 5165 filtered out; finished in 0.01s
-```
-
-Both exited `0`. Consent / refusal matrix by actual test name:
-
-| Contract | Tests |
+| Contract | Rows |
 |---|---|
-| `Y` (ordinary) never grants dirty/ahead loss | `tui::state::tests::tui_dirty_worktree_delete_ordinary_confirmations_never_grant_discard`; `tui::command_handlers::tests::tui_dirty_worktree_delete_escalates_the_services_refusal_into_a_confirmation`; `tui::command_handlers::tests::tui_ahead_worktree_delete_escalates_the_services_refusal_into_a_confirmation`; `tui::state::tests::tui_dirty_worktree_delete_escalation_captures_the_services_observation`; `tui::state::tests::tui_ahead_worktree_delete_escalation_captures_the_services_observation` |
-| `S` skips teardown only | `tui::state::tests::tui_dirty_worktree_delete_confirmation_grants_discard_with_the_captured_teardown_bit`; `tui::render::tests::tui_dirty_worktree_delete_destructive_modal_reports_the_captured_teardown_choice`; D3 above |
-| Uppercase `X` grants only disclosed losses, bound to identity/head | `tui::key_handlers::tests::tui_dirty_worktree_delete_uppercase_x_is_the_only_key_that_discards`; `tui::key_handlers::tests::tui_ahead_worktree_delete_uppercase_x_is_the_only_key_that_discards`; `tui::state::tests::tui_ahead_worktree_delete_confirmation_grants_exactly_what_it_disclosed`; `tui::key_handlers::tests::tui_dirty_worktree_delete_confirmation_ignores_every_other_key`; `tui::key_handlers::tests::tui_ahead_worktree_delete_confirmation_ignores_every_other_key`; `tui::command_handlers::tests::tui_dirty_worktree_delete_removes_the_worktree_once_discard_is_granted`; `tui::command_handlers::tests::tui_ahead_worktree_delete_removes_worktree_and_branch_once_discard_is_granted`; `tui::render::tests::tui_dirty_worktree_delete_destructive_modal_states_the_loss_and_the_key`; `tui::render::tests::tui_ahead_worktree_delete_destructive_modal_states_every_resource_it_deletes`; `tui::render::tests::tui_ahead_worktree_delete_destructive_modal_discloses_both_losses_when_dirty` |
-| `N`/`Esc` retain resources | `tui::key_handlers::tests::tui_dirty_worktree_delete_n_and_esc_cancel_and_retain_the_content`; `tui::key_handlers::tests::tui_ahead_worktree_delete_n_and_esc_cancel_and_retain_both_resources`; `tui::state::tests::tui_dirty_worktree_delete_cancellation_retains_the_worktree`; `tui::state::tests::tui_ahead_worktree_delete_cancellation_retains_the_worktree_and_branch` |
-| Stale identity / drift refuses | `tui::command_handlers::tests::test_delete_worktree_command_refuses_a_stale_confirmed_branch`; `tui::key_handlers::tests::worktree_delete_confirm_refuses_stale_identity_without_mutating_state`; `tui::key_handlers::tests::worktree_delete_confirm_dispatches_when_identity_still_matches`; `tui::state::tests::tui_dirty_worktree_delete_refuses_a_target_that_drifted_before_dispatch`; `tui::state::tests::tui_ahead_worktree_delete_refuses_a_target_that_drifted_before_dispatch`; `tui::key_handlers::tests::tui_ahead_worktree_delete_refuses_a_target_that_drifted_before_dispatch`; `tui::state::modal_logic::tests::tui_dirty_worktree_delete_confirmation_invalidates_when_head_moves`; `tui::state::modal_logic::tests::tui_dirty_worktree_delete_confirmation_inherits_every_delete_invalidation`; `tui::state::modal_logic::tests::tui_dirty_worktree_delete_confirmation_survives_while_the_target_holds_still`; `tui::state::modal_logic::tests::worktree_delete_invalidation_boundaries`; `tui::state::modal_logic::tests::worktree_delete_survives_execution_transitions_while_identity_holds` |
-| Active target refuses | `tui::key_handlers::tests::tui_dirty_worktree_delete_refuses_a_target_that_became_active_before_dispatch`; `tui::state::worktree_logic::tests::preparing_is_active_for_the_worktree_delete_guard` |
-| Unknown facts refuse (no keypress waives) | `tui::command_handlers::tests::tui_dirty_worktree_delete_reports_non_dirty_refusals_as_failures` (`DirtyState::Unknown`); `tui::command_handlers::tests::tui_ahead_worktree_delete_reports_unwaivable_refusals_as_failures` (`SafetyFact::Unknown`) |
-| Shared-root Busy refuses | `tui::command_handlers::tests::tui_dirty_worktree_delete_shares_one_mutation_guard_with_the_remote_port`; `web::remote_control_api::tests::worktree_tests::remote_worktree_delete_and_merge_delegate_only_the_opaque_id` |
-| Duplicate requests suppressed while marked | `tui::state::tests::worktree_delete_request_is_suppressed_while_marker_is_active` |
-| Marker set before command; every terminal path clears it | `tui::state::tests::worktree_delete_confirmation_marks_before_emitting_delete_command`; `tui::state::tests::worktree_delete_progress_marker_marks_and_clears_path`; `tui::command_handlers::tests::test_delete_worktree_command_clears_marker_on_success`; `tui::command_handlers::tests::test_delete_worktree_command_clears_marker_on_failure`; D1–D3 above |
-| Branch retained is partial success, not full deletion | `tui::command_handlers::tests::tui_ahead_worktree_delete_reports_a_retained_branch_as_partial_success` |
-| Confirmation modal rendering (regression only) | `tui::render::tests::test_render_shows_worktree_delete_confirm_modal` |
+| `Y` never grants dirty/ahead loss | `tui_dirty_worktree_delete_ordinary_confirmations_never_grant_discard`; `tui_dirty_worktree_delete_escalates_the_services_refusal_into_a_confirmation`; `tui_ahead_worktree_delete_escalates_the_services_refusal_into_a_confirmation`; O5 |
+| `S` skips teardown only | `tui_dirty_worktree_delete_confirmation_grants_discard_with_the_captured_teardown_bit`; D3; F2; O5 |
+| Uppercase `X` grants only disclosed losses, bound to identity/HEAD | `tui_dirty_worktree_delete_uppercase_x_is_the_only_key_that_discards`; `tui_ahead_worktree_delete_uppercase_x_is_the_only_key_that_discards`; `tui_ahead_worktree_delete_confirmation_grants_exactly_what_it_disclosed`; `tui_dirty_worktree_delete_removes_the_worktree_once_discard_is_granted`; `tui_ahead_worktree_delete_removes_worktree_and_branch_once_discard_is_granted`; O5; O8 |
+| `N`/`Esc` retain resources | `tui_dirty_worktree_delete_n_and_esc_cancel_and_retain_the_content`; `tui_ahead_worktree_delete_n_and_esc_cancel_and_retain_both_resources`; O8; G2 |
+| Stale identity / drift refuses | `test_delete_worktree_command_refuses_a_stale_confirmed_branch`; `worktree_delete_confirm_refuses_stale_identity_without_mutating_state`; the `*_refuses_a_target_that_drifted_before_dispatch` rows; O6; P1; O7 |
+| Active target refuses | `tui_dirty_worktree_delete_refuses_a_target_that_became_active_before_dispatch`; `preparing_is_active_for_the_worktree_delete_guard` |
+| Unknown facts refuse | `tui_dirty_worktree_delete_reports_non_dirty_refusals_as_failures`; `tui_ahead_worktree_delete_reports_unwaivable_refusals_as_failures` |
+| Shared-root busy refuses | `tui_dirty_worktree_delete_shares_one_mutation_guard_with_the_remote_port`; O10; the `remote_confirmed_delete` rows |
+| Duplicate requests suppressed | `worktree_delete_request_is_suppressed_while_marker_is_active`; O2 |
+| Retained branch is partial success | `tui_ahead_worktree_delete_reports_a_retained_branch_as_partial_success`; O11; G3 |
 
-The renderer and consent tests are regression evidence only. They are not new
-visual-conformance or real-redraw evidence.
+`src/web/**`, `src/worktree_ops/**`, `src/vcs/**`, and
+`src/tui/run_supervisor.rs` are byte-identical to the base, and
+`src/tui/render.rs` / `src/tui/state.rs` production code is unchanged.
 
-## Future worker contract (unimplemented)
+## What these rows do not prove
 
-These are requirements for the separate repair (`conflux-hgzl`), **not** claims
-about current behavior or current shutdown safety:
+| Distinction | Proven here | Not proven here |
+|---|---|---|
+| Fixture vs real Git | O/F/Q/D rows: service ordering over an in-memory stub backend | Real worktree or branch effects — only G rows claim those |
+| Handler vs paint | O/D/Q rows: state and log effects | Painted cells — only F rows and the existing renderer rows claim those, and only into a `TestBackend` |
+| Callable seam vs live loop | Q rows call the same functions the runner calls; Q5 textually checks that the runner calls them and has no bypass | `run_tui_loop` itself, a real terminal, crossterm polling, real key delivery, a real terminal I/O failure, and real signal delivery |
 
-- The worker is owned and joined by the runner, never detached.
-- It submits an immutable `DeleteIntent` plus the captured identity/head/consent
-  to the same guarded shared `WorktreeService`, and returns exactly one typed
-  completion; feedback and marker clearing are applied on the UI loop.
-- Same-target duplicate requests stay suppressed until settlement; unrelated
-  input and painting proceed. No optimistic success on submit.
-- Dirty/ahead refusals clear the pending work and require a fresh explicit
-  confirmation on the UI; they never auto-retry or widen permissions. Target
-  drift refuses.
-- On quit, stop admitting delete requests and await owned deletion settlement
-  before releasing owner resources; never cancel halfway through irreversible
-  removal or silently orphan work. A bounded failure reports unresolved work
-  truthfully.
+Stated limitations, not features: SIGKILL, a panic that unwinds `run_tui_loop`
+itself, and destruction of the runtime outside the two owned exit routes end
+the process without a join or a report. Conflux gives no guarantee about
+arbitrary external descendants of a teardown script in those cases, nor after a
+`JoinError`.
 
-## Other gates
+## Operational acceptance (unverified here)
 
-```bash
-cargo fmt --all -- --check                       # exit 0
-cargo clippy --locked --lib --tests -- -D warnings  # exit 0
-```
+Performed by the parent in isolation against a disposable repository with a
+blocking `.wt/teardown`, and **not** claimed by any row above: repaint and key
+handling on a real terminal during a held teardown; Ctrl+C once and repeatedly;
+`kill -INT` / `kill -TERM` once and repeatedly — all of which must keep waiting
+with T2 shown; exit through the ordinary shutdown only after the teardown is
+released; the numeric exit status and stderr text; behavior when the terminal
+fails; and that no existing managed worktree is touched.
 
-`git diff` against `abaf0b053` touches only `cfg(test)` items in
-`src/tui/command_handlers.rs` (the gate types, the stub's `teardown` /
-`remove_worktree`, the `gate: None` default, and the test module declaration),
-plus the new test file and this note. No runtime code changed.
+## Rollback limits
 
-## Parent isolation correction
-
-Parent execution tracing at the initial merged `5ce14fb67` reproduced two
-`git worktree list --porcelain` calls during D1/D3. They were observations, not
-Git deletion, but made the new tests depend on the caller's repository through
-the default refresh event sink. The parent retained the original evidence and
-held acceptance until that sink was replaced **only in these new fixtures**.
-
-After the recording-sink correction, the same test binary was exercised under
-`strace -f -e trace=execve`: D1–D3 passed (3 passed, 0 failed, 0 ignored), and
-RED failed (0 passed, 1 failed; exit 101) at the unchanged literal
-`continuation before release: expected 1, actual 0`, after cleanup. Both traces
-contained only the test binary's initial exec, no child exec or Git command.
-The new assertions independently verify the service's emitted events instead
-of silently dropping them. Temporary directories still allocate unique keys;
-this is not a claim of zero filesystem activity or actual terminal redraw.
-
-Reproduce after `cargo test --locked --lib tui_delete_characterization` builds
-the binary: take its executable path from Cargo's output and run it under
-`strace -f -e trace=execve -o <outside-repo>/positive.trace` with
-`tui_delete_characterization --nocapture`, then under another trace with
-`tui_delete_responsiveness_red --ignored --nocapture` (expected exit 101).
-These traces are diagnostic evidence outside the worktree, not a new CI or
-platform dependency. The source correction is entirely in the cfg(test)
-submodule; production sources and the archived proposal remain unchanged.
-
-### Parent regression results (correction `3c7ce760c`)
-
-- `cargo test --locked --lib tui_delete_characterization -- --nocapture`: 3
-  passed; `cargo test --locked --lib tui_delete_responsiveness_red -- --ignored
-  --nocapture`: expected exit 101 at the literal above, after cleanup.
-- `cargo test --locked --lib worktree_delete`: 42 passed;
-  `cargo test --locked --lib tui::command_handlers::tests::test_delete_worktree_command`:
-  3 passed.
-- `cargo check --locked --all-targets`, `cargo clippy --locked --lib --tests --
-  -D warnings`, `cargo fmt --all -- --check`, and the archive gate: exit 0.
-- The default parallel `cargo test --locked --lib` **failed**: 5026 passed,
-  1 failed, 141 ignored. The unchanged
-  `agent::tests::test_with_runner_paths_preserve_prompt_and_output` failed at
-  `src/agent/tests.rs:138` when Git could not read its current directory. That
-  test alone then passed (1 passed, exit 0).
-- A control run of the initial merged binary (`5ce14fb67`) excluding all four
-  new characterization tests also **failed**: 5023 passed, 1 failed, 140 ignored,
-  4 filtered. The different unchanged failure was
-  `orchestrator::tests::parallel_finish_hook::a_recorded_iteration_limit_reports_status_and_exact_count_once`,
-  at `src/orchestrator.rs:911`, with hook spawn `ENOENT`. This control proves
-  parallel-suite instability without these new tests, not that the exact first
-  failure was reproduced or that its root cause is established.
-- `cargo test --locked --lib -- --test-threads=1`: **5027 passed, 0 failed,
-  141 ignored**, exit 0. This is serial coverage, not a relabeling of the failed
-  parallel gate. It includes all dirty/ahead/confirmed-delete service rows
-  (22/12/11), deleting-badge rendering (1), and Ctrl-C quit rows (2).
-
-The fixture isolation correction was independently reviewed as
-`PASS_WITH_NOTES`; the parent verified the concrete trace/results separately.
-Current-directory process-global coupling is a diagnostic hypothesis for the
-parallel failures, not a verified exact root cause. No unrelated test was
-changed or skipped to accept this characterization. The failed parallel
-results remain retained for a separate issue rather than silently retried.
-
-## Risk
-
-Fixture passes do not by themselves lower the repair's risk: absent real
-shutdown and irreversible-phase proof, `conflux-hgzl` stays at R4 pending the
-parent's E/R/P reevaluation. Beads are updated by the parent, not by this Apply.
+A source revert restores code and specs only. It cannot restore a deleted
+worktree, a deleted branch, discarded uncommitted files, or undo the side
+effects of a teardown script. Every destructive proof in this change runs in a
+disposable temporary Git repository.

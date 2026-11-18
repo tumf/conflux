@@ -1,27 +1,26 @@
-//! Inline TUI delete suspension, characterized — not repaired.
+//! TUI delete ordering under a held backend phase — repaired.
 //!
-//! The production runner awaits `handle_tui_command` inside its command drain,
-//! and `DeleteWorktree` awaits the shared `WorktreeService::delete_worktree`
-//! inline. These tests pin that ordering down with deterministic reached/release
-//! gates on the cfg(test) stub backend: the real dispatcher, the real shared
-//! service (guards, two-phase observation, branch cleanup, event emission) and the
-//! real adapter feedback all run. Backend phases are doubles and the event sink
-//! records in memory; the production refresh sink must not observe a real repo.
+//! The dispatcher no longer awaits the shared `WorktreeService::delete_worktree`:
+//! `DeleteWorktree` hands an immutable intent to the runner-owned
+//! `DeleteLifecycle`, which runs the deletion on its own task, and the frame
+//! takes the finished result once. These tests pin that ordering down with
+//! deterministic reached/release gates on the cfg(test) stub backend: the real
+//! dispatcher, the real lifecycle, the real shared service (guards, two-phase
+//! observation, branch cleanup, event emission) and the real adapter feedback
+//! all run. Backend phases are doubles and the event sink records in memory; the
+//! production refresh sink must not observe a real repo.
 //!
-//! What a row proves: while a backend phase is held, the handler future is
-//! `Pending` and the code after the handler await — a *frame continuation*
-//! counter, standing in for "the rest of this runner frame" — has not run.
+//! What a row proves: the handler future completes on its first poll, so the
+//! code after the handler — a *frame continuation* counter, standing in for
+//! "the rest of this runner frame" — has run while the backend phase is still
+//! held, and the result is applied only after release and settlement.
 //! What it does not prove: anything about actual terminal input or redraw
-//! (unmeasured), or about real Git worktree/branch deletion (never executed).
+//! (see the frame rows), or about real Git worktree/branch deletion (see the
+//! real-Git rows). See `docs/development/tui-delete-characterization.md`.
 //!
-//! The ignored `tui_delete_responsiveness_red` test states the *desired*
-//! ordering (continuation before release) and fails on the current inline
-//! handler. It is explicit preparation evidence for the separate worker repair,
-//! never an ordinary CI gate. See `docs/development/tui-delete-characterization.md`.
-//!
-//! Ordering is asserted with counters and an explicit manual first poll. The
-//! only deadline is a generous watchdog that turns a hang into a failure; it
-//! never supplies evidence of blocking or responsiveness.
+//! Ordering is asserted with counters, the gate's reached signal, and an
+//! explicit manual first poll. The only deadline is a generous watchdog that
+//! turns a hang into a failure; it never supplies evidence of responsiveness.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -106,6 +105,7 @@ struct HeldTarget {
     branch: String,
     probe: Arc<DeleteGateProbe>,
     release: Arc<tokio::sync::Notify>,
+    reached: Arc<tokio::sync::Notify>,
 }
 
 fn arrange(label: &str, stage: DeleteGateStage, teardown: DeleteWorktreeTestOutcome) -> HeldTarget {
@@ -118,6 +118,7 @@ fn arrange(label: &str, stage: DeleteGateStage, teardown: DeleteWorktreeTestOutc
     let branch = format!("tui-delete-{label}-{}", std::process::id());
     let probe = Arc::new(DeleteGateProbe::default());
     let release = Arc::new(tokio::sync::Notify::new());
+    let reached = Arc::new(tokio::sync::Notify::new());
     set_delete_worktree_test_outcome(path.clone(), DeleteWorktreeTestOutcome::Success);
     set_delete_worktree_test_branch(path.clone(), &branch);
     set_delete_worktree_test_gate(
@@ -126,6 +127,7 @@ fn arrange(label: &str, stage: DeleteGateStage, teardown: DeleteWorktreeTestOutc
             stage,
             probe: probe.clone(),
             release: release.clone(),
+            reached_signal: reached.clone(),
             teardown,
         },
     );
@@ -135,19 +137,20 @@ fn arrange(label: &str, stage: DeleteGateStage, teardown: DeleteWorktreeTestOutc
         branch,
         probe,
         release,
+        reached,
     }
 }
 
 /// What one held delete looked like before and after its explicit release.
 #[derive(Debug)]
 struct Observed {
-    /// Backend counters at the first (manual) poll, before release.
+    /// Backend counters once the gated phase was reached, before release.
     held: Stages,
-    /// Frame continuation count at the first poll, before release.
+    /// Frame continuation count while the phase is held, before release.
     continuation_before_release: usize,
-    /// Backend counters once the handler future has settled.
+    /// Backend counters once the deletion has settled.
     settled: Stages,
-    /// Frame continuation count once the handler future has settled.
+    /// Frame continuation count once the deletion has settled.
     continuation_after: usize,
     /// Exactly the events emitted by this instance of the real shared service.
     events: Vec<WorktreeOperationEvent>,
@@ -156,10 +159,11 @@ struct Observed {
 /// Drive the real dispatcher for one `DeleteWorktree` against a held phase.
 ///
 /// The frame future is `handle_tui_command(..).await` followed by one
-/// continuation increment — the code that, in the runner, follows the inline
-/// command await. Fixture preconditions (gate reached, handler `Pending`) are
-/// asserted here so that a broken arrangement can never masquerade as a
-/// characterization result.
+/// continuation increment — the code that, in the runner, follows the command
+/// step. It now completes on the first poll: the deletion runs on the
+/// runner-owned task, which the runtime polls to the held phase. Fixture
+/// preconditions (handler returned, gate reached) are asserted here so that a
+/// broken arrangement can never masquerade as an ordering result.
 async fn drive_held_delete(
     harness: &AdapterHarness,
     app: &mut AppState,
@@ -183,7 +187,7 @@ async fn drive_held_delete(
         events.clone(),
         target._dir.path().to_path_buf(),
     ));
-    let (held, continuation_before_release) = {
+    {
         let mut ctx = harness.context(app);
         // Replace only this command context, not the harness or production wiring.
         ctx.worktree_service = &service;
@@ -197,28 +201,37 @@ async fn drive_held_delete(
 
         let first = poll_once(frame.as_mut());
         assert!(
-            target.probe.reached.load(SeqCst),
-            "fixture: the gated backend phase must be reached on the first poll"
+            first.is_ready(),
+            "fixture: the handler returns without awaiting the deletion"
         );
-        assert!(
-            first.is_pending(),
-            "fixture: the handler must be suspended while the phase is held"
-        );
-        let held = Stages::read(&target.probe);
-        let before = continuation.load(SeqCst);
+    }
 
-        assert!(events.snapshot().is_empty(), "no completion before release");
-        // No AppState access here: the pinned handler still holds its borrow.
-        target.release.notify_one();
-        tokio::time::timeout(WATCHDOG, frame.as_mut())
-            .await
-            .expect("watchdog: released delete must settle");
-        (held, before)
-    };
+    tokio::time::timeout(WATCHDOG, target.reached.notified())
+        .await
+        .expect("watchdog: the gated backend phase is reached");
+    assert!(
+        target.probe.reached.load(SeqCst),
+        "fixture: the gated backend phase is reached"
+    );
+    let held = Stages::read(&target.probe);
+    let before = continuation.load(SeqCst);
+    assert!(events.snapshot().is_empty(), "no completion before release");
+    assert!(
+        app.is_worktree_deleting(&target.path),
+        "the deleting marker stays set while the phase is held"
+    );
+    assert!(
+        logs_containing(app, "Deleted worktree").is_empty()
+            && logs_containing(app, "Worktree delete failed").is_empty(),
+        "no result feedback while the phase is held"
+    );
+
+    target.release.notify_one();
+    harness.settle_delete(app).await;
 
     Observed {
         held,
-        continuation_before_release,
+        continuation_before_release: before,
         settled: Stages::read(&target.probe),
         continuation_after: continuation.load(SeqCst),
         events: events.snapshot(),
@@ -261,8 +274,8 @@ async fn tui_delete_characterization_success_held_teardown() {
         "held at teardown: nothing removed yet"
     );
     assert_eq!(
-        observed.continuation_before_release, 0,
-        "current inline handler: frame continuation does not run while teardown is held"
+        observed.continuation_before_release, 1,
+        "runner-owned deletion: the frame continuation runs while teardown is held"
     );
     assert_eq!(
         observed.settled,
@@ -312,8 +325,8 @@ async fn tui_delete_characterization_failure_held_teardown() {
         }
     );
     assert_eq!(
-        observed.continuation_before_release, 0,
-        "current inline handler: frame continuation does not run while teardown is held"
+        observed.continuation_before_release, 1,
+        "runner-owned deletion: the frame continuation runs while teardown is held"
     );
     assert_eq!(
         observed.settled,
@@ -372,8 +385,8 @@ async fn tui_delete_characterization_skip_teardown_held_removal() {
         "skip-teardown: removal entered but not completed"
     );
     assert_eq!(
-        observed.continuation_before_release, 0,
-        "current inline handler: frame continuation does not run while removal is held"
+        observed.continuation_before_release, 1,
+        "runner-owned deletion: the frame continuation runs while removal is held"
     );
     assert_eq!(
         observed.settled,
@@ -395,16 +408,14 @@ async fn tui_delete_characterization_skip_teardown_held_removal() {
     );
 }
 
-// ── Desired ordering: explicit RED, never an ordinary CI gate ──────────────
+// ── R1: continuation precedes release ──────────────────────────────────────
 
-/// The ordering a future runner-owned delete worker must provide: the frame
-/// continuation runs before the backend phase is released. On the current
-/// inline handler this fails at the final assertion with
-/// `continuation before release: expected 1, actual 0`, after the fixture was
-/// entered, released, and fully settled.
+/// The ordering the runner-owned deletion provides: the frame continuation runs
+/// before the backend phase is released. On the former inline handler this
+/// failed at the final assertion with `continuation before release: expected 1,
+/// actual 0`; it cannot pass while the dispatcher awaits the deletion.
 #[tokio::test]
-#[ignore = "known inline-delete frame suspension; preparation evidence only"]
-async fn tui_delete_responsiveness_red() {
+async fn tui_delete_responsiveness_continuation_precedes_release() {
     let harness = AdapterHarness::new(&["change-a"]);
     let mut app = harness.app(&["change-a"]);
     let target = arrange(
@@ -415,10 +426,20 @@ async fn tui_delete_responsiveness_red() {
     app.mark_worktree_deleting(target.path.clone());
 
     let observed = drive_held_delete(&harness, &mut app, &target, false).await;
-    println!("RED {observed:?}");
+    println!("R1 {observed:?}");
     assert_success_events(&observed, &target);
+    assert_eq!(
+        observed.held,
+        Stages {
+            teardown_entered: 1,
+            teardown_completed: 0,
+            removal_entered: 0,
+            removal_completed: 0,
+        },
+        "the continuation was read while teardown was held"
+    );
 
-    // Cleanup is complete before the desired-order assertion runs.
+    // Cleanup is complete before the ordering assertion runs.
     assert_eq!(observed.continuation_after, 1, "fixture: settled");
     assert!(
         !app.is_worktree_deleting(&target.path),

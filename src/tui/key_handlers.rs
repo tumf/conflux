@@ -983,6 +983,46 @@ pub async fn handle_key_event(
     Ok(cmd_to_start)
 }
 
+/// Feed one fully specified key event through the real `handle_key_event`
+/// routing entry point and return the commands it sent on the command channel.
+///
+/// Test-only seam shared by the key handler tests and the TUI deletion frame
+/// rows, so both drive exactly the production key router.
+#[cfg(test)]
+pub(crate) async fn route_key_event_for_test(
+    app: &mut AppState,
+    event: KeyEvent,
+) -> Vec<TuiCommand> {
+    use tests::{idle_supervisor, test_ai_runner, test_terminal};
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let mut terminal = test_terminal();
+    let config = OrchestratorConfig::default();
+    let (tx, _rx) = mpsc::channel(8);
+    let (cmd_tx, mut cmd_rx) = mpsc::channel(8);
+    let ai_runner = test_ai_runner();
+    let supervisor = idle_supervisor();
+    let worktree_base_dir = temp_dir.path().join("worktrees");
+    let mut ctx = KeyEventContext {
+        app,
+        terminal: &mut terminal,
+        repo_root: temp_dir.path(),
+        config: &config,
+        worktree_base_dir: &worktree_base_dir,
+        tx: &tx,
+        cmd_tx: &cmd_tx,
+        ai_runner: &ai_runner,
+        supervisor: &supervisor,
+    };
+
+    handle_key_event(event, &mut ctx).await.unwrap();
+
+    let mut commands = Vec::new();
+    while let Ok(command) = cmd_rx.try_recv() {
+        commands.push(command);
+    }
+    commands
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1011,7 +1051,7 @@ mod tests {
     ///
     /// Key handling only ever asks the supervisor for the live cancellation
     /// token, so an unstarted supervisor is the whole surface these tests need.
-    fn idle_supervisor() -> Arc<crate::tui::run_supervisor::TuiRunSupervisor> {
+    pub(super) fn idle_supervisor() -> Arc<crate::tui::run_supervisor::TuiRunSupervisor> {
         let (tx, _rx) = mpsc::channel(1);
         let state = Arc::new(tokio::sync::RwLock::new(
             crate::orchestration::state::OrchestratorState::new(Vec::new(), 1),
@@ -1814,7 +1854,7 @@ mod tests {
             .any(|entry| entry.message.contains("Running worktree command in")));
     }
 
-    fn test_ai_runner() -> AiCommandRunner {
+    pub(super) fn test_ai_runner() -> AiCommandRunner {
         let queue_config = crate::command_queue::CommandQueueConfig {
             acceptance_max_runtime_secs:
                 crate::config::defaults::DEFAULT_ACCEPTANCE_MAX_RUNTIME_SECS,
@@ -2185,7 +2225,7 @@ mod tests {
         app
     }
 
-    fn test_terminal() -> DefaultTerminal {
+    pub(super) fn test_terminal() -> DefaultTerminal {
         ratatui::Terminal::with_options(
             ratatui::backend::CrosstermBackend::new(std::io::stdout()),
             ratatui::TerminalOptions {
@@ -2202,33 +2242,7 @@ mod tests {
 
     /// Feed one fully specified key event through the full routing entry point.
     async fn route_key_event(app: &mut AppState, event: KeyEvent) -> Vec<TuiCommand> {
-        let temp_dir = tempfile::TempDir::new().unwrap();
-        let mut terminal = test_terminal();
-        let config = OrchestratorConfig::default();
-        let (tx, _rx) = mpsc::channel(8);
-        let (cmd_tx, mut cmd_rx) = mpsc::channel(8);
-        let ai_runner = test_ai_runner();
-        let supervisor = idle_supervisor();
-        let worktree_base_dir = temp_dir.path().join("worktrees");
-        let mut ctx = KeyEventContext {
-            app,
-            terminal: &mut terminal,
-            repo_root: temp_dir.path(),
-            config: &config,
-            worktree_base_dir: &worktree_base_dir,
-            tx: &tx,
-            cmd_tx: &cmd_tx,
-            ai_runner: &ai_runner,
-            supervisor: &supervisor,
-        };
-
-        handle_key_event(event, &mut ctx).await.unwrap();
-
-        let mut commands = Vec::new();
-        while let Ok(command) = cmd_rx.try_recv() {
-            commands.push(command);
-        }
-        commands
+        super::route_key_event_for_test(app, event).await
     }
 
     #[tokio::test]
