@@ -16,10 +16,26 @@ references:
   - src/orchestrator/terminal_characterization_tests.rs
   - src/main.rs
   - src/hooks.rs
+  - src/execution/apply.rs
+  - src/parallel/dispatch.rs
+  - src/parallel/orchestration.rs
+  - src/config/types.rs
+  - src/tui/orchestrator.rs
   - tests/run_exit_tests.rs
   - docs/development/scheduler-terminal-characterization.md
   - .pre-commit-config.yaml
 verifications:
+  - id: terminal-report-base-probe
+    requirement: Before any production source edit, the six process rows in their base form pass against the binary built from the unedited production source, proving each workload's report class and pinning the old exit status and the old on_finish status and count stated in design.md
+    phase: pre-integration
+    owner: conflux-acceptance
+    trigger: pull-request-validation
+    automation: tests/run_exit_tests.rs
+    evidence: cargo test --locked --features heavy-tests --test run_exit_tests run_terminal_report -- --nocapture
+    rerun: cargo test --locked --features heavy-tests --test run_exit_tests run_terminal_report -- --nocapture
+    prerequisites: []
+    execution_class: repository-local
+    completion_role: change-blocking
   - id: terminal-report-typed
     requirement: The typed callback entry returns the exact scheduler report for all four variants and the exact error, the orchestrator returns the same report, and the finish-hook status, hook precedence, and exit mapping follow the matrix in design.md
     phase: pre-integration
@@ -43,7 +59,7 @@ verifications:
     execution_class: repository-local
     completion_role: change-blocking
   - id: terminal-report-binary
-    requirement: The compiled CLI exits and prints per the matrix in design.md for an isolated non-AI workload of each report class and for a strict finish-hook failure
+    requirement: The compiled CLI exits, prints, and reports to on_finish exactly per the after column of the process-row table in design.md for six isolated non-AI workloads, including a run completed by the real scheduler and a strict finish-hook failure
     phase: pre-integration
     owner: conflux-acceptance
     trigger: pull-request-validation
@@ -54,7 +70,7 @@ verifications:
     execution_class: repository-local
     completion_role: change-blocking
   - id: run-exit-regression
-    requirement: The eight accepted fatal, success, and signal process rows remain passing and unweakened, including exit 0 for signal cancellation
+    requirement: The eight accepted fatal, success, and signal process rows remain passing and unedited, including exit 0 for signal cancellation
     phase: pre-integration
     owner: conflux-acceptance
     trigger: pull-request-validation
@@ -65,7 +81,7 @@ verifications:
     execution_class: repository-local
     completion_role: change-blocking
   - id: finish-hook-regression
-    requirement: The six iteration-limit finish-hook rows of the CLI and TUI boundaries remain passing and unweakened
+    requirement: The six iteration-limit finish-hook rows of the CLI and TUI boundaries remain passing with every assertion unedited; only the two call expressions in src/orchestrator.rs gain the report argument
     phase: pre-integration
     owner: conflux-acceptance
     trigger: pull-request-validation
@@ -75,12 +91,45 @@ verifications:
     prerequisites: []
     execution_class: repository-local
     completion_role: change-blocking
-  - id: callback-callsite-compile
-    requirement: Every call site of the callback entry and of the orchestrator run entry compiles in the library, the binary, and all test targets with default features
+  - id: callback-caller-regression
+    requirement: The accepted test caller of the legacy callback entry and the accepted report-flag row remain passing and unedited
     phase: pre-integration
     owner: conflux-acceptance
     trigger: pull-request-validation
     automation: src/parallel_run_service.rs
+    evidence: cargo test --locked --lib -- test_run_parallel_all_rejected_forwards_event_to_callback scheduler_run_report_flags_unfinished_work_only --test-threads=1
+    rerun: cargo test --locked --lib -- test_run_parallel_all_rejected_forwards_event_to_callback scheduler_run_report_flags_unfinished_work_only --test-threads=1
+    prerequisites: []
+    execution_class: repository-local
+    completion_role: change-blocking
+  - id: callback-callsite-compile
+    requirement: Every call site of the callback entries and of the orchestrator run entry compiles in the library, the binary, and all test targets with default features
+    phase: pre-integration
+    owner: conflux-acceptance
+    trigger: pull-request-validation
+    automation: src/parallel_run_service.rs
+    evidence: cargo check --locked --all-targets
+    rerun: cargo check --locked --all-targets
+    prerequisites: []
+    execution_class: repository-local
+    completion_role: change-blocking
+  - id: feature-compile-all
+    requirement: The library, the binary, and all test targets compile with all features enabled
+    phase: pre-integration
+    owner: conflux-acceptance
+    trigger: pull-request-validation
+    automation: src/parallel_run_service.rs
+    evidence: cargo check --locked --all-targets --all-features
+    rerun: cargo check --locked --all-targets --all-features
+    prerequisites: []
+    execution_class: repository-local
+    completion_role: change-blocking
+  - id: terminal-report-rollback-rehearsal
+    requirement: In an isolated clone, reverting the whole logical delta of this change restores the branch-point tree, which compiles with default features (declared command) and with all features (the feature-compile-all command, run in the same clone) and passes the accepted 13, 6, and 8 rows
+    phase: pre-integration
+    owner: conflux-acceptance
+    trigger: pull-request-validation
+    automation: src/orchestrator.rs
     evidence: cargo check --locked --all-targets
     rerun: cargo check --locked --all-targets
     prerequisites: []
@@ -96,7 +145,23 @@ verifications:
 
 Conflux-only residual of Beads conflux-el1a (E4/R4/P8 unchanged), successor of the characterization slice conflux-xkna. Base `c44c00090`. This document is a proposal: it does not admit runtime implementation. Implementation stays blocked until an independent proposal review and the parent's compatibility and risk reevaluation.
 
-Evidence read for this draft: `xkna/parent-acceptance.md` (read). `el1a-evidence/issue-start.json` was **not available** (the directory holds only an author settings file), so no claim here rests on it.
+This revision corrects the draft at `e2a2ee40a`, which an independent Fable 5.2 review (job `7e5b28d8a1d308017a3e7b507241847f`) failed with seven mandatory items, M1-M7. Each is answered in place; the section "Review corrections" lists where.
+
+Evidence read for this revision: `el1a-evidence/issue-current.json` (the current Beads snapshot of conflux-el1a; the earlier draft's `issue-start.json` never existed and nothing rests on it), `el1a-evidence/review-fail.json` with the review log, and `xkna/parent-acceptance.md`. The acceptance text of the issue is mapped phrase by phrase below.
+
+### Issue acceptance mapping (`issue-current.json`, `acceptance_criteria`)
+
+| Phrase of the issue | Where this change answers it |
+| --- | --- |
+| 「4終端variantが到達先で区別され」 | typed rows 1-4 and the eight orchestrator rows (library); process rows 2-5 (compiled CLI): success log, terminal line, `on_finish` status, and exit differ per variant |
+| 「未完了でcompleted successfullyを出さない」 | process rows 3, 4, and 6 assert the success log is absent from stdout and stderr; row 5 does the same for a stop. **Residual, stated and not closed here:** the all-rejected-at-start run still prints it (see "All rejected at start") |
+| 「callback利用者とfeaturesのcompile/test」 | `callback-callsite-compile` (default features, all targets), `feature-compile-all` (all features, all targets), `callback-caller-regression` (the accepted test caller), and the five unedited service rows that now exercise the adapter |
+| 「停止/hook failure」 | process row 5 and the four accepted signal rows of `run_fatal_exit`; typed rows 8-9 and process row 6 for strict and tolerated hook failure |
+| 「script互換を検証」 | the exit and stderr assertions of the six process rows; the caller impact is logged in "Script compatibility" |
+| 「API adapter単位でrevert可能」 | `terminal-report-rollback-rehearsal`: the whole logical delta is reverted in an isolated clone and must compile and pass 13+6+8 |
+| 「DB移行なし」 | no migration, schema, or durable state; the rehearsal's file list is confined to the files named under "Explicit Completion Conditions" |
+
+The issue's `remaining_gate.unblock_condition` also asks for an E/R/P reevaluation record. That is the parent's record, not an artifact of this change.
 
 Verified against the source at the base, not against the preparation report:
 
@@ -106,7 +171,7 @@ Verified against the source at the base, not against the preparation report:
 - The scheduler already prints a truthful line for two classes (`Processing completed with errors; ...` and `Processing stopped with blocked work remaining; ...`, `src/parallel/orchestration.rs:1137-1172`). The CLI then contradicts it with the success log and exit 0.
 - The channel entry and the TUI keep the typed report and are not affected.
 
-Executed at the base in a private target (results in design.md): `scheduler_terminal_characterization` 13 passed, `parallel_finish_hook` 6 passed, `run_fatal_exit` 8 passed, each with 0 failed and 0 ignored. These confirm the loss described above; they are not evidence for the behaviour proposed here.
+Executed at the base in a private target (results in design.md): `scheduler_terminal_characterization` 13 passed, `parallel_finish_hook` 6 passed, `run_fatal_exit` 8 passed, the two accepted callback rows 2 passed, each with 0 failed and 0 ignored; `cargo check --locked --all-targets --all-features` exit 0; `cargo check --locked --no-default-features` exit 101 with five E0425 errors in the unchanged `src/client/mod.rs`. These confirm the loss described above and the state of the feature builds; they are not evidence for the behaviour proposed here. **No `cflx run` process was executed for this revision.** The base values the process rows pin are derived from the source and are labelled so in design.md; task 2 must reproduce them on the old binary before any production edit.
 
 Three facts found in the source bound the compatibility question:
 
@@ -120,7 +185,7 @@ One reversible change unit, confined to the callback entry, the CLI orchestrator
 
 1. **Typed entry.** Add `ParallelRunService::run_parallel_reporting`, with the parameters of `run_parallel`, returning `Result<SchedulerRunReport>`. It holds the current body and returns the report unchanged.
 2. **Legacy adapter.** `run_parallel` keeps its exact signature and becomes a one-line adapter over the typed entry that drops the report. Its observable behaviour is unchanged.
-3. **Internal mapping.** `Orchestrator::run_parallel` calls the typed entry. `Orchestrator::run` returns `Result<SchedulerRunReport>` instead of `Result<()>`; its single caller is `main.rs`. Paths that never reach the scheduler (dry run, no targets) return `Completed`, which preserves their current output and exit 0.
+3. **Internal mapping.** `Orchestrator::run_parallel` calls the typed entry. `Orchestrator::run` returns `Result<SchedulerRunReport>` instead of `Result<()>`; its single caller is `main.rs`. Paths that never reach the scheduler (dry run, no targets) return `Completed`, which preserves their current output and exit 0. `run_parallel_finish_hook` gains one parameter, the report.
 4. **Public behaviour.** Display, `on_finish` status, and process exit follow the report:
 
 | Report | Terminal line (stderr) | Success log | `on_finish` status | Exit |
@@ -134,6 +199,12 @@ One reversible change unit, confined to the callback entry, the CLI orchestrator
 Precedence, hook failure, signal, and iteration-limit rules are in design.md. In short: an error outranks every report and skips the hook; a strict hook failure outranks the report and exits 1; a tolerated hook failure leaves the report in charge; a recorded iteration limit keeps `iteration_limit` as the hook status, as today.
 
 No new flag, configuration key, event, lifecycle state, durable state, or API field. Scheduler transitions, retries, acceptance, and archive policy are untouched.
+
+### All rejected at start: a stated exception, not closed here
+
+The rule "success log and exit 0 only when every eligible change completed" has one exception that this change keeps on purpose. When the start-time eligibility filter rejects every requested change, no work is admitted, the callback entry returns before the scheduler exists (`src/parallel_run_service.rs:520-531`), and the CLI prints `ERROR: No changes started ...` (`src/orchestrator.rs:830-840`) and then still logs `Orchestrator completed successfully` and exits 0. After this change the typed result for that path is `Completed`, so all of that is unchanged.
+
+This is a visible residual against the issue phrase 「未完了でcompleted successfullyを出さない」. It is excluded from this change and from the closure of conflux-el1a for one reason: nothing was accepted at start, so the outcome is an admission result, not a scheduler terminal report, and making it exit non-zero changes the admission contract of `cflx run` (what an uncommitted or unknown change means to a script), which is a different compatibility decision from the one reviewed here. It is recorded as a **separate issue candidate**; this proposal creates no Beads record. The exception is written into the normative `cli` spec delta as its own scenario so it cannot be read as covered.
 
 ## Script compatibility
 
@@ -150,7 +221,7 @@ No compatibility guarantee existed for these exit codes: no spec, README, or gui
 
 ## Decisions for the parent
 
-The draft is complete with the defaults below. Each is a product policy the source does not settle, so each is stated as a bounded choice instead of being implied.
+The defaults below are the ones the independent review recommended accepting; none needs a user decision. Each remains a product policy the source does not settle, so each stays stated as a bounded choice. Accepting them here changes nothing in production: the script and supervisor impact logged above takes effect only when the implementation is deployed, which is outside this change.
 
 - **D1, exit for incomplete runs.** Authored: `CompletedWithErrors` and `BlockedOrStalled` both exit 1, distinguished by the stderr line and the hook status. Alternative not authored: distinct codes per class. That would add a new public exit-code vocabulary and is left out as policy widening.
 - **D2, exit for stop.** Authored: 0, as fixed by the accepted signal rows. Alternative not authored: 130/143 for signal stops, which would contradict `run-error-characterization` and need its own change.
@@ -160,37 +231,100 @@ If the parent rejects D1 or D3, only the mapping function and the affected rows 
 
 ## Acceptance Criteria
 
-1. `cargo test --locked --lib scheduler_terminal_report -- --test-threads=1` runs the ten rows named in design.md with zero failed and zero ignored.
-2. `cargo test --locked --lib scheduler_terminal_characterization -- --test-threads=1` runs the same thirteen function names as today with zero failed and zero ignored. The five service rows are unedited.
-3. `cargo test --locked --features heavy-tests --test run_exit_tests run_terminal_report -- --nocapture` runs the five process rows named in design.md with zero failed and zero ignored.
-4. `run_fatal_exit` (8, with `--features heavy-tests`) and `parallel_finish_hook` (6) report zero failed with no removed or weakened assertion.
-5. `cargo check --locked --all-targets` succeeds.
-6. Zero selected or any ignored test under any of these filters is a failure. At the base, the filters in 1 and 3 select zero tests: those rows do not exist yet and nothing here claims they pass.
+Counts are exact. Zero selected, or any ignored, under any filter is a failure.
 
-Formatting and lint are not separate acceptance work. The tracked `.pre-commit-config.yaml` selects `cargo fmt --all -- --check` and `cargo clippy --locked --all-targets --all-features -- -D warnings` for a commit that touches `src/**/*.rs` or `tests/**/*.rs`; the Apply commit is gated by them and the hooks are not bypassed. `--no-default-features` is not a gate: it fails at the base in the unchanged `src/client/mod.rs` (E0425), and this change neither fixes nor claims it.
+1. **Base probe, before any production edit** (`terminal-report-base-probe`). With `git diff --quiet c44c00090 -- src docs` exiting 0, `cargo test --locked --features heavy-tests --test run_exit_tests run_terminal_report -- --nocapture` runs the six process rows in their base form: 6 passed, 0 failed, 0 ignored. Each row asserts its class proof and the base column of the table in design.md. A row that does not match its base column is an Implementation Blocker; the expected value is not replaced by the observed one and no production file is edited.
+2. `cargo test --locked --lib scheduler_terminal_report -- --test-threads=1`: the ten rows named in design.md, 10 passed, 0 failed, 0 ignored.
+3. `cargo test --locked --lib scheduler_terminal_characterization -- --test-threads=1`: the same thirteen function names as today, 13 passed, 0 failed, 0 ignored. The five service rows are unedited.
+4. The same process command as in 1, after the implementation: the same six row names with the after column, 6 passed, 0 failed, 0 ignored. This includes `run_terminal_report_completed_exit_zero`, a run that the real scheduler completes through a successful non-AI apply, acceptance, archive, and resolve.
+5. `run_fatal_exit` (with `--features heavy-tests`): 8 passed, 0 failed, 0 ignored, no edited row.
+6. `cargo test --locked --lib parallel_finish_hook -- --test-threads=1`: 6 passed, 0 failed, 0 ignored. The only edit in these rows is the argument of the two call expressions at `src/orchestrator.rs:924` and `:948`; no assertion, fixture, or name changes.
+7. `cargo test --locked --lib -- test_run_parallel_all_rejected_forwards_event_to_callback scheduler_run_report_flags_unfinished_work_only --test-threads=1`: 2 passed, 0 failed, 0 ignored, both unedited.
+8. `cargo check --locked --all-targets` and `cargo check --locked --all-targets --all-features` both exit 0.
+9. **Rollback rehearsal** (`terminal-report-rollback-rehearsal`) as specified under "Risks and Rollback": in an isolated clone the reverted tree equals the branch-point tree, both checks in 8 exit 0, and the 13, 6, and 8 rows pass.
+
+At the base, the filters in 2 and 4 select zero tests: those rows do not exist yet and nothing here claims they pass.
+
+Formatting and lint are not separate acceptance work. The tracked `.pre-commit-config.yaml` selects `cargo fmt --all -- --check` and `cargo clippy --locked --all-targets --all-features -- -D warnings` for a commit that touches `src/**/*.rs` or `tests/**/*.rs`; every commit of this change, including the WIP snapshots, is gated by them and the hooks are not bypassed.
+
+`--no-default-features` is not a gate. It fails at the base, before this change, with five `E0425 cannot find function 'single'` errors at `src/client/mod.rs:510,515,555,560,565` (executed for this revision: exit 101, `el1a-evidence/base-check-no-default.log`; also recorded as a known unrelated error in `xkna/parent-acceptance.md`). This change neither fixes nor claims it. Task 12 records its output after the implementation and requires the same five locations and no new error.
+
+## Closure criteria for conflux-el1a
+
+The issue closes on this finite list and on nothing else:
+
+| # | Gate | Exact result |
+| --- | --- | --- |
+| 1 | typed | `scheduler_terminal_report`: 10 passed |
+| 2 | legacy | `scheduler_terminal_characterization`: 13 passed, same names |
+| 3 | finish hook | `parallel_finish_hook`: 6 passed, assertions unedited |
+| 4 | fatal | `run_fatal_exit`: 8 passed, unedited |
+| 5 | binary | `run_terminal_report`: 6 passed, including the real-scheduler `Completed` row, preceded by the recorded base probe |
+| 6 | features | `cargo check --locked --all-targets` and the same with `--all-features`: exit 0 |
+| 7 | rollback | the isolated rehearsal on the merged candidate (first-parent merge revert) passes |
+| 8 | review | the parent reruns gates 1-7 on the merged candidate, and an independent implementation review of that candidate passes |
+
+Every gate reports 0 failed and 0 ignored. The following are separate issues or separate approvals and are **not** prerequisites for closing conflux-el1a: production deployment, install, release, or owner restart; TUI terminal classification and the TUI `on_finish` status; a lifecycle state for incomplete runs; distinct exit codes per class or signal-conventional codes; the all-rejected-at-start exception; the `--no-default-features` client errors.
 
 ## Explicit Completion Conditions
 
 Production edits are confined to four files:
 
-- `src/parallel/mod.rs`: two pure methods on `SchedulerRunReport` (status token, process exit code).
+- `src/parallel/mod.rs`: two pure methods on `SchedulerRunReport` (status token, process exit code) and their one test row.
 - `src/parallel_run_service.rs`: the typed entry and the adapter.
-- `src/orchestrator.rs`: the typed call, the return type of `run` and `run_parallel`, the terminal line, and the report argument of `run_parallel_finish_hook`.
-- `src/main.rs`: the run branch only (log selection and exit after the shared cleanup).
+- `src/orchestrator.rs`: the typed call, the return type of `run` and `run_parallel`, the terminal line, and the report parameter of `run_parallel_finish_hook`.
+- `src/main.rs`: the run branch only (result type, log selection, and exit after the shared cleanup).
 
-Plus the doc comment at `src/hooks.rs:354`, the three test files, and `docs/development/scheduler-terminal-characterization.md`. `OrchestratorState::parallel_finish_report` and the TUI finish hook are not edited. If a process row cannot produce its report class with a non-AI workload, or a row cannot pass without touching scheduler, reducer, retry, or TUI code, Apply stops and reports the observed output as a blocker instead of widening scope.
+Test and documentation edits are confined to:
+
+- `src/parallel_run_service/terminal_characterization_tests.rs`, `src/orchestrator/terminal_characterization_tests.rs`, `tests/run_exit_tests.rs`;
+- **two call expressions in the accepted `parallel_finish_hook` module of `src/orchestrator.rs`**, which no longer compile once the hook takes the report: `:924` becomes `.run_parallel_finish_hook(SchedulerRunReport::CompletedWithErrors)` (a limit is recorded there, so the status must still be `iteration_limit 7`, now against an incomplete report) and `:948` becomes `.run_parallel_finish_hook(SchedulerRunReport::Completed)` (status still `completed 0`). The `assert_eq!` lines, the fixture helpers, the row names, and the four TUI rows in `src/tui/orchestrator.rs` are not edited. This is the whole permitted edit to the six accepted rows;
+- the doc comment at `src/hooks.rs:354` and `docs/development/scheduler-terminal-characterization.md`.
+
+`OrchestratorState::parallel_finish_report` and the TUI finish hook are not edited. If the base probe does not reproduce a pinned base value, or a row cannot pass without touching scheduler, reducer, retry, stall, or TUI code, Apply stops and reports the captured output as a blocker instead of widening scope or changing an expected value.
 
 The evidence is fixture-level in the library test process plus isolated disposable repositories for the compiled binary. It is not a deployed owner, a real agent run, or a TUI/API/MCP journey.
 
 ## Risks and Rollback
 
-1. Exit 1 for two classes that exit 0 today (see Script compatibility). Observable by process rows 2 and 3. Rollback: revert the `main.rs` hunk; exit returns to 0 while the typed report is kept.
-2. Changed `on_finish` status for three classes. Observable by the orchestrator rows. Rollback: revert the hook argument; status returns to `completed`.
-3. The adapter has no production caller after the change and needs a dead-code allowance in non-test builds (precedent: `DynamicQueue::mark_stopped`). If review prefers removing it, the five service rows must be rewritten against the typed entry; that is a review decision, not an Apply decision.
+1. Exit 1 for two classes that exit 0 today (see Script compatibility). Observable by process rows 3 and 4.
+2. Changed `on_finish` status for three classes. Observable by the orchestrator rows and by process rows 3-5.
+3. The adapter has no production caller after the change and needs a dead-code allowance in non-test builds (precedent: `DynamicQueue::mark_stopped`). The review accepted keeping it; removing it would rewrite the five accepted service rows and is not done here.
 4. A process exit after the shared cleanup could skip a later step. Observable by the process rows asserting released endpoints, a reacquirable lock, and `process_stopping` as the last lifecycle event.
+5. The base columns of the process rows are source-derived and were not executed for this revision. If the old binary disagrees, task 2 fails closed before any production edit and the proposal returns to review.
 
-Rollback of the whole change is one revert of the Apply commit. Nothing persists: no migration, no durable state.
+### Rollback unit
+
+The Conflux workflow does not produce one commit. It commits runtime edits in WIP snapshots, then an `Apply:` commit, then an `Archive:` commit, and integrates them with a `Merge change:` merge commit (as in `389cd571e`, `4a4afc7f3`, `1bf9c3ab7`, `c44c00090` for the previous change). Reverting only the `Apply:` commit would leave the runtime edits of the WIP snapshots in place. The rollback unit is therefore the **whole logical delta**: every commit from the branch point to the merged candidate, reverted together. Nothing persists outside Git: no migration, no durable state, no owner restart is required by the revert itself.
+
+Rehearsal, in an isolated clone under a private directory, never in the canonical checkout or a live workspace, with a private Cargo target:
+
+- **Before integration (task 13):** clone the committed candidate, `git revert --no-commit <branch point>..<candidate>`, and require `git diff --cached --quiet <branch point>` to exit 0 (the reverted tree is the branch-point tree).
+- **On the merged candidate (closure gate 7, run by the parent):** `git revert -m 1 --no-edit <merge commit>` and require `git diff --quiet <merge commit>^1 HEAD` to exit 0.
+- In both: `cargo check --locked --all-targets` and `cargo check --locked --all-targets --all-features` exit 0, and `scheduler_terminal_characterization` 13, `parallel_finish_hook` 6, and `run_fatal_exit` 8 pass with 0 failed and 0 ignored. The file list of the reverted delta is recorded and must contain only the files named under "Explicit Completion Conditions" plus this change's OpenSpec files.
+
+The branch point's product paths equal `c44c00090` unless an unrelated change merged in between; both SHAs are recorded.
+
+### Partial rollback
+
+The earlier draft offered "revert the `main.rs` hunk". That is withdrawn: after `Orchestrator::run` returns `Result<SchedulerRunReport>`, the `Result<()>` bindings at `src/main.rs:1207` and `:1213` no longer type-check, so `main.rs` cannot be reverted alone. Reverting only the hook argument fails the same way.
+
+The one partial rollback offered is **mapping-only**: a forward edit to the bodies of `SchedulerRunReport::process_exit_code` (return 0) and/or `SchedulerRunReport::finish_status` (return `completed`), with no signature change. It restores exit 0 and/or the old hook status while keeping the typed entry, and it is the scope of a rejected D1 or D3. It is offered only if the rehearsal shows it compiles: task 13 applies that body-only edit in the isolated clone and requires both `cargo check` commands to exit 0. It knowingly fails the mapping row, the four report rows of the orchestrator characterization, and process rows 3-5, so it is a reviewed follow-up change with those rows edited, not an operational switch. If it does not compile, this subsection is deleted from the documentation and only the whole-delta revert stands.
+
+## Review corrections
+
+| Item | Correction | Where |
+| --- | --- | --- |
+| M1 | whole logical delta, isolated rehearsal before and after merge; `main.rs`-hunk rollback withdrawn; mapping-only rollback conditional on a demonstrated compile | "Risks and Rollback"; task 13; closure gate 7 |
+| M2 | sixth process row: `Completed` on the real scheduler with finite non-AI apply, acceptance, archive, resolve; the no-target row stays as a separate control | design.md process rows; tasks 2 and 7 |
+| M3 | base probe on the old binary before production edits; exact base and after values pinned; mismatch blocks | acceptance 1; design.md; task 2 |
+| M4 | the two call-expression edits are permitted and specified; assertions untouched | "Explicit Completion Conditions"; tasks 4 and 10 |
+| M5 | all-rejected exception written into the `cli` spec and stated as a separate issue candidate outside closure | "All rejected at start"; `specs/cli/spec.md` |
+| M6 | finite closure list | "Closure criteria for conflux-el1a" |
+| M7 | `feature-compile-all`, `callback-caller-regression`, base evidence for the no-default error, phrase mapping against `issue-current.json` | frontmatter; acceptance 7-8; "Issue acceptance mapping" |
+
+Optional items: O1 (signal before dispatch) and O2 (the `Orchestrator finished` log survives the exit) are adopted in design.md. O3 (weakening the adapter wording in the characterization spec) is not adopted; the requirement keeps naming the adapter.
 
 ## Out of Scope
 
-conflux-server; TUI terminal classification and the TUI finish hook; lifecycle states for incomplete reports; `/api/v2`, `cflx client`, and MCP; scheduler transitions, retries, acceptance, and archive policy; the all-rejected-at-start run, which keeps its `ERROR: No changes started` line with exit 0; the `--no-default-features` client build errors; push, install, release, owner restart, and other Beads issues.
+conflux-server; TUI terminal classification and the TUI finish hook; lifecycle states for incomplete reports; `/api/v2`, `cflx client`, and MCP; scheduler transitions, retries, stall detection, acceptance, and archive policy; the all-rejected-at-start run, which keeps its `ERROR: No changes started` line with the success log and exit 0 as a stated exception and separate issue candidate; the `--no-default-features` client build errors; push, install, release, deployment, owner restart, and other Beads issues.

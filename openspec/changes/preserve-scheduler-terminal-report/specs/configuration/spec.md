@@ -38,3 +38,4 @@
 - **WHEN** the scheduler reports Completed, Stopped, CompletedWithErrors or BlockedOrStalled
 - **THEN** `{status}` and `OPENSPEC_STATUS` are `completed`, `cancelled`, `completed_with_errors` or `blocked` respectively
 - **AND** a recorded Apply iteration limit keeps `iteration_limit` with its exact count regardless of the report
+- **AND** a run in which every requested change is rejected at start keeps `completed`, because no scheduler report other than Completed is produced for it

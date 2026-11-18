@@ -35,8 +35,11 @@ Linux asagi, default features, `CARGO_TARGET_DIR=/home/tumf/tmp/work/el1a-eviden
 | `cargo test --locked --lib scheduler_terminal_characterization -- --test-threads=1` | 13 passed; 0 failed; 0 ignored; exit 0 |
 | `cargo test --locked --lib parallel_finish_hook -- --test-threads=1` | 6 passed; 0 failed; 0 ignored; exit 0 |
 | `cargo test --locked --features heavy-tests --test run_exit_tests run_fatal_exit -- --nocapture` | 8 passed; 0 failed; 0 ignored; exit 0 |
+| `cargo test --locked --lib -- test_run_parallel_all_rejected_forwards_event_to_callback scheduler_run_report_flags_unfinished_work_only --test-threads=1` | 2 passed; 0 failed; 0 ignored; exit 0 |
+| `cargo check --locked --all-targets --all-features` | exit 0 |
+| `cargo check --locked --no-default-features` | exit 101; five `E0425 cannot find function 'single'` at `src/client/mod.rs:510,515,555,560,565`; no other error |
 
-Logs: `base-terminal.log`, `base-finish.log`, `base-run-exit-heavy.log` under `/home/tumf/tmp/work/el1a-evidence/`. The same eight rows also passed in the `--include-ignored` form the accepted spec names (`base-run-exit.log`); the feature form is used here because the validator flags `--include-ignored` as a broad selector. No binary was run for the three incomplete classes; their current exit 0 is derived from the source and from the 13 rows above.
+Logs: `base-terminal.log`, `base-finish.log`, `base-run-exit-heavy.log`, `base-callback-caller.log`, `base-check-all-features.log`, `base-check-no-default.log` under `/home/tumf/tmp/work/el1a-evidence/`. The last three were executed for the corrected revision, on the same unedited production tree. The same eight rows also passed in the `--include-ignored` form the accepted spec names (`base-run-exit.log`); the feature form is used here because the validator flags `--include-ignored` as a broad selector. No `cflx run` process was executed for any report class, in either revision. The current exit 0 of the incomplete classes, and every base value in the process-row table below, is derived from the source and from the 13 rows above, and is confirmed or refuted by the base probe (task 2) before production code is edited.
 
 ## Layers
 
@@ -44,11 +47,12 @@ Logs: `base-terminal.log`, `base-finish.log`, `base-run-exit-heavy.log` under `/
 | --- | --- | --- |
 | Typed new entry | `ParallelRunService::run_parallel_reporting` | new; `Result<SchedulerRunReport>`; holds the former body of `run_parallel` |
 | Legacy adapter | `ParallelRunService::run_parallel` | same signature; `self.run_parallel_reporting(..).await.map(\|_report\| ())` |
-| Internal mapping | `Orchestrator::run_parallel`, `Orchestrator::run`, `run_parallel_finish_hook` | return `Result<SchedulerRunReport>`; hook takes the report |
+| Internal mapping | `Orchestrator::run_parallel`, `Orchestrator::run`, `run_parallel_finish_hook` | return `Result<SchedulerRunReport>`; the hook becomes `run_parallel_finish_hook(&self, report: SchedulerRunReport)` |
+| Process | run branch of `src/main.rs` | `run_result` and `outcome` (`:1207`, `:1213`) become `Result<Option<SchedulerRunReport>>`; `None` only for a signal seen before dispatch |
 | Pure mapping | `SchedulerRunReport::finish_status`, `SchedulerRunReport::process_exit_code` | new, in `src/parallel/mod.rs` |
 | Public behaviour | stderr line, success log, hook status, process exit | per the matrix below |
 
-The all-rejected early return in the typed entry returns `Completed`, the value the shared body already returns for the same situation (`:672`). Its output and exit 0 are unchanged; see Out of Scope in the proposal.
+The all-rejected early return in the typed entry returns `Completed`, the value the shared body already returns for the same situation (`:672`). Its output and exit 0 are unchanged; see "All rejected at start" in the proposal.
 
 The adapter is the compatibility seam for in-crate callers and for the five accepted service rows. After the change it has test callers only, so it carries `#[cfg_attr(not(test), allow(dead_code))]`.
 
@@ -79,7 +83,7 @@ Rows are evaluated top to bottom; the first that applies decides.
 
 | # | Situation | `Orchestrator::run` | Terminal line on stderr | `on_finish` | Success log | Lifecycle | Exit |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| 1 | Signal before dispatch | not called | none; `Signal stop detected, exiting` log | not run | withheld | unchanged | 0 |
+| 1 | Signal before dispatch | not called; `main.rs` holds `Ok(None)` | none; `Signal stop detected, exiting` log | not run | withheld, and no `Orchestrator finished` log (unchanged) | unchanged | 0 |
 | 2 | Startup, target, or VCS error | `Err(e)` | `Error: e` | not run | withheld | `Blocked` | 1 |
 | 3 | Scheduler `Err` | `Err(e)`, same variant and payload | `Error: e` | not run | withheld | `Blocked` | 1 |
 | 4 | Report `R`, strict hook failure | `Err(HookFailed)` | the line for `R` (rows 6-9), then `Error: ...` | ran, failed | withheld | `Blocked` | 1 |
@@ -97,11 +101,11 @@ Rules that cut across rows:
 - **Lifecycle.** `main.rs` publishes `Blocked` only for `Err`, as today. Rows 7-9 publish nothing new. Whether a blocked run should publish `Blocked` is a separate change.
 - **Exit.** `main.rs` runs the shared cleanup (lifecycle shutdown, API listener shutdown) for every row, then propagates `Err`, or exits with `report.process_exit_code()` when it is not 0. No `Error:` line is printed for rows 8 and 9, which is how a caller tells an incomplete run from a failure when both exit 1.
 - **Signals.** Row 7 is the signal path. Exit 0 is the accepted contract of `run-error-characterization`; the eight `run_fatal_exit` rows are not edited. A stop is not an error and is not reported as one.
-- **All rejected at start.** Typed result `Completed`; the existing `ERROR: No changes started` line, the hook status `completed`, and exit 0 are unchanged.
+- **All rejected at start.** Typed result `Completed`; the existing `ERROR: No changes started` line, the success log, the hook status `completed`, and exit 0 are unchanged. This is the one stated exception to "success only when every eligible change completed"; it is normative in the `cli` spec delta, a separate issue candidate, and not a closure gate of conflux-el1a (proposal, "All rejected at start").
 
 ## Test rows
 
-No new framework. Library rows reuse the `TerminalReportFixture` of the characterization slice. Process rows extend the existing `CharFixture` in `tests/run_exit_tests.rs` with workload variants and an optional `on_finish` hook that appends `$OPENSPEC_STATUS` to a file under the fixture's `rec/` directory, outside the repository.
+No new framework. Library rows reuse the `TerminalReportFixture` of the characterization slice. Process rows extend the existing `CharFixture` in `tests/run_exit_tests.rs` with workload variants and an optional `on_finish` hook that appends the status and the Apply count to a file under the fixture's `rec/` directory, outside the repository.
 
 ### `scheduler_terminal_report` (10 rows, library)
 
@@ -130,23 +134,72 @@ In `src/parallel/mod.rs`:
 
 The five service rows are not edited; they now prove the adapter. The eight orchestrator rows keep their names. The four report rows assert the returned report and the hook line `completed 0`, `cancelled 0`, `completed_with_errors 0`, `blocked 0`. The error, strict, tolerated, and unconfigured rows change only where the success value is now `Completed` instead of `()`.
 
-### `run_terminal_report` (5 rows, compiled binary, gated by `heavy-tests` like `run_fatal_exit`)
+### `parallel_finish_hook` (6 rows, assertions unchanged)
 
-Each row uses a disposable repository, an empty HOME, `apply.sh` as the only executable command, `archive_command`/`analyze_command`/`resolve_command` set to `false`, acceptance disabled, LLM analysis off, and a bounded wait. Each asserts the exit status, the stderr line, the absence of `Orchestrator completed successfully` in stdout and stderr where it is withheld, the recorded hook status, released endpoints and lock, and `process_stopping` as the last lifecycle event.
+Two rows live in `src/orchestrator.rs` and four in `src/tui/orchestrator.rs`. The four TUI rows call `run_tui_parallel_finish_hook`, which this change does not touch. The two orchestrator rows call `run_parallel_finish_hook()` with no argument and stop compiling once the hook takes the report. Exactly these two call expressions are edited:
 
-| Row | Workload | Positive proof of the class | Exit | Hook status |
-| --- | --- | --- | --- | --- |
-| `run_terminal_report_completed_exit_zero` | no active change, `run --all` | success log present; no terminal line | 0 | hook not run (no scheduler) |
-| `run_terminal_report_completed_with_errors_exit_one` | one committed change, apply exits 1 | scheduler line `Processing completed with errors;` | 1 | `completed_with_errors` or `iteration_limit` as observed and recorded |
-| `run_terminal_report_blocked_exit_one` | two committed changes, the second depends on the first, apply exits 1 | scheduler line `Processing stopped with blocked work remaining;` | 1 | `blocked` or `iteration_limit` as observed and recorded |
-| `run_terminal_report_stopped_exit_zero` | managed long-lived apply, SIGTERM after the started barrier | terminal line `status=cancelled`; no `Error:` line | 0 | `cancelled` |
-| `run_terminal_report_strict_hook_failure_exit_one` | as the with-errors row, hook exits 1 with `continue_on_failure: false` | terminal line present and an `Error:` line | 1 | hook ran once |
+| Row | Line | New call | Unchanged assertion |
+| --- | --- | --- | --- |
+| `a_recorded_iteration_limit_reports_status_and_exact_count_once` | `src/orchestrator.rs:924` | `.run_parallel_finish_hook(SchedulerRunReport::CompletedWithErrors)` | `vec!["iteration_limit 7"]` |
+| `a_run_without_an_iteration_limit_reports_completed` | `src/orchestrator.rs:948` | `.run_parallel_finish_hook(SchedulerRunReport::Completed)` | `vec!["completed 0"]` |
+
+`CompletedWithErrors` at `:924` is the class a ceiling-refused change leads to (`src/parallel/dispatch.rs:2574-2602` returns a failed workspace result), so the unedited assertion now also proves that a recorded limit outranks an incomplete report. Nothing else in the module changes: no assertion, helper, name, or attribute. `git diff` of the module must show two changed lines plus, if needed, one `use`.
+
+### `run_terminal_report` (6 rows, compiled binary, gated by `heavy-tests` like `run_fatal_exit`)
+
+Every row uses a disposable repository under a private temporary parent, an empty HOME and XDG tree, a cleared environment, shell scripts as the only executable commands, LLM analysis off, a bounded wait, and stdout/stderr redirected to files. No row starts a TUI, a persistent owner, or anything outside its temporary directory. A row that sets `on_finish` uses the command `echo "$OPENSPEC_STATUS $OPENSPEC_APPLY_COUNT" >> <rec>/on-finish.log`, the form the library rows record.
+
+Fixture workloads, added to `CharFixture` as `CharApply` variants and config options:
+
+| Workload | Commands | Pinned configuration |
+| --- | --- | --- |
+| none | existing `Marker` fixture, no committed change | existing |
+| succeed | `apply.sh`: marks every task `- [x]` in the workspace `tasks.md` and runs `git add -A`. `acceptance.sh`: prints `{"acceptance":"pass","findings":[]}`. `archive.sh`: `git mv openspec/changes/<id> openspec/changes/archive/<UTC date>-<id>`. `resolve.sh`: in the repository root, `git merge --no-ff --no-commit <id>` then `git commit -m "Merge change: <id>"` when the branch exists and is unmerged, otherwise no action; exits non-zero on a conflict | `max_iterations: 50`, default stall detection |
+| fail | `apply.sh`: appends to the `apply-ran` marker and exits 1 without touching the repository; archive, analyze, resolve are `false`; acceptance empty | `stall_detection: { enabled: true, threshold: 1 }`, `max_iterations: 50`, and `--max-iterations 50` on the command line |
+| managed | existing `ManagedWorkload` | existing |
+
+The `succeed` contracts are the ones the accepted `conflux-4v92` caller probe learned from a live owner (its `README.md`, "Command contracts learned from the owner": a completing apply must leave nothing unstaged; resolve performs the delegated `--no-ff` merge with subject `Merge change: <id>`). Only those four small command bodies inform this fixture; the probe's driver, Herdr launch, journal, and client journey are not copied.
+
+Both `max_iterations` forms are pinned because, in the source at the base, the Apply ceiling of the parallel path is read from the configuration (`src/execution/apply.rs:2213`, `Config::get_max_iterations`), while the `--max-iterations` flag reaches only `OrchestratorState` (`src/orchestrator.rs:136-145`). Pinning both to the same value keeps the row independent of which one governs.
+
+Rows, in order. "Base" is what the row asserts in task 2 against the binary built from unedited production source; "After" is what the same row asserts once the implementation is in place. Hook values are the complete content of `on-finish.log`.
+
+| # | Row | Workload and invocation | Class proof (both phases) | Base: exit, success log, terminal line, hook | After: exit, success log, terminal line, hook |
+| --- | --- | --- | --- | --- | --- |
+| 1 | `run_terminal_report_no_target_exit_zero` | none; `run --all`; `on_finish` set | `apply-ran` absent; hook log absent | 0; present; none; hook not run | identical to base |
+| 2 | `run_terminal_report_completed_exit_zero` | succeed; one committed change; `run --all` | the change directory exists only under `openspec/changes/archive/`; `HEAD` of the base branch is `Merge change: <id>`; neither scheduler warning line is printed | 0; present; none; `completed 0` | identical to base; no `Error:` line |
+| 3 | `run_terminal_report_completed_with_errors_exit_one` | fail; one committed change | `Processing completed with errors;` naming the change | 0; present; none; `completed 0` | **1**; absent; `Run finished without completing: status=completed_with_errors`; `completed_with_errors 0`; `Orchestrator finished: status=completed_with_errors` logged; no `Error:` line |
+| 4 | `run_terminal_report_blocked_exit_one` | fail; two committed changes, the second declaring the first in its proposal `dependencies` | `Processing stopped with blocked work remaining;` naming the second change | 0; present; none; `completed 0` | **1**; absent; `Run finished without completing: status=blocked`; `blocked 0`; no `Error:` line |
+| 5 | `run_terminal_report_stopped_exit_zero` | managed; SIGTERM after the `started` barrier | managed leader and child PIDs gone; no `Blocked` lifecycle event | 0; present; none; `completed 0` | 0; absent; `Run finished without completing: status=cancelled`; `cancelled 0`; no `Error:` line |
+| 6 | `run_terminal_report_strict_hook_failure_exit_one` | as row 3, with the hook command followed by `exit 1` and `continue_on_failure: false` | `Processing completed with errors;` | 1; absent; none; `completed 0`; an `Error:` line | 1; absent; the row 3 terminal line **before** an `Error:` line; `completed_with_errors 0` |
+
+In both phases every row also asserts: the hook log has exactly the stated lines (one invocation, or none for row 1); owned endpoints are released and the repository lock can be reacquired, using the helpers the `run_fatal_exit` rows use; the lifecycle adapter reached EOF with `process_stopping` as its last event; and the process ended within the bounded wait. "Absent" for the success log means absent from both stdout and stderr. Rows 3, 4, and 6 do not assert how many times `apply.sh` ran, only that it ran, because the command queue may retry a fast failure.
+
+Row 1 is a control for the path that never reaches the scheduler. It does not stand in for row 2: row 2 is the only row in which the real scheduler returns `Completed`, and it is change-blocking.
+
+#### Why these base values, and what happens if they are wrong
+
+The base column was derived by reading the source at `c44c00090`; **it was not executed**. The chain for the `fail` workload:
+
+1. `apply.sh` exits 1 with no repository change: an ordinary command failure (`src/execution/apply.rs:2797-2820`), which does not end the loop by itself.
+2. The empty WIP snapshot is registered with the stall detector (`:3081-3086`); with threshold 1 the first registration reaches it (`src/stall.rs:39-56`), no diagnosis command is configured, and the loop returns `AgentCommand("Stall detected ...")` (`:3158-3161`). One dispatch was reserved against a ceiling of 50, so no iteration limit is recorded.
+3. The parallel dispatcher turns any Apply error other than the ceiling into a failed workspace result (`src/parallel/dispatch.rs:2574-2611`) without calling `record_apply_iteration_limit`.
+4. With one failed change and nothing queued the scheduler reports `CompletedWithErrors` and prints its warning (`src/parallel/orchestration.rs:1154-1166`); with a dependent change still queued it reports `BlockedOrStalled` (`:1125-1147`; `src/parallel/tests/failed_dependency.rs:948` asserts that class at library level).
+5. With no limit recorded, `parallel_finish_report()` yields `("completed", 0)` (`src/orchestration/state.rs:1066-1071`), so the old hook line is `completed 0`, and the old process logs success and exits 0 (`src/main.rs:1272`, `:1288`).
+
+After the implementation the same absence of a limit makes the hook status `finish_status()`, which gives the after column. For row 2 the base value rests on the 4v92 probe having reached archive and merge with the same command contracts under a live owner, not on a `cflx run` execution. For row 6 the base exit 1 follows from `self.run_parallel_finish_hook().await?` (`src/orchestrator.rs:828`).
+
+Steps 2 and 4, and row 2, are the parts most likely to differ in a real run. The base probe exists to settle them **before** production code is edited:
+
+- Task 2 adds the fixture workloads and the six rows in base form, with `git diff --quiet c44c00090 -- src docs` exiting 0, and runs them on the old binary. Expected: 6 passed.
+- If a row fails, the task records the captured stdout, stderr, exit status, and hook log as an Implementation Blocker and stops. It does not change a base or after value to the observed one, does not change stall, retry, or scheduler code, and does not relabel a row. The proposal then returns to review with the transcript.
+- Task 7 changes only the outcome assertions of rows 3-6 from the base column to the after column. Rows 1 and 2, every class proof, and every release assertion stay as written in task 2.
 
 Limits, stated so the rows are not read as more than they are:
 
-- The with-errors and blocked workloads are expected to produce their class on the real scheduler (`src/parallel/tests/failed_dependency.rs:948` asserts `BlockedOrStalled` for a failed dependency at library level). This was not run through the binary for this draft. If a workload produces a different class, Apply reports the observed output and stops; it does not adjust the scheduler or relabel the row.
-- Where a row's hook status depends on whether the Apply ceiling is reached, the row fixes `--max-iterations` so the outcome is deterministic and asserts the one value it observes; the choice is recorded in the task notes.
-- `Completed` through the real scheduler needs a successful apply and archive, which no non-AI fixture here provides. The binary control is the no-target path; the scheduler `Completed` class is covered at fixture level only.
+- The binary measures the hook tokens `completed`, `completed_with_errors`, `blocked`, and `cancelled`. `iteration_limit` outranking an incomplete report is measured at library level only (typed row 7 and the six finish-hook rows); no process row records a limit.
+- The `fail` workload reaches its class through stall detection with a threshold of 1. A change that fails through the Apply ceiling, an archive failure, or an acceptance failure is not measured through the binary.
+- All six rows are disposable-fixture evidence on Linux with default features plus `heavy-tests`. They are not a deployed owner, a real agent, or a TUI/API/MCP journey.
 
 ## Rejected alternatives
 
