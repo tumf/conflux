@@ -8,7 +8,7 @@ use crate::orchestration::target_resolution::{
     TargetResolutionOptions,
 };
 use crate::orchestration::LogOutputHandler;
-use crate::parallel::PostArchiveAction;
+use crate::parallel::{PostArchiveAction, SchedulerRunReport};
 use crate::parallel_run_service::ParallelRunService;
 use crate::tui::log_deduplicator;
 use crate::vcs::git::commands as git_commands;
@@ -387,11 +387,14 @@ impl Orchestrator {
     ///
     /// There is one execution path: every selected change — including a single
     /// explicit target — is dispatched to the cumulative worktree scheduler.
+    ///
+    /// Returns the scheduler's terminal report. A dry run and a run with no
+    /// dispatchable target never reach the scheduler and report `Completed`.
     pub async fn run(
         &mut self,
         cancel_token: tokio_util::sync::CancellationToken,
         graceful_stop_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-    ) -> Result<()> {
+    ) -> Result<SchedulerRunReport> {
         info!("Starting orchestration loop");
 
         // Capture initial snapshot of change IDs at run start.
@@ -409,7 +412,8 @@ impl Orchestrator {
             // network fetch and no workspace mutation or cleanup.
             return self
                 .run_parallel_dry_run(&targets.dispatch_changes(), targets.resolution())
-                .await;
+                .await
+                .map(|()| SchedulerRunReport::Completed);
         }
 
         self.run_parallel(targets, cancel_token, graceful_stop_flag)
@@ -488,10 +492,18 @@ impl Orchestrator {
     /// workspace task as a typed observation, so the hook receives
     /// `iteration_limit` together with that change's exact cumulative dispatch
     /// count instead of a status the hook would have to infer from log text.
-    async fn run_parallel_finish_hook(&self) -> Result<()> {
+    ///
+    /// Without a recorded iteration limit the status is the scheduler report's
+    /// own class token (`completed`, `cancelled`, `completed_with_errors`, or
+    /// `blocked`) with count 0; a recorded limit outranks every report.
+    async fn run_parallel_finish_hook(&self, report: SchedulerRunReport) -> Result<()> {
         let state = self.shared_state.read().await;
         let iteration_limit = state.apply_iteration_limits().first().cloned();
-        let (finish_status, finish_apply_count) = state.parallel_finish_report();
+        let (finish_status, finish_apply_count) = if iteration_limit.is_some() {
+            state.parallel_finish_report()
+        } else {
+            (report.finish_status(), 0)
+        };
         let processed = state.changes_processed();
         let total = state.total_changes();
         drop(state);
@@ -519,7 +531,7 @@ impl Orchestrator {
         targets: ParallelTargets,
         cancel_token: tokio_util::sync::CancellationToken,
         graceful_stop_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-    ) -> Result<()> {
+    ) -> Result<SchedulerRunReport> {
         info!("Running parallel execution mode");
 
         let changes = targets.dispatch_changes();
@@ -540,7 +552,7 @@ impl Orchestrator {
                         );
                     }
                 }
-                return Ok(());
+                return Ok(SchedulerRunReport::Completed);
             }
             info!(
                 "No dispatchable changes at start; continuing so upstream integration can \
@@ -628,7 +640,7 @@ impl Orchestrator {
 
         // Run with a simple logging event handler for CLI mode
         let result = service
-            .run_parallel(changes.to_vec(), Some(cancel_token), move |event| {
+            .run_parallel_reporting(changes.to_vec(), Some(cancel_token), move |event| {
                 // Log events for CLI mode (no TUI)
                 use crate::parallel::ParallelEvent;
                 #[cfg(feature = "web-monitoring")]
@@ -823,9 +835,18 @@ impl Orchestrator {
             }
         }
 
-        result?;
+        let report = result?;
 
-        self.run_parallel_finish_hook().await?;
+        // Written before `on_finish` so a strict hook failure cannot erase it.
+        // The scheduler's own warning line for an incomplete run precedes it.
+        if report != SchedulerRunReport::Completed {
+            eprintln!(
+                "Run finished without completing: status={}",
+                report.finish_status()
+            );
+        }
+
+        self.run_parallel_finish_hook(report).await?;
 
         // Report clearly when all requested changes were rejected before any work started.
         let n_rejected = rejected_count.load(std::sync::atomic::Ordering::SeqCst);
@@ -838,7 +859,7 @@ impl Orchestrator {
             );
         }
 
-        Ok(())
+        Ok(report)
     }
 }
 
@@ -921,7 +942,7 @@ mod tests {
             }
 
             orchestrator
-                .run_parallel_finish_hook()
+                .run_parallel_finish_hook(SchedulerRunReport::CompletedWithErrors)
                 .await
                 .expect("the finish hook must run");
 
@@ -945,7 +966,7 @@ mod tests {
             }
 
             orchestrator
-                .run_parallel_finish_hook()
+                .run_parallel_finish_hook(SchedulerRunReport::Completed)
                 .await
                 .expect("the finish hook must run");
 

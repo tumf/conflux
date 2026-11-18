@@ -123,6 +123,31 @@ impl SchedulerRunReport {
     pub fn is_incomplete(self) -> bool {
         matches!(self, Self::CompletedWithErrors | Self::BlockedOrStalled)
     }
+
+    /// The `on_finish` status token a finite CLI run reports for this class.
+    ///
+    /// A recorded iteration limit still outranks this token at the hook
+    /// boundary; this is the token used when no limit was recorded.
+    pub fn finish_status(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Stopped => "cancelled",
+            Self::CompletedWithErrors => "completed_with_errors",
+            Self::BlockedOrStalled => "blocked",
+        }
+    }
+
+    /// The process exit status a finite CLI run uses for this class.
+    ///
+    /// Incomplete runs exit 1 without an `Error:` line; a stop is not an error
+    /// and exits 0, as does a completed run.
+    pub fn process_exit_code(self) -> i32 {
+        if self.is_incomplete() {
+            1
+        } else {
+            0
+        }
+    }
 }
 
 /// Terminal action after a change has been archived.
@@ -435,3 +460,27 @@ pub struct ParallelExecutor {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod terminal_report_mapping_tests {
+    use super::SchedulerRunReport;
+
+    #[test]
+    fn scheduler_terminal_report_status_and_exit_mapping() {
+        let rows = [
+            (SchedulerRunReport::Completed, "completed", 0),
+            (SchedulerRunReport::Stopped, "cancelled", 0),
+            (
+                SchedulerRunReport::CompletedWithErrors,
+                "completed_with_errors",
+                1,
+            ),
+            (SchedulerRunReport::BlockedOrStalled, "blocked", 1),
+        ];
+        for (report, status, exit) in rows {
+            assert_eq!(report.finish_status(), status, "{report:?}");
+            assert_eq!(report.process_exit_code(), exit, "{report:?}");
+            assert_eq!(report.process_exit_code() != 0, report.is_incomplete());
+        }
+    }
+}

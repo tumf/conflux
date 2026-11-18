@@ -3035,6 +3035,34 @@ enum CharApply {
     /// A managed, long-lived workload: records its own PID, a background
     /// child's PID, and a `started` barrier, then waits for both.
     ManagedWorkload,
+    /// A finite non-AI workload that completes: marks every task done and
+    /// stages everything; acceptance passes, archive moves the change, and
+    /// resolve performs the delegated `--no-ff` merge.
+    Succeed,
+    /// A finite non-AI workload whose change fails: apply, acceptance, and
+    /// archive complete as in `Succeed`, then the delegated resolve leaves a
+    /// `resolve-ran` marker and exits 1 without merging, so the change ends
+    /// in a change-local base-lane failure.
+    Fail,
+}
+
+/// The optional recording `on_finish` hook of a fixture.
+#[cfg(all(unix, feature = "web-monitoring"))]
+#[derive(Clone, Copy)]
+enum CharFinishHook {
+    /// Appends `$OPENSPEC_STATUS $OPENSPEC_APPLY_COUNT` to `rec/on-finish.log`.
+    Record,
+    /// Records the same line, then exits 1 with `continue_on_failure: false`.
+    RecordThenFailStrict,
+}
+
+/// Additive fixture options; the default reproduces the original fixture.
+#[cfg(all(unix, feature = "web-monitoring"))]
+#[derive(Default)]
+struct CharOptions {
+    /// Committed changes as `(id, dependencies)`, in commit order.
+    changes: Vec<(&'static str, Vec<&'static str>)>,
+    on_finish: Option<CharFinishHook>,
 }
 
 /// One disposable fixture.
@@ -3063,6 +3091,10 @@ fn write_executable(path: &Path, content: &str) {
 #[cfg(all(unix, feature = "web-monitoring"))]
 impl CharFixture {
     fn new(apply: CharApply) -> Self {
+        Self::with_options(apply, CharOptions::default())
+    }
+
+    fn with_options(apply: CharApply, options: CharOptions) -> Self {
         let root = tempfile::tempdir().expect("fixture root");
         let repo = root.path().join("repo");
         let home = root.path().join("home");
@@ -3074,6 +3106,21 @@ impl CharFixture {
         init_git_repo(&repo);
         if matches!(apply, CharApply::ManagedWorkload) {
             add_change(&repo, CHAR_MANAGED_TARGET);
+            git(&repo, &["add", "openspec"]);
+        }
+        for (id, dependencies) in &options.changes {
+            add_change(&repo, id);
+            if !dependencies.is_empty() {
+                let list: String = dependencies
+                    .iter()
+                    .map(|dependency| format!("  - {dependency}\n"))
+                    .collect();
+                fs::write(
+                    repo.join("openspec/changes").join(id).join("proposal.md"),
+                    format!("---\ndependencies:\n{list}---\n# {id}\n"),
+                )
+                .unwrap();
+            }
             git(&repo, &["add", "openspec"]);
         }
         git(
@@ -3106,6 +3153,10 @@ impl CharFixture {
                 child = rec.join("child-pids").display(),
                 started = rec.join("started").display(),
             ),
+            CharApply::Succeed | CharApply::Fail => format!(
+                "#!/bin/sh\nset -e\necho ran >> '{marker}'\nsed -i 's/^- \\[ \\]/- [x]/' \"openspec/changes/$1/tasks.md\"\ngit add -A\n",
+                marker = rec.join("apply-ran").display(),
+            ),
         };
         write_executable(&apply_script, &apply_body);
 
@@ -3126,6 +3177,20 @@ impl CharFixture {
             .to_string(),
         )
         .unwrap();
+
+        // Additive overrides for the `run_terminal_report` rows. The original
+        // workloads with default options produce no override, so the file
+        // written above is what they run with.
+        let overrides = char_config_overrides(&apply, &options, root.path(), &rec);
+        if !overrides.is_empty() {
+            let mut value: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(&config).unwrap()).unwrap();
+            let object = value.as_object_mut().expect("config object");
+            for (key, entry) in overrides {
+                object.insert(key, entry);
+            }
+            fs::write(&config, value.to_string()).unwrap();
+        }
 
         Self {
             _root: root,
@@ -3752,4 +3817,541 @@ fn run_fatal_exit_signal_sigint_non_web() {
 #[cfg_attr(not(feature = "heavy-tests"), ignore)]
 fn run_fatal_exit_signal_sigint_web() {
     signal_during_managed_work(true, libc::SIGINT);
+}
+
+// --- run_terminal_report: scheduler terminal report through `cflx run` ------
+//
+// Six process rows drive the compiled binary through each scheduler report
+// class with finite non-AI shell workloads. Every row proves its class from
+// the run's own output and repository state, asserts the release of owned
+// resources with the helpers of the `run_fatal_exit` rows, and pins the exit
+// status, the success log, the terminal line, and the complete `on_finish`
+// recording. The outcome values were first committed as the base column of
+// the change's design (what the unedited production source did); rows 3-6 now
+// assert its after column.
+
+/// The change the `succeed` workload completes.
+#[cfg(all(unix, feature = "web-monitoring"))]
+const CHAR_SUCCEED_TARGET: &str = "char-succeed-work";
+
+/// The change the `fail` workload fails.
+#[cfg(all(unix, feature = "web-monitoring"))]
+const CHAR_FAIL_TARGET: &str = "char-fail-first";
+
+/// A change that declares `CHAR_FAIL_TARGET` as its dependency.
+#[cfg(all(unix, feature = "web-monitoring"))]
+const CHAR_DEPENDENT_TARGET: &str = "char-fail-second";
+
+/// The success log `main.rs` writes for a run it treats as successful.
+#[cfg(all(unix, feature = "web-monitoring"))]
+const CHAR_SUCCESS_LOG: &str = "Orchestrator completed successfully";
+
+/// The prefix of the terminal line for a run that did not complete.
+#[cfg(all(unix, feature = "web-monitoring"))]
+const CHAR_TERMINAL_LINE: &str = "Run finished without completing";
+
+#[cfg(all(unix, feature = "web-monitoring"))]
+const CHAR_WARN_ERRORS: &str = "Processing completed with errors;";
+
+#[cfg(all(unix, feature = "web-monitoring"))]
+const CHAR_WARN_BLOCKED: &str = "Processing stopped with blocked work remaining;";
+
+/// Configuration entries a workload or an option adds to the base fixture.
+#[cfg(all(unix, feature = "web-monitoring"))]
+fn char_config_overrides(
+    apply: &CharApply,
+    options: &CharOptions,
+    root: &Path,
+    rec: &Path,
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut overrides = serde_json::Map::new();
+    match apply {
+        CharApply::Marker | CharApply::ManagedWorkload => {}
+        CharApply::Succeed | CharApply::Fail => {
+            let target = options
+                .changes
+                .first()
+                .map(|(id, _)| *id)
+                .expect("the workload needs a committed change");
+            let acceptance = root.join("acceptance.sh");
+            write_executable(
+                &acceptance,
+                "#!/bin/sh\necho '{\"acceptance\":\"pass\",\"findings\":[]}'\n",
+            );
+            let archive = root.join("archive.sh");
+            write_executable(
+                &archive,
+                "#!/bin/sh\nset -e\nmkdir -p openspec/changes/archive\ngit mv \"openspec/changes/$1\" \"openspec/changes/archive/$(date -u +%F)-$1\"\n",
+            );
+            let resolve = root.join("resolve.sh");
+            if matches!(apply, CharApply::Succeed) {
+                write_executable(
+                    &resolve,
+                    "#!/bin/sh\nif git rev-parse -q --verify \"refs/heads/$1\" >/dev/null && ! git merge-base --is-ancestor \"$1\" HEAD; then\n  git merge --no-ff --no-commit \"$1\" || { git merge --abort; exit 96; }\n  git commit -q -m \"Merge change: $1\"\nfi\n",
+                );
+                overrides.insert("max_iterations".into(), 50.into());
+            } else {
+                write_executable(
+                    &resolve,
+                    &format!(
+                        "#!/bin/sh\necho ran >> '{}'\nexit 1\n",
+                        rec.join("resolve-ran").display()
+                    ),
+                );
+                overrides.insert(
+                    "stall_detection".into(),
+                    serde_json::json!({ "enabled": true, "threshold": 1 }),
+                );
+                overrides.insert("max_iterations".into(), 50.into());
+            }
+            let apply_script = root.join("apply.sh");
+            overrides.insert(
+                "apply_command".into(),
+                format!("'{}' {{change_id}}", apply_script.display()).into(),
+            );
+            overrides.insert(
+                "acceptance_command".into(),
+                format!("'{}' {{change_id}}", acceptance.display()).into(),
+            );
+            overrides.insert(
+                "archive_command".into(),
+                format!("'{}' {{change_id}}", archive.display()).into(),
+            );
+            overrides.insert(
+                "resolve_command".into(),
+                format!("'{}' {target}", resolve.display()).into(),
+            );
+        }
+    }
+    if let Some(hook) = options.on_finish {
+        let log = rec.join("on-finish.log");
+        let (tail, continue_on_failure) = match hook {
+            CharFinishHook::Record => ("", true),
+            CharFinishHook::RecordThenFailStrict => ("; exit 1", false),
+        };
+        overrides.insert(
+            "hooks".into(),
+            serde_json::json!({
+                "on_finish": {
+                    "command": format!(
+                        "sh -c 'echo \"$OPENSPEC_STATUS $OPENSPEC_APPLY_COUNT\" >> {}{tail}'",
+                        log.display()
+                    ),
+                    "continue_on_failure": continue_on_failure,
+                }
+            }),
+        );
+    }
+    overrides
+}
+
+/// Copies a row's external recording to a persistent evidence directory.
+///
+/// Active only when `CFLX_CHAR_EVIDENCE_DIR` names a directory in the test
+/// process's own environment (it is never passed to `cflx`). The copy happens
+/// on drop, so a failing row leaves its stdout, stderr, hook log, lifecycle
+/// recording, and exit status behind as well.
+#[cfg(all(unix, feature = "web-monitoring"))]
+struct CharEvidence {
+    row: &'static str,
+    rec: std::path::PathBuf,
+    repo: std::path::PathBuf,
+}
+
+#[cfg(all(unix, feature = "web-monitoring"))]
+impl CharEvidence {
+    fn new(row: &'static str, fixture: &CharFixture) -> Self {
+        Self {
+            row,
+            rec: fixture.rec.clone(),
+            repo: fixture.repo.clone(),
+        }
+    }
+
+    fn note_exit(&self, status: &std::process::ExitStatus) {
+        let _ = fs::write(self.rec.join("exit-status"), format!("{status:?}\n"));
+    }
+}
+
+#[cfg(all(unix, feature = "web-monitoring"))]
+impl Drop for CharEvidence {
+    fn drop(&mut self) {
+        let Some(base) = std::env::var_os("CFLX_CHAR_EVIDENCE_DIR") else {
+            return;
+        };
+        let target = Path::new(&base).join(self.row);
+        if fs::create_dir_all(&target).is_err() {
+            return;
+        }
+        if let Ok(entries) = fs::read_dir(&self.rec) {
+            for entry in entries.flatten() {
+                if entry.path().is_file() {
+                    let _ = fs::copy(entry.path(), target.join(entry.file_name()));
+                }
+            }
+        }
+        let verdict = if std::thread::panicking() {
+            "failed"
+        } else {
+            "passed"
+        };
+        let _ = fs::write(target.join("row-result"), format!("{verdict}\n"));
+        if let Ok(output) = Command::new("git")
+            .args(["log", "--all", "--oneline", "--graph", "-n", "20"])
+            .current_dir(&self.repo)
+            .output()
+        {
+            let _ = fs::write(target.join("git-log"), output.stdout);
+        }
+    }
+}
+
+/// Stdout and stderr of the run, joined: "absent" means absent from both.
+#[cfg(all(unix, feature = "web-monitoring"))]
+fn char_output(fixture: &CharFixture) -> String {
+    format!("{}\n{}", fixture.stdout(), fixture.stderr())
+}
+
+/// Release assertions shared by every row, in both phases: owned endpoints
+/// released and the lock reacquirable, adapter EOF, and `process_stopping` as
+/// the last lifecycle event of this process.
+#[cfg(all(unix, feature = "web-monitoring"))]
+fn assert_terminal_report_release(fixture: &CharFixture, pid: u32) {
+    assert_owned_resources_released(fixture, false);
+    assert!(
+        fixture.rec.join("adapter-eof").exists(),
+        "the lifecycle adapter reached EOF"
+    );
+    let events = fixture.events();
+    assert_eq!(
+        events.first().map(|event| event["kind"].clone()),
+        Some(serde_json::json!("process_started")),
+        "{events:?}"
+    );
+    assert_eq!(
+        events.last().map(|event| event["kind"].clone()),
+        Some(serde_json::json!("process_stopping")),
+        "{events:?}"
+    );
+    for (index, event) in events.iter().enumerate() {
+        assert_eq!(event["mode"], "run", "{event}");
+        assert_eq!(event["pid"], pid, "{event}");
+        assert_eq!(event["sequence"], index as u64 + 1, "{event}");
+    }
+}
+
+/// Outcome assertions of one row: exit status, success log, terminal line,
+/// and the complete content of the `on_finish` recording.
+#[cfg(all(unix, feature = "web-monitoring"))]
+fn assert_terminal_report_outcome(
+    fixture: &CharFixture,
+    status: std::process::ExitStatus,
+    exit: i32,
+    success_log: bool,
+    terminal_line: Option<&str>,
+    hook: &[&str],
+) {
+    let output = char_output(fixture);
+    assert_eq!(status.code(), Some(exit), "exit status; output={output}");
+    assert_eq!(
+        output.contains(CHAR_SUCCESS_LOG),
+        success_log,
+        "success log presence; output={output}"
+    );
+    match terminal_line {
+        Some(line) => assert!(output.contains(line), "terminal line; output={output}"),
+        None => assert!(
+            !output.contains(CHAR_TERMINAL_LINE),
+            "no terminal line; output={output}"
+        ),
+    }
+    assert_eq!(
+        fixture.record_lines("on-finish.log"),
+        hook,
+        "complete on_finish recording; output={output}"
+    );
+}
+
+/// The line of the run's output that carries `marker`, which must name `id`.
+#[cfg(all(unix, feature = "web-monitoring"))]
+fn assert_warning_names(fixture: &CharFixture, marker: &str, id: &str) {
+    let output = char_output(fixture);
+    assert!(
+        output
+            .lines()
+            .any(|line| line.contains(marker) && line.contains(id)),
+        "expected `{marker}` naming `{id}`; output={output}"
+    );
+}
+
+/// The `fail` workload with one committed change, or two when `dependent`.
+#[cfg(all(unix, feature = "web-monitoring"))]
+fn char_fail_fixture(dependent: bool, on_finish: CharFinishHook) -> CharFixture {
+    let mut changes = vec![(CHAR_FAIL_TARGET, Vec::new())];
+    if dependent {
+        changes.push((CHAR_DEPENDENT_TARGET, vec![CHAR_FAIL_TARGET]));
+    }
+    CharFixture::with_options(
+        CharApply::Fail,
+        CharOptions {
+            changes,
+            on_finish: Some(on_finish),
+        },
+    )
+}
+
+/// Row 1: the no-target control. The run never reaches the scheduler or the
+/// hook, logs success, and exits 0.
+#[test]
+#[cfg(all(unix, feature = "web-monitoring"))]
+#[cfg_attr(not(feature = "heavy-tests"), ignore)]
+fn run_terminal_report_no_target_exit_zero() {
+    let fixture = CharFixture::with_options(
+        CharApply::Marker,
+        CharOptions {
+            changes: Vec::new(),
+            on_finish: Some(CharFinishHook::Record),
+        },
+    );
+    let evidence = CharEvidence::new("run_terminal_report_no_target_exit_zero", &fixture);
+    let mut child = fixture.spawn_run(&["--all"], false, false);
+    let pid = child.pid();
+    let status = child.reap();
+    evidence.note_exit(&status);
+
+    // Class proof: nothing was dispatched and the hook never ran.
+    assert!(!fixture.rec.join("apply-ran").exists(), "nothing to apply");
+    assert!(
+        !fixture.rec.join("on-finish.log").exists(),
+        "the hook must not run without a target"
+    );
+
+    assert_terminal_report_release(&fixture, pid);
+    assert_terminal_report_outcome(&fixture, status, 0, true, None, &[]);
+}
+
+/// Row 2: the real scheduler returns `Completed` for one change that applies,
+/// passes acceptance, archives, and merges.
+#[test]
+#[cfg(all(unix, feature = "web-monitoring"))]
+#[cfg_attr(not(feature = "heavy-tests"), ignore)]
+fn run_terminal_report_completed_exit_zero() {
+    let fixture = CharFixture::with_options(
+        CharApply::Succeed,
+        CharOptions {
+            changes: vec![(CHAR_SUCCEED_TARGET, Vec::new())],
+            on_finish: Some(CharFinishHook::Record),
+        },
+    );
+    let evidence = CharEvidence::new("run_terminal_report_completed_exit_zero", &fixture);
+    let mut child = fixture.spawn_run(&["--all"], false, false);
+    let pid = child.pid();
+    let status = child.reap();
+    evidence.note_exit(&status);
+    let output = char_output(&fixture);
+
+    // Class proof: archived, merged into the base branch, and no warning.
+    let changes = fixture.repo.join("openspec/changes");
+    assert!(
+        !changes.join(CHAR_SUCCEED_TARGET).exists(),
+        "the active change directory must be gone; output={output}"
+    );
+    let archived: Vec<String> = fs::read_dir(changes.join("archive"))
+        .unwrap_or_else(|error| panic!("no archive directory: {error}; output={output}"))
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(archived.len(), 1, "one archived change: {archived:?}");
+    assert!(
+        archived[0].ends_with(&format!("-{CHAR_SUCCEED_TARGET}")),
+        "archived under a dated name: {archived:?}"
+    );
+    let head = Command::new("git")
+        .args(["log", "-1", "--format=%s"])
+        .current_dir(&fixture.repo)
+        .output()
+        .expect("git log");
+    assert_eq!(
+        String::from_utf8_lossy(&head.stdout).trim(),
+        format!("Merge change: {CHAR_SUCCEED_TARGET}"),
+        "HEAD of the base branch is the merge; output={output}"
+    );
+    assert!(!output.contains(CHAR_WARN_ERRORS), "output={output}");
+    assert!(!output.contains(CHAR_WARN_BLOCKED), "output={output}");
+
+    assert_terminal_report_release(&fixture, pid);
+    assert_terminal_report_outcome(&fixture, status, 0, true, None, &["completed 0"]);
+}
+
+/// Row 3: one failed change and nothing queued: `CompletedWithErrors`.
+#[test]
+#[cfg(all(unix, feature = "web-monitoring"))]
+#[cfg_attr(not(feature = "heavy-tests"), ignore)]
+fn run_terminal_report_completed_with_errors_exit_one() {
+    let fixture = char_fail_fixture(false, CharFinishHook::Record);
+    let evidence = CharEvidence::new(
+        "run_terminal_report_completed_with_errors_exit_one",
+        &fixture,
+    );
+    let mut child = fixture.spawn_run(&["--all", "--max-iterations", "50"], false, false);
+    let pid = child.pid();
+    let status = child.reap();
+    evidence.note_exit(&status);
+
+    // Class proof: the scheduler's own completed-with-errors warning.
+    assert!(fixture.rec.join("apply-ran").exists(), "apply ran");
+    assert_warning_names(&fixture, CHAR_WARN_ERRORS, CHAR_FAIL_TARGET);
+
+    assert_terminal_report_release(&fixture, pid);
+    assert_terminal_report_outcome(
+        &fixture,
+        status,
+        1,
+        false,
+        Some("Run finished without completing: status=completed_with_errors"),
+        &["completed_with_errors 0"],
+    );
+    let output = char_output(&fixture);
+    assert!(
+        output.contains("Orchestrator finished: status=completed_with_errors"),
+        "output={output}"
+    );
+    let stderr = fixture.stderr();
+    assert!(
+        !stderr.lines().any(|line| line.starts_with("Error:")),
+        "an incomplete or stopped run is not an error; stderr={stderr}"
+    );
+}
+
+/// Row 4: a failed change with a dependent still queued: `BlockedOrStalled`.
+#[test]
+#[cfg(all(unix, feature = "web-monitoring"))]
+#[cfg_attr(not(feature = "heavy-tests"), ignore)]
+fn run_terminal_report_blocked_exit_one() {
+    let fixture = char_fail_fixture(true, CharFinishHook::Record);
+    let evidence = CharEvidence::new("run_terminal_report_blocked_exit_one", &fixture);
+    let mut child = fixture.spawn_run(&["--all", "--max-iterations", "50"], false, false);
+    let pid = child.pid();
+    let status = child.reap();
+    evidence.note_exit(&status);
+
+    // Class proof: the scheduler's own blocked-work warning names the
+    // dependent change.
+    assert!(fixture.rec.join("apply-ran").exists(), "apply ran");
+    assert_warning_names(&fixture, CHAR_WARN_BLOCKED, CHAR_DEPENDENT_TARGET);
+
+    assert_terminal_report_release(&fixture, pid);
+    assert_terminal_report_outcome(
+        &fixture,
+        status,
+        1,
+        false,
+        Some("Run finished without completing: status=blocked"),
+        &["blocked 0"],
+    );
+    let stderr = fixture.stderr();
+    assert!(
+        !stderr.lines().any(|line| line.starts_with("Error:")),
+        "an incomplete or stopped run is not an error; stderr={stderr}"
+    );
+}
+
+/// Row 5: SIGTERM during managed work: `Stopped`.
+#[test]
+#[cfg(all(unix, feature = "web-monitoring"))]
+#[cfg_attr(not(feature = "heavy-tests"), ignore)]
+fn run_terminal_report_stopped_exit_zero() {
+    let fixture = CharFixture::with_options(
+        CharApply::ManagedWorkload,
+        CharOptions {
+            changes: Vec::new(),
+            on_finish: Some(CharFinishHook::Record),
+        },
+    );
+    let evidence = CharEvidence::new("run_terminal_report_stopped_exit_zero", &fixture);
+    let mut child = fixture.spawn_run(&["--change", CHAR_MANAGED_TARGET], false, false);
+    let pid = child.pid();
+
+    let (leader, workload_child) = fixture.wait_for_workload_started();
+    let pgid = unsafe { libc::getpgid(leader) };
+    assert!(
+        pgid > 0,
+        "the managed leader {leader} must be alive at start"
+    );
+    let _guard = ManagedWorkloadGuard {
+        pgid,
+        pids: vec![leader, workload_child],
+    };
+    wait_for_caught_signals(pid, &[libc::SIGTERM, libc::SIGINT]);
+    assert!(child.is_running(), "cflx must be live during managed work");
+
+    child.signal(libc::SIGTERM);
+    let status = child.reap();
+    evidence.note_exit(&status);
+
+    // Class proof: the managed processes are gone and nothing was blocked.
+    wait_until_gone("the managed leader", || process_alive(leader));
+    wait_until_gone("the managed child", || process_alive(workload_child));
+    wait_until_gone("the managed process group", || process_group_alive(pgid));
+    let events = fixture.events();
+    assert!(
+        events.iter().all(|event| event["state"] != "blocked"),
+        "cancellation publishes no blocked: {events:?}"
+    );
+
+    assert_terminal_report_release(&fixture, pid);
+    assert_terminal_report_outcome(
+        &fixture,
+        status,
+        0,
+        false,
+        Some("Run finished without completing: status=cancelled"),
+        &["cancelled 0"],
+    );
+    let stderr = fixture.stderr();
+    assert!(
+        !stderr.lines().any(|line| line.starts_with("Error:")),
+        "an incomplete or stopped run is not an error; stderr={stderr}"
+    );
+}
+
+/// Row 6: as row 3, with a strict `on_finish` hook that fails after recording.
+#[test]
+#[cfg(all(unix, feature = "web-monitoring"))]
+#[cfg_attr(not(feature = "heavy-tests"), ignore)]
+fn run_terminal_report_strict_hook_failure_exit_one() {
+    let fixture = char_fail_fixture(false, CharFinishHook::RecordThenFailStrict);
+    let evidence = CharEvidence::new("run_terminal_report_strict_hook_failure_exit_one", &fixture);
+    let mut child = fixture.spawn_run(&["--all", "--max-iterations", "50"], false, false);
+    let pid = child.pid();
+    let status = child.reap();
+    evidence.note_exit(&status);
+
+    // Class proof: the scheduler's own completed-with-errors warning.
+    assert!(fixture.rec.join("apply-ran").exists(), "apply ran");
+    assert_warning_names(&fixture, CHAR_WARN_ERRORS, CHAR_FAIL_TARGET);
+
+    assert_terminal_report_release(&fixture, pid);
+    let terminal_line = "Run finished without completing: status=completed_with_errors";
+    assert_terminal_report_outcome(
+        &fixture,
+        status,
+        1,
+        false,
+        Some(terminal_line),
+        &["completed_with_errors 0"],
+    );
+    let stderr = fixture.stderr();
+    let terminal_at = stderr
+        .lines()
+        .position(|line| line.contains(terminal_line))
+        .unwrap_or_else(|| panic!("terminal line on stderr; stderr={stderr}"));
+    let error_at = stderr
+        .lines()
+        .position(|line| line.starts_with("Error:"))
+        .unwrap_or_else(|| panic!("a strict hook failure prints an Error: line; stderr={stderr}"));
+    assert!(
+        terminal_at < error_at,
+        "the terminal line precedes the Error: line; stderr={stderr}"
+    );
 }

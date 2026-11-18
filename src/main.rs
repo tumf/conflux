@@ -1201,16 +1201,20 @@ async fn main() -> Result<()> {
             // One execution. Every outcome — construction error, run error,
             // normal completion, or signal cancellation — reaches the common
             // cleanup below with its original Result; nothing escapes via `?`.
-            let run_result: Result<()> = if signal_stop.load(Ordering::SeqCst) {
+            // `Ok(None)` only for a signal seen before dispatch; otherwise the
+            // scheduler's terminal report travels to the exit decision.
+            let run_result: Result<Option<parallel::SchedulerRunReport>> = if signal_stop
+                .load(Ordering::SeqCst)
+            {
                 // A signal that arrived before dispatch prevents starting work.
                 info!("Signal stop detected, exiting");
-                Ok(())
+                Ok(None)
             } else {
                 info!("Starting orchestrator");
                 lifecycle_handle
                     .publish_state(LifecycleState::Working, lifecycle_process_context());
 
-                let outcome: Result<()> = async {
+                let outcome: Result<Option<parallel::SchedulerRunReport>> = async {
                     let mut orchestrator = Orchestrator::new(
                         change_ids,
                         args.config.clone(),
@@ -1259,7 +1263,7 @@ async fn main() -> Result<()> {
                     monitor_handle.abort();
                     let _ = monitor_handle.await;
 
-                    result
+                    result.map(Some)
                 }
                 .await;
 
@@ -1269,7 +1273,17 @@ async fn main() -> Result<()> {
                         lifecycle_handle
                             .publish_state(LifecycleState::Blocked, lifecycle_process_context());
                     }
-                    Ok(()) => info!("Orchestrator completed successfully"),
+                    Ok(Some(parallel::SchedulerRunReport::Completed)) => {
+                        info!("Orchestrator completed successfully")
+                    }
+                    // Only the pre-dispatch signal path holds `None`, and it
+                    // never reaches this branch; it announces nothing.
+                    Ok(None) => {}
+                    // An incomplete or stopped run is not an error: no
+                    // lifecycle `Blocked`, but no success announcement either.
+                    Ok(Some(report)) => {
+                        info!("Orchestrator finished: status={}", report.finish_status())
+                    }
                 }
                 outcome
             };
@@ -1285,7 +1299,14 @@ async fn main() -> Result<()> {
                 handle.shutdown().await;
             }
 
-            run_result?;
+            // After the shared cleanup: an error propagates as before; an
+            // incomplete report exits non-zero without an `Error:` line.
+            if let Some(report) = run_result? {
+                let code = report.process_exit_code();
+                if code != 0 {
+                    std::process::exit(code);
+                }
+            }
         }
 
         // Logs subcommand: read-only persistent log viewer. Intentionally runs before
