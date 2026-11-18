@@ -30,6 +30,7 @@ use crate::orchestration::{
     run_rejection_review, RejectionReviewVerdict,
 };
 use crate::task_parser;
+use crate::tui::queue::StopAdmission;
 use crate::vcs::WorkspaceStatus;
 
 use super::acceptance_state::{
@@ -1464,10 +1465,36 @@ impl ParallelExecutor {
     /// consumes its mark and emits `ChangeDequeued`, and a terminal state emits
     /// an explanatory log without touching reducer intent. `stage` only labels
     /// the diagnostics.
-    async fn admission_gates_reject(&self, change_id: &str, stage: &str) -> bool {
+    ///
+    /// The stop marker is read and disposed of in one queue operation, made
+    /// while the reducer read guard is held: an acknowledged marker (its stop
+    /// already settled into reducer state) is released only when that same
+    /// read shows the row re-admitted; every other marker is consumed and
+    /// refuses dispatch exactly as before. The guard is dropped before any
+    /// event is sent, because the event forwarder needs the reducer write lock.
+    pub(in crate::parallel) async fn admission_gates_reject(
+        &self,
+        change_id: &str,
+        stage: &str,
+    ) -> bool {
         if let Some(ref queue) = self.dynamic_queue {
-            if queue.is_stopped(change_id).await {
-                queue.clear_stopped(change_id).await;
+            let disposition = match &self.shared_orchestrator_state {
+                Some(shared) => {
+                    // Awaited, never attempted: see the terminal gate below.
+                    let guard = shared.read().await;
+                    let eligible = guard.is_ordinary_queue_eligible(change_id);
+                    queue.settle_stop_at_admission(change_id, eligible).await
+                }
+                None => queue.settle_stop_at_admission(change_id, false).await,
+            };
+            if disposition == StopAdmission::Released {
+                debug!(
+                    change_id = %change_id,
+                    stage,
+                    "Released an acknowledged stop marker for a re-admitted change"
+                );
+            }
+            if disposition == StopAdmission::Refused {
                 info!("Change '{}' stopped {}", change_id, stage);
                 send_event(
                     &self.event_tx,

@@ -4164,3 +4164,288 @@ async fn requeue_retry_contract_start_selected_error_publishes_one_edge() {
     );
     assert!(!fixture.marks.is_marked(RRC_SIBLING));
 }
+
+// ============================================================================
+// Idle stop-and-dequeue requeue: stop acknowledgement (unit)
+// ============================================================================
+//
+// Real `DynamicQueue` behind the port; in-memory reducer; no process, Git, or
+// network. The admission gate's view of the marker is read through
+// `settle_stop_at_admission`, which is exactly the call the scheduler makes.
+
+/// Port that delegates to a real `DynamicQueue` and records, inside every
+/// acknowledgement, whether the reducer write guard was held at that instant.
+struct AckProbeQueue {
+    inner: DynamicQueue,
+    state: Arc<RwLock<OrchestratorState>>,
+    write_guard_held: StdMutex<Vec<bool>>,
+}
+
+#[async_trait]
+impl QueuePort for AckProbeQueue {
+    async fn add(&self, change_id: &str) -> bool {
+        QueuePort::add(&self.inner, change_id).await
+    }
+
+    async fn remove(&self, change_id: &str) -> bool {
+        QueuePort::remove(&self.inner, change_id).await
+    }
+
+    async fn request_cancellation(
+        &self,
+        change_id: &str,
+    ) -> std::result::Result<Option<TerminationWaiter>, String> {
+        QueuePort::request_cancellation(&self.inner, change_id).await
+    }
+
+    async fn request_stop(
+        &self,
+        change_id: &str,
+    ) -> std::result::Result<StopRequestOutcome, String> {
+        QueuePort::request_stop(&self.inner, change_id).await
+    }
+
+    async fn acknowledge_stop(&self, request: &StopRequest) {
+        self.write_guard_held
+            .lock()
+            .expect("probe lock")
+            .push(self.state.try_read().is_err());
+        QueuePort::acknowledge_stop(&self.inner, request).await;
+    }
+
+    async fn notify_scheduler(&self) {
+        QueuePort::notify_scheduler(&self.inner).await;
+    }
+}
+
+/// Service over a real `DynamicQueue`, returning the marks it settles.
+fn idle_requeue_fixture(
+    ids: &[&str],
+) -> (
+    OperatorCommandService,
+    Arc<RwLock<OrchestratorState>>,
+    DynamicQueue,
+    Arc<ExecutionMarkStore>,
+) {
+    let state = shared_state(ids);
+    let queue = DynamicQueue::new();
+    let marks = Arc::new(ExecutionMarkStore::new());
+    let service = OperatorCommandService::new(
+        state.clone(),
+        Arc::new(queue.clone()),
+        Arc::new(RecordingHooks::default()),
+        marks.clone(),
+    )
+    .with_cancellation_timeout(Duration::from_millis(500));
+    (service, state, queue, marks)
+}
+
+/// The admission gate's marker decision on the current reducer eligibility.
+async fn gate_disposition(
+    state: &Arc<RwLock<OrchestratorState>>,
+    queue: &DynamicQueue,
+    change_id: &str,
+) -> crate::tui::queue::StopAdmission {
+    let guard = state.read().await;
+    let eligible = guard.is_ordinary_queue_eligible(change_id);
+    queue.settle_stop_at_admission(change_id, eligible).await
+}
+
+async fn requeue(state: &Arc<RwLock<OrchestratorState>>, change_id: &str) {
+    let outcome = state
+        .write()
+        .await
+        .apply_command(ReducerCommand::AddToQueue(change_id.to_string()));
+    assert!(
+        matches!(outcome, ReduceOutcome::Changed(_)),
+        "the requeue must be accepted by the reducer, got {outcome:?}"
+    );
+}
+
+#[tokio::test]
+async fn idle_dequeue_requeue_service_applied_dequeue_acknowledges_under_the_reducer_write_guard() {
+    use crate::tui::queue::StopAdmission;
+
+    let state = shared_state(&["alpha"]);
+    let queue = DynamicQueue::new();
+    let probe = Arc::new(AckProbeQueue {
+        inner: queue.clone(),
+        state: state.clone(),
+        write_guard_held: StdMutex::new(Vec::new()),
+    });
+    let service = OperatorCommandService::new(
+        state.clone(),
+        probe.clone(),
+        Arc::new(RecordingHooks::default()),
+        Arc::new(ExecutionMarkStore::new()),
+    );
+    requeue(&state, "alpha").await;
+
+    let outcome = service
+        .stop_and_dequeue("alpha")
+        .await
+        .expect("an idle queued row is dequeued");
+    assert!(matches!(outcome, OperatorOutcome::Dequeued { .. }));
+    assert_eq!(
+        probe.write_guard_held.lock().expect("probe lock").clone(),
+        vec![true],
+        "exactly one acknowledgement, made while the reducer write guard was held"
+    );
+
+    requeue(&state, "alpha").await;
+    assert_eq!(
+        gate_disposition(&state, &queue, "alpha").await,
+        StopAdmission::Released
+    );
+}
+
+#[tokio::test]
+async fn idle_dequeue_requeue_service_reducer_rejected_dequeue_leaves_the_marker_requested() {
+    use crate::tui::queue::StopAdmission;
+
+    let (service, state, queue, _marks) = idle_requeue_fixture(&["alpha"]);
+    state
+        .write()
+        .await
+        .apply_execution_event(&ExecutionEvent::MergeCompleted {
+            change_id: "alpha".to_string(),
+            revision: "rev-a".to_string(),
+        });
+
+    let outcome = service
+        .stop_and_dequeue("alpha")
+        .await
+        .expect("a merged row settles as a reducer no-op");
+    assert_eq!(
+        outcome,
+        OperatorOutcome::NoOp {
+            change_id: "alpha".to_string(),
+            reason: NoOpReason::ReducerRejected,
+        }
+    );
+    assert!(queue.is_stopped("alpha").await);
+    assert_eq!(
+        queue.settle_stop_at_admission("alpha", true).await,
+        StopAdmission::Refused,
+        "an unapplied stop is never acknowledged"
+    );
+}
+
+#[tokio::test]
+async fn idle_dequeue_requeue_service_overlapping_begins_do_not_cross_acknowledge() {
+    use crate::tui::queue::StopAdmission;
+
+    let (service, state, queue, _marks) = idle_requeue_fixture(&["alpha"]);
+    requeue(&state, "alpha").await;
+
+    let a = service
+        .begin_stop_and_dequeue("alpha")
+        .await
+        .expect("begin A");
+    let b = service
+        .begin_stop_and_dequeue("alpha")
+        .await
+        .expect("begin B");
+    a.confirm_termination().await.expect("idle: no task");
+    let outcome = service
+        .commit_stop_and_dequeue(&a, ApplyCommitEvidence::unknown())
+        .await
+        .expect("commit A");
+    assert!(matches!(outcome, OperatorOutcome::Dequeued { .. }));
+
+    requeue(&state, "alpha").await;
+    assert_eq!(
+        gate_disposition(&state, &queue, "alpha").await,
+        StopAdmission::Refused,
+        "A's commit must not acknowledge while B can still commit"
+    );
+    drop(b);
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_dequeue_requeue_service_timed_out_stop_leaves_the_marker_requested() {
+    use crate::tui::queue::StopAdmission;
+
+    let (service, state, queue, _marks) = idle_requeue_fixture(&["alpha"]);
+    requeue(&state, "alpha").await;
+    // A registered handle whose task never reports completion.
+    queue
+        .register_kill_token("alpha".to_string(), CancellationToken::new())
+        .await;
+
+    let error = service
+        .stop_and_dequeue("alpha")
+        .await
+        .expect_err("termination is never confirmed");
+    assert!(
+        matches!(error, OperatorCommandError::TerminationTimeout { .. }),
+        "got {error:?}"
+    );
+    assert_eq!(
+        state.read().await.display_status("alpha"),
+        "queued",
+        "no dequeue was committed"
+    );
+    assert_eq!(
+        gate_disposition(&state, &queue, "alpha").await,
+        StopAdmission::Refused,
+        "a timed-out stop is never acknowledged"
+    );
+}
+
+#[tokio::test]
+async fn idle_dequeue_requeue_service_force_stop_acknowledges_only_an_applied_stop_and_always_clears_the_mark(
+) {
+    use crate::tui::queue::StopAdmission;
+
+    // Applied: an admitted idle row settles into `stopped`; the acknowledged
+    // marker is released once `ResumeStopped` re-admits it.
+    let (service, state, queue, marks) = idle_requeue_fixture(&["alpha"]);
+    requeue(&state, "alpha").await;
+    marks.set("alpha", true);
+    let outcome = service
+        .force_stop_change("alpha")
+        .await
+        .expect("an admitted idle row is eligible for dequeue-only settlement");
+    assert!(matches!(outcome, OperatorOutcome::ForceStopped { .. }));
+    assert!(!marks.is_marked("alpha"));
+    assert_eq!(state.read().await.display_status("alpha"), "stopped");
+    let resumed = state
+        .write()
+        .await
+        .apply_command(ReducerCommand::ResumeStopped("alpha".to_string()));
+    assert!(matches!(resumed, ReduceOutcome::Changed(_)));
+    assert_eq!(
+        gate_disposition(&state, &queue, "alpha").await,
+        StopAdmission::Released
+    );
+
+    // Not applied: the row became terminal between begin and commit, so
+    // `StopChange` is a no-op. The mark is still cleared and the outcome is
+    // still `ForceStopped`, but the marker stays requested.
+    let (service, state, queue, marks) = idle_requeue_fixture(&["beta"]);
+    requeue(&state, "beta").await;
+    marks.set("beta", true);
+    let pending = service
+        .begin_force_stop_change("beta")
+        .await
+        .expect("admitted idle row");
+    state
+        .write()
+        .await
+        .apply_execution_event(&ExecutionEvent::MergeCompleted {
+            change_id: "beta".to_string(),
+            revision: "rev-b".to_string(),
+        });
+    pending.confirm_termination().await.expect("no task");
+    let outcome = service
+        .commit_force_stop_change(&pending, ApplyCommitEvidence::unknown())
+        .await
+        .expect("commit");
+    assert!(matches!(outcome, OperatorOutcome::ForceStopped { .. }));
+    assert!(!marks.is_marked("beta"));
+    assert_eq!(
+        queue.settle_stop_at_admission("beta", true).await,
+        StopAdmission::Refused
+    );
+}

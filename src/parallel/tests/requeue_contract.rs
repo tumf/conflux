@@ -694,6 +694,35 @@ impl ProcessFixture {
     const DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
 
     fn new() -> Self {
+        Self::with_script(|rec| {
+            format!(
+                "#!/bin/sh\necho $$ >> '{leader}'\nsleep 600 &\necho $! >> '{child}'\necho started >> '{started}'\nwait\n",
+                leader = rec.join("leader-pids").display(),
+                child = rec.join("child-pids").display(),
+                started = rec.join("started").display(),
+            )
+        })
+    }
+
+    /// Apply script that records `started`, waits for [`Self::release`], and
+    /// exits 1: one Apply execution that fails only when the test says so.
+    fn failing_on_release() -> Self {
+        Self::with_script(|rec| {
+            format!(
+                "#!/bin/sh\necho $$ >> '{leader}'\necho started >> '{started}'\nwhile [ ! -f '{release}' ]; do sleep 0.05; done\nexit 1\n",
+                leader = rec.join("leader-pids").display(),
+                started = rec.join("started").display(),
+                release = rec.join("release").display(),
+            )
+        })
+    }
+
+    /// Let a [`Self::failing_on_release`] script finish.
+    fn release(&self) {
+        std::fs::write(self.rec.join("release"), "go\n").expect("write release file");
+    }
+
+    fn with_script(script: impl FnOnce(&std::path::Path) -> String) -> Self {
         use std::os::unix::fs::PermissionsExt;
 
         let root = TempDir::new().expect("fixture root");
@@ -712,16 +741,7 @@ impl ProcessFixture {
         git(&repo, &["commit", "-m", "Base"]);
 
         let apply_script = root.path().join("apply.sh");
-        std::fs::write(
-            &apply_script,
-            format!(
-                "#!/bin/sh\necho $$ >> '{leader}'\nsleep 600 &\necho $! >> '{child}'\necho started >> '{started}'\nwait\n",
-                leader = rec.join("leader-pids").display(),
-                child = rec.join("child-pids").display(),
-                started = rec.join("started").display(),
-            ),
-        )
-        .expect("write apply script");
+        std::fs::write(&apply_script, script(&rec)).expect("write apply script");
         std::fs::set_permissions(&apply_script, std::fs::Permissions::from_mode(0o755))
             .expect("make apply script executable");
 
@@ -955,46 +975,104 @@ async fn requeue_retry_process_contract_stop_quiesces_then_one_reexecution() {
 }
 
 // ============================================================================
-// Diagnostic (opt-in, RED): idle Error stop-and-dequeue, then ordinary requeue
+// Loop rows (opt-in): idle Error stop-and-dequeue, then ordinary requeue
 // ============================================================================
 //
 // OpenSpec change `fix-idle-dequeue-requeue` (Beads `conflux-4v92` residual).
 // Rows 1-7 above are unchanged. These rows drive the *real* persistent
 // scheduler loop for the one precondition row 2 bypasses and row 7 does not
-// have: a terminal Error row with no registered execution handle.
+// have: a terminal Error row with no registered execution handle. A stop of
+// such a row leaves its marker for the admission gate; the operator service
+// acknowledges it under the reducer write guard once the dequeue is applied,
+// and the gate releases an acknowledged marker only for a row the reducer
+// re-admitted. In every row the scheduler is parked idle on an ineligible row
+// while the operator acts, and only one waking command is issued before the
+// decision barrier.
+
+/// What the operator does between the startup barrier and the decision.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IdleRequeueScenario {
+    /// One stop-and-dequeue, then one ordinary requeue.
+    OneStop,
+    /// Two settled stop-and-dequeues, then one ordinary requeue.
+    TwoStops,
+    /// As [`Self::OneStop`], with a failing-on-release Apply script; once the
+    /// execution is recorded, one more queue hint is pushed and the scheduler
+    /// woken, the script is released, and the boundary waits for the change's
+    /// `ProcessingError` and the next park.
+    LeftoverHint,
+}
 
 /// What the full loop did with one ordinary requeue of an idle Error row that
 /// was stopped-and-dequeued while no execution handle was registered.
 #[cfg(unix)]
 #[derive(Debug)]
 struct IdleRequeueObservation {
-    /// `DynamicQueue::is_stopped` right after `stop_and_dequeue` returned.
+    /// `DynamicQueue::is_stopped` right after the last `stop_and_dequeue`.
     stop_marker_after_dequeue: bool,
     /// First scheduler decision for the requeued change: the stable variant
     /// name of `ApplyStarted`, `ChangeDequeued`, or `ProcessingError`, or
     /// `NoDecision` when none arrived within the safeguard.
     first_decision: &'static str,
+    /// The `ProcessingError` text when that was the first decision.
+    first_error: Option<String>,
     /// Variant names of every non-log event the scheduler published, in order.
     trace: Vec<&'static str>,
+    /// `WorkspacePreparationStarted` events for the change. None precede the
+    /// requeue (asserted at the startup barrier and before the requeue).
+    preparations: usize,
+    /// `ChangeDequeued` events for the change the scheduler published.
+    scheduler_dequeues: usize,
     /// Apply script executions recorded by the script itself.
     executions: usize,
     /// The scheduler's own Apply budget counter after the boundary closed.
     attempts: u32,
     /// The scheduler's own failed marker after the boundary closed.
     failed_marker: bool,
+    /// Reducer's retained Apply iteration-limit record as (attempts, max).
+    iteration_limit: Option<(u32, u32)>,
     /// Reducer display status after the boundary closed.
     final_status: String,
     /// `DynamicQueue::is_stopped` after the boundary closed.
     stop_marker_at_close: bool,
 }
 
-/// Run one boundary: reducer Error with `pre_spent` Apply dispatches already
-/// reserved and a failed marker, no live task; `stop_and_dequeue`, then one
-/// `add_to_queue`. Every wait is an event or state barrier guarded by
-/// [`ProcessFixture::DEADLINE`]; nothing is asserted on elapsed time.
+/// One scheduler decision about the change, or a park.
 #[cfg(unix)]
-async fn observe_idle_error_dequeue_then_requeue(pre_spent: u32) -> IdleRequeueObservation {
-    let fixture = ProcessFixture::new();
+type IdleRequeueDecision = (&'static str, Option<String>);
+
+/// Wait for the next decision about the change, skipping parks.
+#[cfg(unix)]
+async fn next_alpha_decision(
+    decision_rx: &mut tokio::sync::mpsc::UnboundedReceiver<IdleRequeueDecision>,
+) -> IdleRequeueDecision {
+    tokio::time::timeout(ProcessFixture::DEADLINE, async {
+        loop {
+            match decision_rx.recv().await {
+                Some(("PersistentSchedulerIdle", _)) => continue,
+                Some(decision) => break decision,
+                None => break ("NoDecision", None),
+            }
+        }
+    })
+    .await
+    .unwrap_or(("NoDecision", None))
+}
+
+/// Run one boundary: reducer Error with `pre_spent` Apply dispatches already
+/// reserved and a failed marker, no live task; then `scenario`. Every wait is
+/// an event or state barrier guarded by [`ProcessFixture::DEADLINE`]; nothing
+/// is asserted on elapsed time.
+#[cfg(unix)]
+async fn observe_idle_error_dequeue_then_requeue(
+    pre_spent: u32,
+    scenario: IdleRequeueScenario,
+) -> IdleRequeueObservation {
+    let fixture = match scenario {
+        IdleRequeueScenario::LeftoverHint => ProcessFixture::failing_on_release(),
+        _ => ProcessFixture::new(),
+    };
     let config = OrchestratorConfig {
         apply_command: Some(format!("{} {{change_id}}", fixture.apply_script.display())),
         archive_command: Some("false".to_string()),
@@ -1036,16 +1114,36 @@ async fn observe_idle_error_dequeue_then_requeue(pre_spent: u32) -> IdleRequeueO
     // The dispatch owner applies every scheduler event to the shared reducer
     // and republishes its variant name as the barrier the test waits on.
     let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(1024);
-    let (decision_tx, mut decision_rx) = tokio::sync::mpsc::unbounded_channel::<&'static str>();
+    let (decision_tx, mut decision_rx) =
+        tokio::sync::mpsc::unbounded_channel::<IdleRequeueDecision>();
+    let preparations = Arc::new(AtomicUsize::new(0));
+    let scheduler_dequeues = Arc::new(AtomicUsize::new(0));
     let forwarder_state = state.clone();
+    let (forwarder_preparations, forwarder_dequeues) =
+        (preparations.clone(), scheduler_dequeues.clone());
     let forwarder = tokio::spawn(async move {
         let mut trace = Vec::new();
         while let Some(event) = event_rx.recv().await {
             let (name, ownership) = crate::events::classify_event(&event);
+            let mut error = None;
             let about_alpha = match &event {
-                ExecutionEvent::ApplyStarted { change_id, .. }
-                | ExecutionEvent::ChangeDequeued { change_id } => change_id == ALPHA,
-                ExecutionEvent::ProcessingError { id, .. } => id == ALPHA,
+                ExecutionEvent::ApplyStarted { change_id, .. } => change_id == ALPHA,
+                ExecutionEvent::ChangeDequeued { change_id } => {
+                    if change_id == ALPHA {
+                        forwarder_dequeues.fetch_add(1, Ordering::SeqCst);
+                    }
+                    change_id == ALPHA
+                }
+                ExecutionEvent::ProcessingError { id, error: text } => {
+                    error = Some(text.clone());
+                    id == ALPHA
+                }
+                ExecutionEvent::WorkspacePreparationStarted { change_id } => {
+                    if change_id == ALPHA {
+                        forwarder_preparations.fetch_add(1, Ordering::SeqCst);
+                    }
+                    false
+                }
                 _ => false,
             };
             if !matches!(ownership, crate::events::EventOwnership::Log) {
@@ -1054,7 +1152,7 @@ async fn observe_idle_error_dequeue_then_requeue(pre_spent: u32) -> IdleRequeueO
             let parked = matches!(event, ExecutionEvent::PersistentSchedulerIdle);
             crate::events::dispatch_event(&forwarder_state, &[], event).await;
             if about_alpha || parked {
-                let _ = decision_tx.send(name);
+                let _ = decision_tx.send((name, error));
             }
         }
         trace
@@ -1088,27 +1186,37 @@ async fn observe_idle_error_dequeue_then_requeue(pre_spent: u32) -> IdleRequeueO
         .await
         .expect("the persistent scheduler parks within the safeguard");
     assert_eq!(
-        parked,
+        parked.map(|(name, _)| name),
         Some("PersistentSchedulerIdle"),
         "the settled Error row is not dispatched before the operator acts"
     );
     assert_eq!(fixture.executions(), 0);
+    assert_eq!(preparations.load(Ordering::SeqCst), 0);
 
     // No live task: nothing was dispatched and no handle is registered.
     assert_eq!(queue.registered_execution_count().await, 0);
     assert_eq!(service.display_status(ALPHA).await, "error");
-    let dequeued = tokio::time::timeout(ProcessFixture::DEADLINE, service.stop_and_dequeue(ALPHA))
-        .await
-        .expect("stop-and-dequeue settles")
-        .expect("an idle Error row is dequeued without a handle");
-    assert!(
-        matches!(dequeued, OperatorOutcome::Dequeued { .. }),
-        "unexpected outcome: {dequeued:?}"
-    );
-    assert_eq!(service.display_status(ALPHA).await, "not queued");
+    let stops = match scenario {
+        IdleRequeueScenario::TwoStops => 2,
+        _ => 1,
+    };
+    for _ in 0..stops {
+        let dequeued =
+            tokio::time::timeout(ProcessFixture::DEADLINE, service.stop_and_dequeue(ALPHA))
+                .await
+                .expect("stop-and-dequeue settles")
+                .expect("an idle row is dequeued without a handle");
+        assert!(
+            matches!(dequeued, OperatorOutcome::Dequeued { .. }),
+            "unexpected outcome: {dequeued:?}"
+        );
+        assert_eq!(service.display_status(ALPHA).await, "not queued");
+    }
     let stop_marker_after_dequeue = queue.is_stopped(ALPHA).await;
+    assert_eq!(preparations.load(Ordering::SeqCst), 0);
 
-    // One ordinary queue addition.
+    // One ordinary queue addition: the only waking command before the
+    // decision barrier.
     let requeued = service
         .add_to_queue(ALPHA)
         .await
@@ -1118,19 +1226,30 @@ async fn observe_idle_error_dequeue_then_requeue(pre_spent: u32) -> IdleRequeueO
     // Barrier: the scheduler's first decision about the requeued change.
     // An elapsed safeguard is itself an observation (`NoDecision`), so the
     // boundary is still closed and its trace reported.
-    let first_decision = tokio::time::timeout(ProcessFixture::DEADLINE, async {
-        loop {
-            match decision_rx.recv().await {
-                Some("PersistentSchedulerIdle") => continue,
-                Some(name) => break name,
-                None => break "NoDecision",
-            }
-        }
-    })
-    .await
-    .unwrap_or("NoDecision");
+    let (first_decision, first_error) = next_alpha_decision(&mut decision_rx).await;
     if first_decision == "ApplyStarted" {
         fixture.wait_for_executions(1).await;
+    }
+
+    if scenario == IdleRequeueScenario::LeftoverHint && first_decision == "ApplyStarted" {
+        // A leftover hint for the in-flight change, then let it fail.
+        queue.push(ALPHA.to_string()).await;
+        queue.notify_scheduler();
+        fixture.release();
+        let (failed, _) = next_alpha_decision(&mut decision_rx).await;
+        assert_eq!(failed, "ProcessingError", "the released Apply fails");
+        let parked = tokio::time::timeout(ProcessFixture::DEADLINE, async {
+            loop {
+                match decision_rx.recv().await {
+                    Some(("PersistentSchedulerIdle", _)) => break true,
+                    Some(_) => continue,
+                    None => break false,
+                }
+            }
+        })
+        .await
+        .unwrap_or(false);
+        assert!(parked, "the scheduler parks again after the failure");
     }
 
     cancel.cancel();
@@ -1150,39 +1269,51 @@ async fn observe_idle_error_dequeue_then_requeue(pre_spent: u32) -> IdleRequeueO
         .expect("forwarder must not panic");
 
     let final_status = service.display_status(ALPHA).await;
+    let iteration_limit = state
+        .read()
+        .await
+        .apply_iteration_limit(ALPHA)
+        .map(|limit| (limit.attempts, limit.max));
     let observation = IdleRequeueObservation {
         final_status,
         stop_marker_after_dequeue,
         first_decision,
+        first_error,
         trace,
+        preparations: preparations.load(Ordering::SeqCst),
+        scheduler_dequeues: scheduler_dequeues.load(Ordering::SeqCst),
         executions: fixture.executions(),
         attempts: observation_tail.0,
         failed_marker: observation_tail.1,
+        iteration_limit,
         stop_marker_at_close: queue.is_stopped(ALPHA).await,
     };
-    eprintln!("idle_dequeue_requeue pre_spent={pre_spent} {observation:?}");
+    eprintln!("idle_dequeue_requeue pre_spent={pre_spent} {scenario:?} {observation:?}");
     observation
 }
 
-/// RED diagnostic for `fix-idle-dequeue-requeue`: a partially spent
-/// (`2 < 5`) Error row with no live task, stopped-and-dequeued and then
-/// requeued once, is expected to reach exactly one later Apply that reserves
-/// attempt 3, with the failed marker untouched.
+/// A partially spent (`2 < 5`) Error row with no live task, stopped-and-
+/// dequeued and then requeued once, reaches exactly one later Apply that
+/// reserves attempt 3, with the failed marker untouched and no scheduler
+/// `ChangeDequeued` for the requeue.
 ///
-/// At the commit that introduced this row the scheduler instead answers the
-/// requeue with `ChangeDequeued` and dispatches nothing. It stays `#[ignore]`
-/// so default CI is not RED; run it with
-/// `cargo test --locked --lib idle_dequeue_requeue_diagnostic -- --include-ignored --nocapture`.
+/// `#[ignore]` only: it spawns Git and a shell. Run with
+/// `cargo test --locked --lib idle_dequeue_requeue_loop -- --include-ignored --nocapture`.
 #[cfg(unix)]
-#[ignore = "RED diagnostic for fix-idle-dequeue-requeue; run with --include-ignored"]
+#[ignore = "real scheduler and process fixture; run with --include-ignored"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn idle_dequeue_requeue_diagnostic_partial_budget_reaches_one_apply() {
-    let seen = observe_idle_error_dequeue_then_requeue(2).await;
+async fn idle_dequeue_requeue_loop_partial_budget_reaches_one_apply() {
+    let seen = observe_idle_error_dequeue_then_requeue(2, IdleRequeueScenario::OneStop).await;
+    assert!(
+        seen.stop_marker_after_dequeue,
+        "the idle stop still leaves its marker for the gate: {seen:?}"
+    );
     assert_eq!(
         (seen.first_decision, seen.executions, seen.attempts),
         ("ApplyStarted", 1, 3),
         "one ordinary requeue reaches exactly one Apply on the retained budget: {seen:?}"
     );
+    assert_eq!(seen.scheduler_dequeues, 0, "{seen:?}");
     assert!(seen.failed_marker, "an ordinary requeue releases no marker");
     assert!(
         !seen.stop_marker_at_close,
@@ -1190,20 +1321,78 @@ async fn idle_dequeue_requeue_diagnostic_partial_budget_reaches_one_apply() {
     );
 }
 
-/// Safety companion: with the budget exhausted (`5/5`) the same sequence must
-/// never grant a fresh allowance. No Apply runs, the counter stays at the
-/// ceiling, and the failed marker stays. Which event settles the requeue is
-/// recorded by the observation, not asserted: it is not yet a contract.
+/// With the budget exhausted (`5/5`) the requeue now reaches workspace
+/// preparation and is refused by the existing dispatch-time reservation: the
+/// first decision is the typed iteration-limit `ProcessingError`, the reducer
+/// retains the 5-of-5 record, and no Apply runs. `NoDecision`, a timeout, or
+/// the mere absence of `ChangeDequeued` does not satisfy this row.
 #[cfg(unix)]
-#[ignore = "real scheduler fixture for fix-idle-dequeue-requeue; run with --include-ignored"]
+#[ignore = "real scheduler and process fixture; run with --include-ignored"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn idle_dequeue_requeue_diagnostic_exhausted_budget_grants_no_allowance() {
-    let seen = observe_idle_error_dequeue_then_requeue(MAX_ITERATIONS).await;
-    assert_ne!(seen.first_decision, "ApplyStarted", "{seen:?}");
+async fn idle_dequeue_requeue_loop_exhausted_budget_is_refused_by_the_reservation() {
+    let seen =
+        observe_idle_error_dequeue_then_requeue(MAX_ITERATIONS, IdleRequeueScenario::OneStop).await;
+    assert_eq!(seen.first_decision, "ProcessingError", "{seen:?}");
+    let error = seen.first_error.as_deref().unwrap_or_default();
+    assert!(
+        error.starts_with(
+            "Max iterations (5) reached for change 'alpha' after 5 Apply dispatch(es)"
+        ),
+        "the refusal is the typed iteration limit: {seen:?}"
+    );
+    assert_eq!(
+        seen.iteration_limit,
+        Some((MAX_ITERATIONS, MAX_ITERATIONS)),
+        "{seen:?}"
+    );
+    assert_eq!(
+        seen.preparations, 1,
+        "the requeue reached workspace preparation: {seen:?}"
+    );
     assert_eq!(
         (seen.executions, seen.attempts),
         (0, MAX_ITERATIONS),
         "an exhausted budget is never refreshed by dequeue plus requeue: {seen:?}"
     );
+    assert!(!seen.trace.contains(&"ApplyStarted"), "{seen:?}");
+    assert_eq!(seen.scheduler_dequeues, 0, "{seen:?}");
     assert!(seen.failed_marker, "an ordinary requeue releases no marker");
+}
+
+/// Two settled idle stops before one requeue: the second stop revokes and
+/// re-earns the acknowledgement, and the single requeue reaches one Apply.
+#[cfg(unix)]
+#[ignore = "real scheduler and process fixture; run with --include-ignored"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn idle_dequeue_requeue_loop_two_idle_stops_then_one_requeue_reach_one_apply() {
+    let seen = observe_idle_error_dequeue_then_requeue(2, IdleRequeueScenario::TwoStops).await;
+    assert_eq!(
+        (seen.first_decision, seen.executions, seen.attempts),
+        ("ApplyStarted", 1, 3),
+        "{seen:?}"
+    );
+    assert_eq!(seen.preparations, 1, "{seen:?}");
+    assert_eq!(seen.scheduler_dequeues, 0, "{seen:?}");
+    assert!(seen.failed_marker, "an ordinary requeue releases no marker");
+    assert!(!seen.stop_marker_at_close, "{seen:?}");
+}
+
+/// A queue hint left behind while the released change is in flight does not
+/// dispatch it a second time: the in-flight gate holds it during the
+/// execution, and the terminal-error gate holds it after the failure. This
+/// pins the existing gates' treatment of a leftover hint; it does not prove
+/// marker release for a real slot waiter.
+#[cfg(unix)]
+#[ignore = "real scheduler and process fixture; run with --include-ignored"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn idle_dequeue_requeue_loop_leftover_queue_hint_does_not_dispatch_twice() {
+    let seen = observe_idle_error_dequeue_then_requeue(2, IdleRequeueScenario::LeftoverHint).await;
+    assert_eq!(seen.first_decision, "ApplyStarted", "{seen:?}");
+    assert_eq!(
+        (seen.preparations, seen.executions),
+        (1, 1),
+        "exactly one preparation and one execution: {seen:?}"
+    );
+    assert_eq!(seen.attempts, 3, "{seen:?}");
+    assert_eq!(seen.final_status, "error", "{seen:?}");
 }
