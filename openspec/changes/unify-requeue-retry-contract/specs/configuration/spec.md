@@ -44,7 +44,8 @@ When one change exhausts its positive per-change Apply-dispatch budget, the sole
 - **GIVEN** the same per-change budget is exhausted through CLI, TUI, or remote-controlled execution
 - **WHEN** the outcome crosses the respective run boundary
 - **THEN** each boundary preserves `iteration_limit`
-- **AND** when the record has not been consumed by an accepted explicit retry, the sole `on_finish` owner receives the exact Apply count for the exhausted counter
+- **AND** when the first recorded limit has not been consumed by an accepted explicit retry, the sole `on_finish` owner receives its exact Apply count for the exhausted counter
+- **AND** any additional exhausted changes are not claimed to be independently reported by this first-record finish hook
 - **AND** no inner and outer owner invoke `on_finish` twice
 
 #### Scenario: Unconsumed evidence survives to finish-hook ownership
