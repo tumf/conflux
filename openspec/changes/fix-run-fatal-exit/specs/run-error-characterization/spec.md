@@ -13,7 +13,7 @@ The repository SHALL maintain bounded isolated process tests of finite run fatal
 #### Scenario: Signals during managed work retain scheduler result and cleanup
 - **GIVEN** an isolated non-AI managed apply process with an owned child and an observed started barrier
 - **WHEN** SIGTERM or SIGINT cancels the run, with and without web TCP
-- **THEN** the run SHALL preserve the existing scheduler result, stop without restarting and clean up its managed leader/child, lifecycle adapter, endpoints and lock
+- **THEN** the run SHALL exit 0 (the scheduler's existing Ok/Stopped result for the hook-free in-flight workload), publish no Blocked event, stop without restarting and clean up its managed leader/child, lifecycle adapter, endpoints and lock
 - **AND** EOF alone SHALL NOT be treated as process-reaping proof
 
 #### Scenario: Normal success is the finite control
