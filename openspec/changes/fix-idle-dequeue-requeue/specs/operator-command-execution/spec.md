@@ -23,6 +23,7 @@ A per-change stop marker SHALL refuse scheduler admission unless it is acknowled
 #### Scenario: Unacknowledged or unsuperseded stop is still honoured
 
 - **GIVEN** a stop marker whose stop was refused, timed out, rejected by the reducer, or not yet committed, or whose committed stop was not followed by an accepted admission
+- **AND** no other stop request's applied settlement followed by an accepted admission has occurred
 - **WHEN** the scheduler evaluates admission for that change before or after acquiring an execution slot
 - **THEN** the dispatch is refused and the marker is consumed with one dequeue published, as before
 

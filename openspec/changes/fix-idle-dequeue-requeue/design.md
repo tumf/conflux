@@ -205,7 +205,7 @@ No row asserts elapsed time. Waits are event or state barriers with a generous s
 
 The refused-stop case stays covered by the existing `preparing_is_active_and_a_refused_stop_retains_the_stop_mark`.
 
-**Gate rows**, `src/parallel/tests/executor.rs`, default suite, prefix `idle_dequeue_requeue_gate_`. They call `admission_gates_reject` directly, with the label of either call site, on an executor that is never asked to touch a repository:
+**Gate rows**, `src/parallel/tests/executor.rs`, default suite, prefix `idle_dequeue_requeue_gate_`. Widen `admission_gates_reject` to `pub(in crate::parallel)` so these sibling-module tests can call it. They call it directly, with the label of either call site, on an executor that is never asked to touch a repository:
 
 1. `..._requested_stop_refuses_even_with_intent`
 2. `..._acknowledged_without_restored_intent_is_refused`
@@ -215,7 +215,7 @@ The refused-stop case stays covered by the existing `preparing_is_active_and_a_r
 6. `..._request_during_gate_evaluation_is_not_erased`
 7. `..._settled_stop_during_gate_evaluation_refuses_on_fresh_eligibility`
 
-Rows 6 and 7 run on the current-thread test runtime. The test holds the reducer write guard, spawns the gate call, and yields once, so the gate task runs to its first pending await, which is the reducer read. Still holding the guard, the test writes a new request (row 6) or a complete second stop with its acknowledgement (row 7), then drops the guard. A correct gate has read nothing yet and must refuse with one `ChangeDequeued`.
+Row 7 alone would also pass if a gate dropped the reducer guard before marker settlement, so it is not proof of guard lifetime; row 6 and service row 1 carry the discriminating checks. Rows 6 and 7 run on the current-thread test runtime. The test holds the reducer write guard, spawns the gate call, and yields once, so the gate task runs to its first pending await, which is the reducer read. Still holding the guard, the test writes a new request (row 6) or a complete second stop with its acknowledgement (row 7), then drops the guard. A correct gate has read nothing yet and must refuse with one `ChangeDequeued`.
 
 **Loop rows**, `src/parallel/tests/requeue_contract.rs`, `#[cfg(unix)]` and `#[ignore]`, prefix `idle_dequeue_requeue_loop_` (the two diagnostic rows are renamed and their RED wording removed):
 
@@ -226,8 +226,8 @@ Rows 6 and 7 run on the current-thread test runtime. The test holds the reducer 
 
 In every loop row the scheduler is parked idle on an ineligible row while the operator acts, and only one waking command is issued before the decision barrier.
 
-Not built as a loop row: a real slot waiter that is stopped, dequeued, and requeued. The scheduler publishes nothing between its pre-permit gate and the slot wait, so a test cannot know which side of that gate a stop lands on, and a row built on it would depend on timing. The waiter's release is the same gate function as rows 2 and 3; loop row 4 covers the hint that such a requeue leaves behind.
+Not built as a loop row: a real slot waiter that is stopped, dequeued, and requeued. The scheduler publishes nothing between its pre-permit gate and the slot wait, so a test cannot know which side of that gate a stop lands on, and a row built on it would depend on timing. The waiter's release rests on the direct gate rows only. Loop row 4 pins the existing in-flight and terminal-error gates' treatment of a leftover hint; it does not prove marker release for a real slot waiter.
 
 Loop rows 2 and 4 name event shapes that were read from code, not observed. If the implemented trace differs, Apply stops and reports the trace; it does not relax an assertion into a negation.
 
-The loop rows and the process row spawn Git and a shell, so they stay opt-in behind `#[ignore]` and are selected by exact name prefix: four and one test. Strict validation reports the `--include-ignored` selector on these two verifications as a known migration warning; moving them into the default suite would break the repository's one-second test rule. The `heavy-tests` filter selects ten `preparing_is_` rows by source count (six default, four in `executor.rs`); nobody has run that filter at this base, so Apply records its result before editing.
+The loop rows and the process row spawn Git and a shell, so they stay opt-in behind `#[ignore]` and are selected by exact name prefix: four and one test. Strict validation reports the `--include-ignored` selector on these two verifications as a known migration warning; moving them into the default suite would break the repository's one-second test rule. The `heavy-tests` filter selects ten `preparing_is_` rows by source count (six default, four in `executor.rs`); the parent has now executed all ten successfully against unchanged runtime/executor blobs (evidence: /home/tumf/tmp/work/4v92-evidence/residual/parent-heavy-preparing-base.json). Apply still records its own base result before editing.
