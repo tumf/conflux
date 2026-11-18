@@ -23,7 +23,7 @@ The repository SHALL maintain bounded local tests that pin the separate semantic
 
 - **GIVEN** a disposable non-AI shell apply command with an owned child and externally recorded PIDs
 - **WHEN** the active change is stopped and dequeued and later admitted again
-- **THEN** the recorded leader and child no longer exist before dequeue commits
+- **THEN** the recorded leader and child are absent at the first observation of the committed dequeue; the test does not observe the internal pre-commit instant
 - **AND** exactly one further execution starts, with routing derived from the workspace
 
 #### Scenario: Stable verification

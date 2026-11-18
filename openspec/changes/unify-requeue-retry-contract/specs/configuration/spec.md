@@ -37,28 +37,41 @@ The configured `max_iterations` value SHALL be enforced by one per-change cumula
 
 ### Requirement: Iteration Limit Finish Status
 
-When one change exhausts its positive per-change Apply-dispatch budget, the sole budget owner SHALL record a typed `iteration_limit` outcome with the change ID, exact cumulative attempts, and configured maximum. CLI, TUI, and remote-controlled worktree run boundaries SHALL preserve that evidence through their existing sole finish-hook attempt. The record SHALL prevent further automatic dispatch inside the invocation that exhausted the budget. After that invocation settles as terminal Error, the record SHALL remain observational: it SHALL NOT block a later explicit retry while the scheduler task remains live, and only explicit retry SHALL consume it. No durable blocker SHALL be created.
+When one change exhausts its positive per-change Apply-dispatch budget, the sole budget owner SHALL record a typed `iteration_limit` outcome with the change ID, exact cumulative attempts **for the counter that was exhausted**, and configured maximum. A record not consumed by an accepted explicit retry SHALL remain available to the existing sole finish-hook owner through its attempt; hook failure SHALL NOT consume it. An accepted explicit retry may consume the old record before the run tail, so a later finish-hook SHALL NOT report that consumed record as a still-current iteration limit. The record SHALL prevent further automatic dispatch inside the invocation that exhausted the budget. After that invocation settles as terminal Error, an unconsumed record SHALL remain observational: it SHALL NOT block a later explicit retry while the scheduler task remains live, and only explicit retry SHALL consume it. No durable blocker SHALL be created.
 
 #### Scenario: All frontends preserve typed iteration-limit ownership
 
 - **GIVEN** the same per-change budget is exhausted through CLI, TUI, or remote-controlled execution
 - **WHEN** the outcome crosses the respective run boundary
 - **THEN** each boundary preserves `iteration_limit`
-- **AND** the sole `on_finish` owner receives the exact cumulative Apply count
+- **AND** when the record has not been consumed by an accepted explicit retry, the sole `on_finish` owner receives the exact Apply count for the exhausted counter
 - **AND** no inner and outer owner invoke `on_finish` twice
 
-#### Scenario: Settled evidence stays observable without gating retry
+#### Scenario: Unconsumed evidence survives to finish-hook ownership
+
+- **GIVEN** an invocation recorded typed iteration-limit evidence and no explicit retry consumed it
+- **WHEN** the sole finish hook is pending or running
+- **THEN** the record stays available to that owner through its attempt
+- **AND** the settled error is not automatically redispatched
+
+#### Scenario: Explicit retry consumes the prior evidence
 
 - **GIVEN** an invocation recorded typed iteration-limit evidence and settled as terminal Error
 - **AND** the persistent scheduler task remains live
-- **WHEN** no explicit retry has been accepted
-- **THEN** the record and error remain observable and the change is not redispatched
-- **WHEN** an explicit retry is accepted
-- **THEN** the record is consumed with the terminal Error and the next invocation receives a fresh budget
+- **WHEN** an explicit retry of that settled error is accepted
+- **THEN** the prior record is consumed with the terminal Error and the next invocation receives a fresh budget
+- **AND** a later finish hook does not report the consumed record as a current iteration limit
 
-#### Scenario: Hook failure does not create a blocker
+#### Scenario: Hook failure does not consume evidence
 
-- **GIVEN** the finish-hook owner observed typed iteration-limit evidence
+- **GIVEN** an unconsumed iteration-limit record is available to the finish-hook owner
 - **WHEN** the hook command returns an error
 - **THEN** the boundary reports the hook error through existing behavior
-- **AND** no durable blocker is created
+- **AND** the hook failure does not consume the iteration-limit record or create a durable blocker
+
+#### Scenario: Retry racing an exited scheduler does not notify it
+
+- **GIVEN** a scheduler task has exited after a limited invocation
+- **WHEN** an explicit retry is accepted for the settled terminal Error
+- **THEN** the accepted retry is not notified into that exited scheduler
+- **AND** a later boundary re-derives routing from current workspace and Git evidence
