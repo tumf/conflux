@@ -35,7 +35,7 @@ verifications:
     execution_class: repository-local
     completion_role: change-blocking
   - id: foreign-id-process
-    requirement: A built client against a row-owned scripted Unix socket refuses foreign-ID success with the measured exit status and exact one-POST/one-original-ID-GET trace
+    requirement: Two real built-client rows against row-owned scripted Unix sockets pin a foreign-ID success refusal and an original-ID success control, each with measured exit status and exact one-POST/one-original-ID-GET trace
     phase: pre-integration
     owner: conflux-acceptance
     trigger: candidate-acceptance
@@ -63,7 +63,7 @@ verifications:
 
 ## Problem / Context
 
-At base `b2dca9013308b708e245443b91d75bbb214ee204`, `settle` polls the original command but then trusts the returned record's `command_id` without comparison. A same-incarnation record naming another ID can redirect a Running poll, turn a foreign success into exit 0, or trigger stale recomputation and another POST. The related draft `type-client-submit-certainty` currently bundles this public-incompatible D3 behavior with a typed ledger and opt-in evidence; that violates the original `conflux-rugm` separate-issue and single-adapter rollback conditions. This independent change is a proposal only, not authorization to implement, integrate, or alter the blocked Bead.
+At base `b2dca9013308b708e245443b91d75bbb214ee204`, `settle` polls the original command but then trusts the returned record's `command_id` without comparison. A same-incarnation record naming another ID can redirect a Running poll, turn a foreign success into exit 0, or trigger stale recomputation and another POST. The historical draft `type-client-submit-certainty` at `9854c3b2d` bundles this public-incompatible D3 behavior with a typed ledger and opt-in evidence; that violates the original `conflux-rugm` separate-issue and single-adapter rollback conditions. This independent change is a proposal only, not authorization to implement, integrate, or alter the blocked Bead.
 
 ## Proposed Solution
 
@@ -80,11 +80,11 @@ This is *one independently scoped OpenSpec change*, not a claim that reverting a
 
 ## Explicit Completion Conditions
 
-`src/client/control.rs::settle` contains the ID guard in one isolated edit; `client_foreign_id_guard` drives same-incarnation mismatches through the actual submit helper across all states and the different-incarnation precedence; `client_foreign_id_public` fixes before/after JSON/MCP fixture pairs; `client_foreign_id_process` measures a built client against a scripted socket. Existing accepted `client_command_certainty` tests run unedited. The four declared selectors must each select a nonzero stated row count, pass with no ignored tests. A rehearsal reverting just the guard on a pre-ledger candidate must restore the base behavior and all pre-change gates; if it needs another product edit, the single-adapter condition fails. The gate results and rehearsal are **planned**, not executed.
+`src/client/control.rs::settle` contains the ID guard in one isolated edit; `client_foreign_id_guard` drives same-incarnation mismatches through the actual submit helper across all states and the different-incarnation precedence; `client_foreign_id_public` fixes before/after JSON/MCP fixture pairs; `client_foreign_id_process` measures a built client against a scripted socket. Existing accepted `client_command_certainty` tests run unedited. The declared selectors select guard 18 rows, public 2 rows, process 2 rows, and the historical count measured before any edit (expected 25 by source reading), each with zero failures and zero ignored. `acceptance-matrix.md` fixes their arrangements, phases, and per-row obligations. A rehearsal reverting just the guard on a pre-ledger candidate must restore the base behavior and all pre-change gates; if it needs another product edit, the single-adapter condition fails. The gate results and rehearsal are **planned**, not executed.
 
 ## Boundaries / Dependencies
 
-This proposal has no hard OpenSpec dependency: it is based on the current source and can be implemented and tested independently. The existing `type-client-submit-certainty` draft assumes the guard and uses its changed public fixtures, but that draft is neither integrated nor independent yet. A hard dependency there would block until this change is integrated, **and** does not solve post-ledger rollback coupling. The two proposals must not be launched together on the assumption that separate IDs alone resolve that coupling. Owner code, server, transport, Web, `docs/client-command-certainty.md`, unrelated accepted tests, credential handling, and installed clients are not changed. Unknown behavior with old/deployed owners remains operationally unproven.
+This proposal has no hard OpenSpec dependency: it is based on the current source and can be implemented and tested independently. The revised `type-client-submit-certainty` draft declares this change as its hard dependency: it consumes the implemented guard and unchanged public fixture pairs only after this change is archived and base-integrated. Its own baseline rows run on that post-guard tree; it no longer implements or converts the guard. That dependency does not solve post-ledger rollback coupling. The two proposals cannot be implemented in parallel; the ledger remains implementation-blocked on the original rollback criterion even after this dependency is satisfied. Proposal co-location is not integration of either implementation. Owner code, server, transport, Web, `docs/client-command-certainty.md`, unrelated accepted tests, credential handling, and installed clients are not changed. Unknown behavior with old/deployed owners remains operationally unproven.
 
 ## Future Work / Authority
 
