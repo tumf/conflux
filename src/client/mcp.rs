@@ -1552,3 +1552,141 @@ mod tests {
         }
     }
 }
+
+/// FPUB2: the same eight paired envelopes through the existing MCP dispatch.
+///
+/// Conversion only: a scripted host answers with each fixed literal, so no
+/// production guard runs and no refresh tool is added (FG17 is converted
+/// through `cflx_control` like the rest). `isError` follows `ok`, which is the
+/// only reason it moves for the success-to-failure pairs.
+#[cfg(test)]
+mod client_foreign_id_public {
+    use super::*;
+    use crate::client::envelope::foreign_id_fixture as pairs;
+    use sha2::{Digest, Sha256};
+    use std::sync::Mutex;
+
+    /// A host that answers one fixed envelope and counts calls.
+    struct PairHost {
+        answer: ResultEnvelope,
+        calls: Mutex<usize>,
+    }
+
+    #[async_trait::async_trait]
+    impl ToolHost for PairHost {
+        async fn call(
+            &self,
+            _name: &str,
+            _arguments: &serde_json::Value,
+        ) -> Result<ResultEnvelope, ToolError> {
+            *self.calls.lock().unwrap() += 1;
+            Ok(self.answer.clone())
+        }
+    }
+
+    async fn respond(
+        session: &mut Session<PairHost>,
+        request: serde_json::Value,
+    ) -> serde_json::Value {
+        let frame = session
+            .handle(&request.to_string())
+            .await
+            .expect("a request with an id owes a response");
+        assert!(!frame.contains('\n'), "a frame must be one line: {frame}");
+        serde_json::from_str(&frame).expect("every response frame must be one JSON object")
+    }
+
+    async fn initialized(answer: ResultEnvelope) -> Session<PairHost> {
+        let mut session = Session::new(PairHost {
+            answer,
+            calls: Mutex::new(0),
+        });
+        let response = respond(
+            &mut session,
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 0, "method": "initialize",
+                "params": {"protocolVersion": PROTOCOL_VERSION, "capabilities": {}}
+            }),
+        )
+        .await;
+        assert!(response["result"].is_object());
+        session
+    }
+
+    /// SHA-256 of the `tools/list` result as served at the base.
+    const TOOLS_LIST_SHA256: &str =
+        "7fa4b70fc4f58af0bb727cd84d5f7b2e972649263ec5028c7b00db5554b0291c";
+
+    #[tokio::test]
+    async fn client_foreign_id_public_mcp_conversion_follows_each_pair() {
+        let rows: [(&str, &pairs::EnvelopePair, serde_json::Value); 8] = [
+            ("FG12", &pairs::FG12, serde_json::json!({"action": "start"})),
+            ("FG13", &pairs::FG13, serde_json::json!({"action": "start"})),
+            ("FG14", &pairs::FG14, serde_json::json!({"action": "start"})),
+            (
+                "FG15",
+                &pairs::FG15,
+                serde_json::json!({"action": "force_stop_change", "change_ids": ["alpha"]}),
+            ),
+            (
+                "FG16",
+                &pairs::FG16,
+                serde_json::json!({"action": "mark", "change_ids": ["alpha", "beta", "gamma"]}),
+            ),
+            ("FG17", &pairs::FG17, serde_json::json!({"action": "start"})),
+            ("FG18", &pairs::FG18, serde_json::json!({"action": "start"})),
+            ("FP2", &pairs::FP2, serde_json::json!({"action": "start"})),
+        ];
+        let mut is_error_moved = 0;
+        for (name, pair, arguments) in rows {
+            let mut is_error = Vec::new();
+            for (side, literal) in [("before", pair.before), ("after", pair.after)] {
+                let expected: serde_json::Value = serde_json::from_str(literal).unwrap();
+                let envelope: ResultEnvelope = serde_json::from_str(literal).unwrap();
+                let mut session = initialized(envelope.clone()).await;
+                let response = respond(
+                    &mut session,
+                    serde_json::json!({
+                        "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                        "params": {"name": "cflx_control", "arguments": arguments.clone()}
+                    }),
+                )
+                .await;
+                assert!(response.get("error").is_none(), "{name} {side}: {response}");
+                let result = &response["result"];
+                assert_eq!(result["isError"], !envelope.ok, "{name} {side}: isError");
+                assert_eq!(result["structuredContent"], expected, "{name} {side}");
+                let text = result["content"][0]["text"].as_str().unwrap();
+                let reparsed: serde_json::Value = serde_json::from_str(text).unwrap();
+                assert_eq!(reparsed, expected, "{name} {side}: text content");
+                assert_eq!(
+                    *session.host.calls.lock().unwrap(),
+                    1,
+                    "{name} {side}: one call"
+                );
+                is_error.push(result["isError"].as_bool().unwrap());
+            }
+            if is_error[0] != is_error[1] {
+                assert_eq!(is_error, [false, true], "{name}: success became failure");
+                is_error_moved += 1;
+            }
+        }
+        // FG12, FG13, FG15 and FG16 were successes at the base.
+        assert_eq!(is_error_moved, 4, "isError moves exactly where ok moves");
+
+        // The tool surface and its input schemas are unchanged.
+        let mut session = initialized(ResultEnvelope::new(
+            crate::client::envelope::Operation::Status,
+            crate::client::envelope::Outcome::Observed,
+        ))
+        .await;
+        let response = respond(
+            &mut session,
+            serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+        )
+        .await;
+        let rendered = serde_json::to_string(&response["result"]).unwrap();
+        let digest = format!("{:x}", Sha256::digest(rendered.as_bytes()));
+        assert_eq!(digest, TOOLS_LIST_SHA256, "tools/list is frozen");
+    }
+}

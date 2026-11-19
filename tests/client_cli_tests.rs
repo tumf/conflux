@@ -7449,6 +7449,387 @@ mod enabled {
         assert_eq!(spy.call_count(), 0);
         owner.stop().await;
     }
+
+    // ------------------------------------------------------------------------
+    // client_foreign_id_process
+    // ------------------------------------------------------------------------
+    //
+    // The foreign-command readback rows at the process boundary: the real built
+    // `cflx client start --json` against a row-owned scripted Unix socket.
+
+    /// Test-only expectation selector for this crate's foreign-ID rows: `true`
+    /// exactly when the tree contains the original-ID guard in
+    /// `client::control::settle`. Not a feature, `cfg`, environment variable or
+    /// runtime option. An integration crate cannot import the library's
+    /// `cfg(test)` constant, so it keeps its own.
+    const FOREIGN_ID_GUARD_INSTALLED: bool = true;
+
+    mod client_foreign_id_process {
+        use super::*;
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        /// One scripted exchange: the request expected next, and its reply.
+        struct Step {
+            method: &'static str,
+            path: &'static str,
+            status: u16,
+            json: &'static str,
+        }
+
+        const CAPABILITIES: &str = r#"{"api_version":"v2","instance_id":"i-test","commands":[],"transports":[],"error_codes":[],"limits":{"max_events":0,"max_logs":0,"max_commands":0,"max_idempotency_records":0,"command_record_ttl_secs":0,"max_correlation_id_len":0},"authentication_required":false,"command_execution":{"available":true},"execution_sinks":{"available":false,"max_command_args":0,"max_command_arg_len":0,"callback_timeout_ms":0,"max_callback_output_bytes":0},"proposal_subscriptions":{"available":true,"max_targets":64},"worktrees":{"operations":["list","detail","create","delete","merge","merge_abort","delete_confirmed","text","session"],"merge_conflict_recovery":"local_or_tui_required","merge_conflict_preserves_state":true,"delete_requires_teardown":true,"merge_abort":{"available":true,"command":"merge_worktree_abort_on_conflict","predicted_conflict_refused":true,"restore_verification":["head_equals_premerge","no_merge_head","root_clean"],"reasons":["predicted_conflict","conflict_aborted","abort_failed","restore_unknown","merge_failed","merged_hook_failed"]},"confirmed_delete":{"available":true,"command":"delete_worktree_confirmed","preview_route":"/api/v2/worktrees/{worktree_id}/delete-preview","permissions":["skip_teardown","discard_known_dirty","discard_commits_ahead"],"consent_fields":["branch","head","dirty","has_commits_ahead","has_ignored_content","merge_base","discardable_content_id","ignored_content_id"],"content_id_algorithm":"sha256","binds_ignored_content":true,"reasons":["branch_changed","identity_changed","head_moved","base_moved","dirty_changed","ahead_changed","ignored_changed","content_changed","dirty_unknown","ahead_unknown","content_unobservable","content_unbounded","nested_repository","main_worktree","root_busy","commits_ahead","dirty","ignored_content","teardown_failed","detached_head"]}},"parallel":{"max_concurrent":1,"vcs_backend":"git","blocked_reasons":[]},"proposal_refresh":{"preview_available":false,"preview_route":"","command":"","reasons":[]},"text_edit":{"available":false,"read_routes":[],"commands":[],"max_bytes":0,"max_path_bytes":0,"content_id_algorithm":"","excluded":[],"reasons":[]},"worktree_sessions":{"available":false,"commands":[],"routes":[],"max_running":0,"max_retained":0,"max_output_bytes":0,"max_runner_notices":null,"stdin":"","reasons":[],"event_types":[]},"completed_change_retention":{"available":false,"retained_statuses":[],"settling_statuses":[],"scope":""}}"#;
+        const INSTANCE: &str =
+            r#"{"instance_id":"i-test","started_at":"","pid":0,"version":"","api_version":"v2"}"#;
+        const CONTRACT: &str = r#"{"instance_id":"i-test","state_revision":1,"contract":null}"#;
+        const EXECUTION: &str = r#"{"instance_id":"i-test","state_revision":1,"event_sequence":1,"observed_at":"","process":{"app_mode":"select","scheduler_running":false,"has_active_work":false,"active_activities":[],"latest_log":null,"worktree_sessions_running":0},"changes":[]}"#;
+        const STATE: &str = r#"{"instance_id":"i-test","state_revision":1,"event_sequence":1,"snapshot":{"app_mode":"select","persistent_scheduler_idle":false,"is_resolving":false,"process_error":null,"parallel":{"max_concurrent":0,"vcs_backend":""},"changes":[],"totals":{"total":0,"completed":0,"in_progress":0,"pending":0},"run_clock":{"started_at":null,"ended_at":null,"elapsed_ms":null}}}"#;
+        /// POST: `start` admitted as Running under A on `i-test`.
+        const RUNNING_A: &str = r#"{"command_id":"c0ffee00000000000000000000000a01","instance_id":"i-test","type":"start","state":"running","expected_revision":1,"correlation_id":"corr-scripted","idempotency_key":"key-scripted","created_at":"2026-11-19T00:00:00Z"}"#;
+        /// Original-ID success.
+        const SUCCEEDED_A: &str = r#"{"command_id":"c0ffee00000000000000000000000a01","instance_id":"i-test","type":"start","state":"succeeded","expected_revision":1,"result_revision":2,"correlation_id":"corr-scripted","idempotency_key":"key-scripted","created_at":"2026-11-19T00:00:00Z"}"#;
+        /// Foreign-ID success on the same incarnation.
+        const SUCCEEDED_B: &str = r#"{"command_id":"badd0000000000000000000000000b01","instance_id":"i-test","type":"start","state":"succeeded","expected_revision":1,"result_revision":2,"correlation_id":"corr-scripted","idempotency_key":"key-scripted","created_at":"2026-11-19T00:00:00Z"}"#;
+        const GET_A: &str = "/api/v2/commands/c0ffee00000000000000000000000a01";
+
+        /// FP1: the original-ID GET answers a foreign-ID success.
+        const FP1: &[Step] = &[
+            Step {
+                method: "GET",
+                path: "/api/v2/capabilities",
+                status: 200,
+                json: CAPABILITIES,
+            },
+            Step {
+                method: "GET",
+                path: "/api/v2/instance",
+                status: 200,
+                json: INSTANCE,
+            },
+            Step {
+                method: "GET",
+                path: "/api/v2/execution-contract",
+                status: 200,
+                json: CONTRACT,
+            },
+            Step {
+                method: "GET",
+                path: "/api/v2/execution-status",
+                status: 200,
+                json: EXECUTION,
+            },
+            Step {
+                method: "GET",
+                path: "/api/v2/state",
+                status: 200,
+                json: STATE,
+            },
+            Step {
+                method: "POST",
+                path: "/api/v2/commands",
+                status: 202,
+                json: RUNNING_A,
+            },
+            Step {
+                method: "GET",
+                path: GET_A,
+                status: 200,
+                json: SUCCEEDED_B,
+            },
+        ];
+        /// FP2: the original-ID GET answers an original-ID success.
+        const FP2: &[Step] = &[
+            Step {
+                method: "GET",
+                path: "/api/v2/capabilities",
+                status: 200,
+                json: CAPABILITIES,
+            },
+            Step {
+                method: "GET",
+                path: "/api/v2/instance",
+                status: 200,
+                json: INSTANCE,
+            },
+            Step {
+                method: "GET",
+                path: "/api/v2/execution-contract",
+                status: 200,
+                json: CONTRACT,
+            },
+            Step {
+                method: "GET",
+                path: "/api/v2/execution-status",
+                status: 200,
+                json: EXECUTION,
+            },
+            Step {
+                method: "GET",
+                path: "/api/v2/state",
+                status: 200,
+                json: STATE,
+            },
+            Step {
+                method: "POST",
+                path: "/api/v2/commands",
+                status: 202,
+                json: RUNNING_A,
+            },
+            Step {
+                method: "GET",
+                path: GET_A,
+                status: 200,
+                json: SUCCEEDED_A,
+            },
+        ];
+
+        /// The exact requests both rows must send, in order: one observation,
+        /// one POST, one GET of the original ID — and nothing addressed to the
+        /// foreign ID, no resubmit, no second observation.
+        const TRACE: &[(&str, &str)] = &[
+            ("GET", "/api/v2/capabilities"),
+            ("GET", "/api/v2/instance"),
+            ("GET", "/api/v2/execution-contract"),
+            ("GET", "/api/v2/execution-status"),
+            ("GET", "/api/v2/state"),
+            ("POST", "/api/v2/commands"),
+            ("GET", GET_A),
+        ];
+
+        /// One expectation column: full stdout, full stderr, measured exit.
+        #[derive(Debug, PartialEq, Eq)]
+        struct Column {
+            stdout: &'static str,
+            stderr: &'static str,
+            exit: i32,
+        }
+
+        /// Base FP1 stdout; byte-identical to `envelope::foreign_id_fixture::FG12.before`.
+        const FP1_BASE_STDOUT: &str = r#"{"schema_version":1,"ok":true,"operation":"control_start","outcome":"accepted","instance_id":"i-test","message":"the owner accepted the shared 'start' intent","detail":{"action":"start","command_state":"succeeded","commands_submitted":[{"command":"start","command_id":"c0ffee00000000000000000000000a01"}],"detail":null,"result_revision":2}}
+"#;
+        /// Guarded FP1 stdout; byte-identical to `envelope::foreign_id_fixture::FG12.after`.
+        const FP1_GUARDED_STDOUT: &str = r#"{"schema_version":1,"ok":false,"operation":"control_start","outcome":"command_failed","instance_id":"i-test","message":"command 'c0ffee00000000000000000000000a01' readback named a different command; its effect is unknown and no second command was submitted","detail":{"action":"start","commands_submitted":[{"command":"start","command_id":"c0ffee00000000000000000000000a01"}]}}
+"#;
+        /// The existing, unchanged `client::emit` diagnostic for a non-ok
+        /// envelope: `cflx client: <outcome>: <message>`.
+        const FP1_GUARDED_STDERR: &str = "cflx client: command_failed: command 'c0ffee00000000000000000000000a01' readback named a different command; its effect is unknown and no second command was submitted\n";
+        /// FP2 stdout; byte-identical to `envelope::foreign_id_fixture::FP2`.
+        const FP2_STDOUT: &str = r#"{"schema_version":1,"ok":true,"operation":"control_start","outcome":"accepted","instance_id":"i-test","message":"the owner accepted the shared 'start' intent","detail":{"action":"start","command_state":"succeeded","commands_submitted":[{"command":"start","command_id":"c0ffee00000000000000000000000a01"}],"detail":null,"result_revision":2}}
+"#;
+
+        #[derive(Debug, Clone)]
+        struct Request {
+            method: String,
+            path: String,
+            body: String,
+        }
+
+        async fn read_request(stream: &mut tokio::net::UnixStream) -> Option<Request> {
+            const LIMIT: usize = 1024 * 1024;
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let head_end = loop {
+                if let Some(at) = raw.windows(4).position(|w: &[u8]| w == b"\r\n\r\n") {
+                    break at;
+                }
+                let read = stream.read(&mut chunk).await.ok()?;
+                if read == 0 || raw.len() + read > LIMIT {
+                    return None;
+                }
+                raw.extend_from_slice(&chunk[..read]);
+            };
+            let head = String::from_utf8(raw[..head_end].to_vec()).ok()?;
+            let mut lines = head.split("\r\n");
+            let mut request_line = lines.next()?.split(' ');
+            let method = request_line.next()?.to_string();
+            let path = request_line.next()?.to_string();
+            let length = lines
+                .filter_map(|line| line.split_once(':'))
+                .find(|(name, _)| name.trim().eq_ignore_ascii_case("content-length"))
+                .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            let mut body = raw[head_end + 4..].to_vec();
+            while body.len() < length {
+                let read = stream.read(&mut chunk).await.ok()?;
+                if read == 0 || body.len() + read > LIMIT {
+                    return None;
+                }
+                body.extend_from_slice(&chunk[..read]);
+            }
+            Some(Request {
+                method,
+                path,
+                body: String::from_utf8(body).ok()?,
+            })
+        }
+
+        /// Run the built `cflx client --unix-socket <row socket> start --json`
+        /// against a row-owned scripted peer, then retire the peer and its root.
+        async fn run_row(script: &'static [Step]) -> (Output, Vec<Request>) {
+            let root = tempfile::Builder::new()
+                .prefix("cflx-fid-proc-")
+                .tempdir()
+                .expect("a private socket root");
+            let socket = root.path().join("owner.sock");
+            let listener = tokio::net::UnixListener::bind(&socket).expect("binds the row socket");
+            let captured = Arc::new(Mutex::new(Vec::<Request>::new()));
+            let log = Arc::clone(&captured);
+            let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+            let peer = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = &mut stop_rx => break,
+                        accepted = listener.accept() => {
+                            let Ok((mut stream, _)) = accepted else { break };
+                            let Some(request) = read_request(&mut stream).await else {
+                                continue;
+                            };
+                            let index = {
+                                let mut log = log.lock().unwrap();
+                                log.push(request.clone());
+                                log.len() - 1
+                            };
+                            let (status, body) = match script.get(index) {
+                                Some(step)
+                                    if step.method == request.method
+                                        && step.path == request.path =>
+                                {
+                                    (step.status, step.json)
+                                }
+                                _ => (500, r#"{"scripted_peer":"unscripted request"}"#),
+                            };
+                            let raw = format!(
+                                "HTTP/1.1 {status} Scripted\r\nContent-Type: \
+                                 application/json\r\nContent-Length: {}\r\n\
+                                 Connection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(raw.as_bytes()).await;
+                            let _ = stream.shutdown().await;
+                        }
+                    }
+                }
+            });
+
+            // A neutral working directory: no repository, nothing to discover.
+            let cwd = tempfile::tempdir().expect("temp dir");
+            let path = socket.display().to_string();
+            let child = tokio::task::spawn_blocking({
+                let cwd = cwd.path().to_path_buf();
+                move || {
+                    run_cli(
+                        &cwd,
+                        &["client", "--unix-socket", &path, "start", "--json"],
+                        &[],
+                    )
+                }
+            });
+            // `Command::output` waits for and reaps the child before returning.
+            let output = tokio::time::timeout(Duration::from_secs(30), child)
+                .await
+                .expect("the client child must finish within its bound")
+                .expect("the client invocation must not panic");
+
+            let _ = stop_tx.send(());
+            tokio::time::timeout(Duration::from_secs(5), peer)
+                .await
+                .expect("the scripted peer must stop within its bound")
+                .expect("the scripted peer task joins cleanly");
+            drop(cwd);
+            let root_path = root.path().to_path_buf();
+            drop(root);
+            assert!(!root_path.exists(), "the socket root must be removed");
+            let captured = captured.lock().unwrap().clone();
+            (output, captured)
+        }
+
+        fn assert_trace(row: &str, captured: &[Request]) {
+            let trace: Vec<(&str, &str)> = captured
+                .iter()
+                .map(|request| (request.method.as_str(), request.path.as_str()))
+                .collect();
+            assert_eq!(trace, TRACE, "{row}: exact request sequence");
+            assert!(
+                captured
+                    .iter()
+                    .all(|request| !request.path.contains("badd0000000000000000000000000b01")),
+                "{row}: no request addresses the foreign ID"
+            );
+            let posts: Vec<&Request> = captured
+                .iter()
+                .filter(|request| request.method == "POST")
+                .collect();
+            assert_eq!(posts.len(), 1, "{row}: exactly one POST, no resubmit");
+            let body: serde_json::Value = serde_json::from_str(&posts[0].body).unwrap();
+            assert_eq!(body["type"], "start", "{row}: the shared start intent");
+            assert_eq!(body["expected_revision"], 1, "{row}: the observed revision");
+        }
+
+        fn measured(output: &Output) -> (String, String, i32) {
+            (
+                stdout_of(output),
+                stderr_of(output),
+                output
+                    .status
+                    .code()
+                    .expect("the child exited with a status"),
+            )
+        }
+
+        #[tokio::test]
+        async fn client_foreign_id_process_fp1_foreign_success_is_refused() {
+            let base = Column {
+                stdout: FP1_BASE_STDOUT,
+                stderr: "",
+                exit: 0,
+            };
+            let guarded = Column {
+                stdout: FP1_GUARDED_STDOUT,
+                stderr: FP1_GUARDED_STDERR,
+                exit: 14,
+            };
+            assert_ne!(base, guarded, "FP1: columns are declared different");
+            let expected = if FOREIGN_ID_GUARD_INSTALLED {
+                &guarded
+            } else {
+                &base
+            };
+
+            let (output, captured) = run_row(FP1).await;
+            let (stdout, stderr, exit) = measured(&output);
+            assert_eq!(stdout, expected.stdout, "FP1: full stdout envelope");
+            assert_eq!(stderr, expected.stderr, "FP1: stderr");
+            assert_eq!(exit, expected.exit, "FP1: measured exit status");
+            assert_trace("FP1", &captured);
+        }
+
+        #[tokio::test]
+        async fn client_foreign_id_process_fp2_original_success_is_unchanged() {
+            let base = Column {
+                stdout: FP2_STDOUT,
+                stderr: "",
+                exit: 0,
+            };
+            let guarded = Column {
+                stdout: FP2_STDOUT,
+                stderr: "",
+                exit: 0,
+            };
+            assert_eq!(base, guarded, "FP2: columns are declared identical");
+            let expected = if FOREIGN_ID_GUARD_INSTALLED {
+                &guarded
+            } else {
+                &base
+            };
+
+            let (output, captured) = run_row(FP2).await;
+            let (stdout, stderr, exit) = measured(&output);
+            assert_eq!(stdout, expected.stdout, "FP2: full stdout envelope");
+            assert_eq!(stderr, expected.stderr, "FP2: stderr");
+            assert_eq!(exit, expected.exit, "FP2: measured exit status");
+            assert_trace("FP2", &captured);
+        }
+    }
 }
 
 // ============================================================================

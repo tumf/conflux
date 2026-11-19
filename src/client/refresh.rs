@@ -320,3 +320,82 @@ fn result_detail(
     }
     detail
 }
+
+/// The refresh caller's foreign-command readback row (FG17).
+///
+/// Drives the real `refresh::run` apply against the fixed `FG17` arrangement
+/// from `control::foreign_id_fixture`; see the control module's rows for the
+/// two-column contract this row follows.
+#[cfg(test)]
+mod client_foreign_id_guard {
+    use super::*;
+    use crate::client::control::foreign_id_fixture::{self as fx, GUARD_INSTALLED};
+    use crate::client::control::foreign_id_harness::{bounded, trace, ScriptedPeer};
+    use crate::client::envelope::foreign_id_fixture as pairs;
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct Column {
+        envelope: &'static str,
+        exit: i32,
+        trace: &'static [&'static str],
+    }
+
+    const TRACE: &[&str] = &[
+        "OBSERVE",
+        "POST /api/v2/commands refresh_proposal alpha rev=1",
+        "GET /api/v2/commands/c0ffee00000000000000000000000a01",
+    ];
+
+    #[tokio::test]
+    async fn fg17_refresh_foreign_refusal_is_command_failed_without_its_result() {
+        let base = Column {
+            envelope: pairs::FG17.before,
+            exit: 28,
+            trace: TRACE,
+        };
+        let guarded = Column {
+            envelope: pairs::FG17.after,
+            exit: 14,
+            trace: TRACE,
+        };
+        assert_ne!(base, guarded, "FG17: columns are declared different");
+        let expected = if GUARD_INSTALLED { &guarded } else { &base };
+
+        let peer = ScriptedPeer::start(fx::FG17[0]);
+        let connection = peer.connection();
+        let envelope = bounded(run(
+            &connection,
+            "alpha",
+            "develop",
+            Form::Apply {
+                expected_source: "a".repeat(40),
+                expected_head: "b".repeat(40),
+            },
+        ))
+        .await;
+        let captured = peer.finish().await;
+
+        let rendered = envelope.to_json_line();
+        assert_eq!(rendered, expected.envelope, "FG17: envelope");
+        assert_eq!(envelope.exit_code(), expected.exit, "FG17: exit mapping");
+        assert_eq!(trace(&captured), expected.trace, "FG17: requests");
+        assert!(
+            !rendered.contains("Bearer"),
+            "FG17: no credential in output"
+        );
+        if GUARD_INSTALLED {
+            assert!(
+                !rendered.contains(fx::FOREIGN_RESULT),
+                "FG17: foreign result absent"
+            );
+            assert!(
+                !rendered.contains(fx::FOREIGN_DETAIL),
+                "FG17: foreign detail absent"
+            );
+            assert!(
+                !rendered.contains(fx::FOREIGN_ID),
+                "FG17: foreign ID not published"
+            );
+        }
+    }
+}
