@@ -11,11 +11,11 @@ Planned only. No row below exists or has been executed. Base is `b2dca9013308b70
 | `cargo test --locked --test client_cli_tests client_foreign_id_process -- --test-threads=1` | `tests/client_cli_tests.rs::enabled`, real child process / scripted peer | 2 |
 | `cargo test --locked --lib client_command_certainty -- --test-threads=1` | unchanged accepted modules | measure before edit; expected 25, report a different measured count rather than editing assertions |
 
-No ignored tests, zero selected rows, or count mismatch is accepted. Table-driven subcases within a named Rust test do not increase the selector count. Rows are added before the guard and executed with base expectations; task 2 converts only the listed changed expectations while keeping scripts and pre-change literals. Public rows FPUB1/FPUB2 use the captured literals; the complete process assertions (output, stderr, exits, request absence and teardown) are written and run before the guard in task 1/1p. Task 2 alone converts FP1; FP2 is unchanged. Tasks 2p and 4 only execute the already-complete rows, without editing them. Thus the process test does not first appear after the behavior change.
+No ignored tests, zero selected rows, or count mismatch is accepted. Table-driven subcases within a named Rust test do not increase the selector count. Rows are added before the guard and executed with base expectations. Each FG row and FP1 holds both the Base and the Guarded column below as fixed literals from task 1 and asserts the one selected by its crate's test-only constant (`GUARD_INSTALLED` in the library, `FOREIGN_ID_GUARD_INSTALLED` in the integration crate; both `false` at task 1). Task 2 converts only by setting those constants to `true`, keeping scripts and both literals unedited. Non-vacuity: rows whose columns are declared different (FG01–FG08, FG12–FG17, FP1) assert that the two literals differ, rows declared identical (FG09–FG11, FG18, FP2) assert identity, and a constant that disagrees with the product fails the declared-different rows. Public rows FPUB1/FPUB2 use the captured literals; the complete process assertions (output, stderr, exits, request absence and teardown) are written and run before the guard in task 1/1p. Task 2 alone converts FP1; FP2 is unchanged. Tasks 2p and 4 only execute the already-complete rows, without editing them. Thus the process test does not first appear after the behavior change.
 
 ## Core and caller rows
 
-A is the original owner-issued command ID; B differs. I is the expected incarnation; O differs. Each row captures requests and the full returned value, not just an error string.
+A is the original owner-issued command ID; B differs. I is the expected incarnation; O differs. Each row captures requests and the full returned value, not just an error string. In the Guarded column "1 GET A" is what the capture shows; it results from the guard returning before another poll is formatted, not from a pinned cursor, and no row may rely on a cursor that would survive the guard's removal.
 
 | ID | Arrangement | Base | Guarded |
 | --- | --- | --- | --- |
@@ -48,3 +48,16 @@ FG01–FG11 and FG12–FG16/FG18 live in `control.rs`; FG17 lives in `refresh.rs
 - FP2: same child command, but GET A returns succeeded A/I. Exit 0 and full stdout unchanged; same request counts. Both child and peer are gone before the socket root is removed.
 
 A unit fixture's mapping is not a measured CLI exit. Older/deployed owners, other caller-by-state combinations, real restart/eviction, the production settlement bounds, and crash-time ID retention remain unproven. After an isolated pre-ledger single-guard revert, rerun all 18 guard rows and 2 process rows with their retained pre-change expectations; the captured baseline must return. The 2 public fixture-conversion rows also run unedited against both retained literals; they do not execute the production guard and are insensitive to its removal. This is not evidence that a subsequent typed ledger can retain all of its contracts while the guard is removed.
+
+## Withdrawal configurations
+
+The reversible unit is task 2 only: the `original_id` capture, the guard body, its one call, and both selector constants. No row, arrangement, literal or pair is part of it. Counts are unique rows; a row executed in two configurations is still one row and the second execution is a configuration run, not an added test.
+
+| Configuration | How it is obtained | Rows executed here | Expected column | Owner of execution |
+| --- | --- | --- | --- | --- |
+| base | this change's candidate with the unit withdrawn (pre-ledger) | FG 18, FP 2, FPUB 2, historical | Base | this change's acceptance (Final Validation in tasks.md) |
+| guard-only | this change's candidate as implemented | FG 18, FP 2, FPUB 2, historical | Guarded | tasks 2, 2p, 3, 4, 5 |
+| combined | downstream typed core plus this guard; the only delivered combination | the same 18/2/2 unedited, plus downstream rows | Guarded | downstream change |
+| core-only | combined with only this unit withdrawn on an isolated candidate; never shipped, never a default, no runtime flag | the same 18/2/2 unedited, plus downstream rows | Base | downstream change's withdrawal gates |
+
+In every configuration the 18 FG rows and 2 FP rows run on exactly the same fixed arrangements; only the selected column differs. The post-core rows of the table are an acceptance design, not an executed result, and cannot be executed at this change's acceptance. A withdrawal in which any FG/FP row must be edited, or in which the Base column no longer matches, fails. Withdrawal does not undo any effect an owner already admitted, and with the unit withdrawn the client again follows a foreign ID, reports a foreign success as success, and recomputes or continues on a foreign record: those Base-column results are the disclosed restored risk, not a defect of the rows.
