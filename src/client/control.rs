@@ -996,6 +996,29 @@ pub(crate) async fn submit_and_settle_within(
     })
 }
 
+/// Refuse a same-incarnation record that names a command other than the one
+/// this invocation submitted.
+///
+/// The only identity decision in settlement, and deliberately one removable
+/// unit together with the `original_id` capture and its one call in
+/// [`settle`]: it runs after the incarnation check and before any state is
+/// interpreted, so it sees every record in every state. Its non-`Stale`
+/// `Failed` is what keeps unchanged callers from following the other ID,
+/// accepting its success, recomputing on its stale failure, or submitting
+/// later mark targets. The poll path is still formatted from the current
+/// record; it addresses the original ID only because a foreign record never
+/// survives to the next poll. Removing this unit restores the earlier
+/// behavior, in which all of those happen again.
+fn reject_foreign_readback(original_id: &str, record: &CommandRecord) -> Result<(), SubmitFailure> {
+    if record.command_id == original_id {
+        return Ok(());
+    }
+    Err(SubmitFailure::Failed(format!(
+        "command '{original_id}' readback named a different command; its effect is unknown and \
+         no second command was submitted"
+    )))
+}
+
 /// Poll one command record until it stops running.
 async fn settle(
     connection: &Connection,
@@ -1004,6 +1027,8 @@ async fn settle(
     settlement_timeout: std::time::Duration,
 ) -> Result<CommandRecord, SubmitFailure> {
     let mut record = record;
+    // The owner-issued ID of the POST record, captured once and never replaced.
+    let original_id = record.command_id.clone();
     let deadline = tokio::time::Instant::now() + settlement_timeout;
     loop {
         if record.instance_id != expected_instance {
@@ -1012,6 +1037,7 @@ async fn settle(
             // talking to, and that is the fact its next decision turns on.
             return Err(SubmitFailure::Restarted(record.instance_id.clone()));
         }
+        reject_foreign_readback(&original_id, &record)?;
         match record.state {
             CommandState::Succeeded | CommandState::NoOp => return Ok(record),
             CommandState::Failed => {
@@ -2391,5 +2417,1407 @@ mod tests {
                 );
             }
         }
+    }
+}
+
+// ============================================================================
+// Foreign-command readback: test-only fixture handoff
+// ============================================================================
+
+/// Fixed arrangements for the `client_foreign_id_guard` rows.
+///
+/// Test-only material, outside the `settle`-only production boundary: nothing
+/// here is compiled into a product build, performs I/O, or selects a test row.
+/// Each `FGnn` is one ordered request/response script per subcase. A script
+/// includes the base-only continuation when one exists (for example the GET of
+/// the foreign ID in `FG01`); a guarded client stops before consuming it, and
+/// the row's capture proves that. The arrangements stay byte-identical through
+/// any withdrawal of the guard; only [`GUARD_INSTALLED`] moves.
+///
+/// IDs: `A…a01` is the owner-issued command ID of the POST (`a02`/`a03` are
+/// later attempts, `a11`–`a13` the three mark targets), `badd…b01` is the
+/// foreign command a readback names instead. `i-test` is the expected
+/// incarnation, `i-replacement` a different one.
+#[cfg(test)]
+pub(crate) mod foreign_id_fixture {
+    /// Test-only expectation selector: `true` exactly when this tree contains
+    /// the original-ID guard in `settle`. Not a feature, `cfg`, environment
+    /// variable or runtime option; it selects nothing in the product. With the
+    /// constant and the product disagreeing, every row declared to differ
+    /// between its Base and Guarded columns fails.
+    pub(crate) const GUARD_INSTALLED: bool = true;
+
+    /// One scripted exchange: the request the peer expects next, and its reply.
+    pub(crate) struct ScriptStep {
+        pub method: &'static str,
+        pub path: &'static str,
+        pub response_status: u16,
+        pub response_json: &'static str,
+    }
+
+    /// The original owner-issued command ID.
+    pub(crate) const ORIGINAL_ID: &str = "c0ffee00000000000000000000000a01";
+    /// The foreign command ID a readback names instead.
+    pub(crate) const FOREIGN_ID: &str = "badd0000000000000000000000000b01";
+    /// The incarnation the observation publishes.
+    pub(crate) const INSTANCE: &str = "i-test";
+    /// A different incarnation.
+    pub(crate) const OTHER_INSTANCE: &str = "i-replacement";
+    /// The detail text a foreign refresh refusal record carries.
+    pub(crate) const FOREIGN_DETAIL: &str = "FOREIGN-DETAIL-SENTINEL";
+    /// The detail text inside a foreign refresh refusal's typed result.
+    pub(crate) const FOREIGN_RESULT: &str = "FOREIGN-RESULT-SENTINEL";
+
+    // ── Observation resources (serialized from `observation_for_test`) ──────
+    /// `GET /api/v2/capabilities`: command-capable, no refresh surface.
+    pub(crate) const CAPABILITIES: &str = r#"{"api_version":"v2","instance_id":"i-test","commands":[],"transports":[],"error_codes":[],"limits":{"max_events":0,"max_logs":0,"max_commands":0,"max_idempotency_records":0,"command_record_ttl_secs":0,"max_correlation_id_len":0},"authentication_required":false,"command_execution":{"available":true},"execution_sinks":{"available":false,"max_command_args":0,"max_command_arg_len":0,"callback_timeout_ms":0,"max_callback_output_bytes":0},"proposal_subscriptions":{"available":true,"max_targets":64},"worktrees":{"operations":["list","detail","create","delete","merge","merge_abort","delete_confirmed","text","session"],"merge_conflict_recovery":"local_or_tui_required","merge_conflict_preserves_state":true,"delete_requires_teardown":true,"merge_abort":{"available":true,"command":"merge_worktree_abort_on_conflict","predicted_conflict_refused":true,"restore_verification":["head_equals_premerge","no_merge_head","root_clean"],"reasons":["predicted_conflict","conflict_aborted","abort_failed","restore_unknown","merge_failed","merged_hook_failed"]},"confirmed_delete":{"available":true,"command":"delete_worktree_confirmed","preview_route":"/api/v2/worktrees/{worktree_id}/delete-preview","permissions":["skip_teardown","discard_known_dirty","discard_commits_ahead"],"consent_fields":["branch","head","dirty","has_commits_ahead","has_ignored_content","merge_base","discardable_content_id","ignored_content_id"],"content_id_algorithm":"sha256","binds_ignored_content":true,"reasons":["branch_changed","identity_changed","head_moved","base_moved","dirty_changed","ahead_changed","ignored_changed","content_changed","dirty_unknown","ahead_unknown","content_unobservable","content_unbounded","nested_repository","main_worktree","root_busy","commits_ahead","dirty","ignored_content","teardown_failed","detached_head"]}},"parallel":{"max_concurrent":1,"vcs_backend":"git","blocked_reasons":[]},"proposal_refresh":{"preview_available":false,"preview_route":"","command":"","reasons":[]},"text_edit":{"available":false,"read_routes":[],"commands":[],"max_bytes":0,"max_path_bytes":0,"content_id_algorithm":"","excluded":[],"reasons":[]},"worktree_sessions":{"available":false,"commands":[],"routes":[],"max_running":0,"max_retained":0,"max_output_bytes":0,"max_runner_notices":null,"stdin":"","reasons":[],"event_types":[]},"completed_change_retention":{"available":false,"retained_statuses":[],"settling_statuses":[],"scope":""}}"#;
+    /// `GET /api/v2/capabilities` advertising the `refresh_proposal` command.
+    pub(crate) const CAPABILITIES_REFRESH: &str = r#"{"api_version":"v2","instance_id":"i-test","commands":["refresh_proposal"],"transports":[],"error_codes":[],"limits":{"max_events":0,"max_logs":0,"max_commands":0,"max_idempotency_records":0,"command_record_ttl_secs":0,"max_correlation_id_len":0},"authentication_required":false,"command_execution":{"available":true},"execution_sinks":{"available":false,"max_command_args":0,"max_command_arg_len":0,"callback_timeout_ms":0,"max_callback_output_bytes":0},"proposal_subscriptions":{"available":true,"max_targets":64},"worktrees":{"operations":["list","detail","create","delete","merge","merge_abort","delete_confirmed","text","session"],"merge_conflict_recovery":"local_or_tui_required","merge_conflict_preserves_state":true,"delete_requires_teardown":true,"merge_abort":{"available":true,"command":"merge_worktree_abort_on_conflict","predicted_conflict_refused":true,"restore_verification":["head_equals_premerge","no_merge_head","root_clean"],"reasons":["predicted_conflict","conflict_aborted","abort_failed","restore_unknown","merge_failed","merged_hook_failed"]},"confirmed_delete":{"available":true,"command":"delete_worktree_confirmed","preview_route":"/api/v2/worktrees/{worktree_id}/delete-preview","permissions":["skip_teardown","discard_known_dirty","discard_commits_ahead"],"consent_fields":["branch","head","dirty","has_commits_ahead","has_ignored_content","merge_base","discardable_content_id","ignored_content_id"],"content_id_algorithm":"sha256","binds_ignored_content":true,"reasons":["branch_changed","identity_changed","head_moved","base_moved","dirty_changed","ahead_changed","ignored_changed","content_changed","dirty_unknown","ahead_unknown","content_unobservable","content_unbounded","nested_repository","main_worktree","root_busy","commits_ahead","dirty","ignored_content","teardown_failed","detached_head"]}},"parallel":{"max_concurrent":1,"vcs_backend":"git","blocked_reasons":[]},"proposal_refresh":{"preview_available":true,"preview_route":"/api/v2/proposals/{change_id}/refresh-preview","command":"refresh_proposal","reasons":[]},"text_edit":{"available":false,"read_routes":[],"commands":[],"max_bytes":0,"max_path_bytes":0,"content_id_algorithm":"","excluded":[],"reasons":[]},"worktree_sessions":{"available":false,"commands":[],"routes":[],"max_running":0,"max_retained":0,"max_output_bytes":0,"max_runner_notices":null,"stdin":"","reasons":[],"event_types":[]},"completed_change_retention":{"available":false,"retained_statuses":[],"settling_statuses":[],"scope":""}}"#;
+    /// `GET /api/v2/instance`.
+    pub(crate) const INSTANCE_JSON: &str =
+        r#"{"instance_id":"i-test","started_at":"","pid":0,"version":"","api_version":"v2"}"#;
+    /// `GET /api/v2/execution-contract`.
+    pub(crate) const CONTRACT: &str =
+        r#"{"instance_id":"i-test","state_revision":1,"contract":null}"#;
+    /// `GET /api/v2/execution-status`.
+    pub(crate) const EXECUTION: &str = r#"{"instance_id":"i-test","state_revision":1,"event_sequence":1,"observed_at":"","process":{"app_mode":"select","scheduler_running":false,"has_active_work":false,"active_activities":[],"latest_log":null,"worktree_sessions_running":0},"changes":[]}"#;
+    /// `GET /api/v2/state` tracking no change (lifecycle rows).
+    pub(crate) const STATE_EMPTY: &str = r#"{"instance_id":"i-test","state_revision":1,"event_sequence":1,"snapshot":{"app_mode":"select","persistent_scheduler_idle":false,"is_resolving":false,"process_error":null,"parallel":{"max_concurrent":0,"vcs_backend":""},"changes":[],"totals":{"total":0,"completed":0,"in_progress":0,"pending":0},"run_clock":{"started_at":null,"ended_at":null,"elapsed_ms":null}}}"#;
+    /// `GET /api/v2/state`: `alpha` applying with a live managed process (force-stop-change eligible).
+    pub(crate) const STATE_FORCE: &str = r#"{"instance_id":"i-test","state_revision":1,"event_sequence":1,"snapshot":{"app_mode":"select","persistent_scheduler_idle":false,"is_resolving":false,"process_error":null,"parallel":{"max_concurrent":0,"vcs_backend":""},"changes":[{"id":"alpha","display_status":"applying","progress_status":"pending","completed_tasks":0,"total_tasks":3,"progress_percent":0.0,"dependencies":[],"execution_marked":false,"queue_intent":"not_queued","attention":"none","blocker":null,"error_detail":null,"actions":{"set_execution_mark":{"allowed":true,"blocked_reason":null},"set_queue_intent":{"allowed":false,"blocked_reason":"status_immutable"},"retry_change":{"allowed":false,"blocked_reason":"no_retryable_evidence"},"stop_and_dequeue":{"allowed":true,"blocked_reason":null},"force_stop_change":{"allowed":true,"blocked_reason":null},"resolve_merge":{"allowed":false,"blocked_reason":"change_active"},"refresh_proposal":{"allowed":false,"blocked_reason":"target_active"}},"parallel":{"eligible":true,"blocked_reason":null},"timing":{"started_at":null,"completed_at":null,"elapsed_ms":null},"latest_activity":null,"worktree":null,"acceptance_provenance":null,"archive_complete":null,"net_active":null}],"totals":{"total":0,"completed":0,"in_progress":0,"pending":0},"run_clock":{"started_at":null,"ended_at":null,"elapsed_ms":null}}}"#;
+    /// `GET /api/v2/state`: `alpha`, `beta`, `gamma` unmarked and markable.
+    pub(crate) const STATE_MARK: &str = r#"{"instance_id":"i-test","state_revision":1,"event_sequence":1,"snapshot":{"app_mode":"select","persistent_scheduler_idle":false,"is_resolving":false,"process_error":null,"parallel":{"max_concurrent":0,"vcs_backend":""},"changes":[{"id":"alpha","display_status":"not queued","progress_status":"pending","completed_tasks":0,"total_tasks":3,"progress_percent":0.0,"dependencies":[],"execution_marked":false,"queue_intent":"not_queued","attention":"none","blocker":null,"error_detail":null,"actions":{"set_execution_mark":{"allowed":true,"blocked_reason":null},"set_queue_intent":{"allowed":false,"blocked_reason":"mode_has_no_queue"},"retry_change":{"allowed":false,"blocked_reason":"no_retryable_evidence"},"stop_and_dequeue":{"allowed":true,"blocked_reason":null},"force_stop_change":{"allowed":false,"blocked_reason":"not_admitted"},"resolve_merge":{"allowed":false,"blocked_reason":"not_merge_waiting"},"refresh_proposal":{"allowed":false,"blocked_reason":"no_candidate_worktree"}},"parallel":{"eligible":true,"blocked_reason":null},"timing":{"started_at":null,"completed_at":null,"elapsed_ms":null},"latest_activity":null,"worktree":null,"acceptance_provenance":null,"archive_complete":null,"net_active":null},{"id":"beta","display_status":"not queued","progress_status":"pending","completed_tasks":0,"total_tasks":3,"progress_percent":0.0,"dependencies":[],"execution_marked":false,"queue_intent":"not_queued","attention":"none","blocker":null,"error_detail":null,"actions":{"set_execution_mark":{"allowed":true,"blocked_reason":null},"set_queue_intent":{"allowed":false,"blocked_reason":"mode_has_no_queue"},"retry_change":{"allowed":false,"blocked_reason":"no_retryable_evidence"},"stop_and_dequeue":{"allowed":true,"blocked_reason":null},"force_stop_change":{"allowed":false,"blocked_reason":"not_admitted"},"resolve_merge":{"allowed":false,"blocked_reason":"not_merge_waiting"},"refresh_proposal":{"allowed":false,"blocked_reason":"no_candidate_worktree"}},"parallel":{"eligible":true,"blocked_reason":null},"timing":{"started_at":null,"completed_at":null,"elapsed_ms":null},"latest_activity":null,"worktree":null,"acceptance_provenance":null,"archive_complete":null,"net_active":null},{"id":"gamma","display_status":"not queued","progress_status":"pending","completed_tasks":0,"total_tasks":3,"progress_percent":0.0,"dependencies":[],"execution_marked":false,"queue_intent":"not_queued","attention":"none","blocker":null,"error_detail":null,"actions":{"set_execution_mark":{"allowed":true,"blocked_reason":null},"set_queue_intent":{"allowed":false,"blocked_reason":"mode_has_no_queue"},"retry_change":{"allowed":false,"blocked_reason":"no_retryable_evidence"},"stop_and_dequeue":{"allowed":true,"blocked_reason":null},"force_stop_change":{"allowed":false,"blocked_reason":"not_admitted"},"resolve_merge":{"allowed":false,"blocked_reason":"not_merge_waiting"},"refresh_proposal":{"allowed":false,"blocked_reason":"no_candidate_worktree"}},"parallel":{"eligible":true,"blocked_reason":null},"timing":{"started_at":null,"completed_at":null,"elapsed_ms":null},"latest_activity":null,"worktree":null,"acceptance_provenance":null,"archive_complete":null,"net_active":null}],"totals":{"total":0,"completed":0,"in_progress":0,"pending":0},"run_clock":{"started_at":null,"ended_at":null,"elapsed_ms":null}}}"#;
+    /// `GET /api/v2/state`: `alpha` in `error` with a candidate worktree (refresh eligible).
+    pub(crate) const STATE_REFRESH: &str = r#"{"instance_id":"i-test","state_revision":1,"event_sequence":1,"snapshot":{"app_mode":"select","persistent_scheduler_idle":false,"is_resolving":false,"process_error":null,"parallel":{"max_concurrent":0,"vcs_backend":""},"changes":[{"id":"alpha","display_status":"error","progress_status":"pending","completed_tasks":0,"total_tasks":3,"progress_percent":0.0,"dependencies":[],"execution_marked":false,"queue_intent":"not_queued","attention":"none","blocker":null,"error_detail":null,"actions":{"set_execution_mark":{"allowed":true,"blocked_reason":null},"set_queue_intent":{"allowed":false,"blocked_reason":"mode_has_no_queue"},"retry_change":{"allowed":true,"blocked_reason":null},"stop_and_dequeue":{"allowed":true,"blocked_reason":null},"force_stop_change":{"allowed":false,"blocked_reason":"not_admitted"},"resolve_merge":{"allowed":false,"blocked_reason":"not_merge_waiting"},"refresh_proposal":{"allowed":true,"blocked_reason":null}},"parallel":{"eligible":true,"blocked_reason":null},"timing":{"started_at":null,"completed_at":null,"elapsed_ms":null},"latest_activity":null,"worktree":null,"acceptance_provenance":null,"archive_complete":null,"net_active":null}],"totals":{"total":0,"completed":0,"in_progress":0,"pending":0},"run_clock":{"started_at":null,"ended_at":null,"elapsed_ms":null}}}"#;
+
+    /// One serialized `CommandRecord`, in the field order the serializer
+    /// writes, so a decoded record re-serializes to the same bytes.
+    macro_rules! fid_record {
+        ($id:literal, $instance:literal, $type:literal, $state:literal, $revision:literal, $tail:literal) => {
+            concat!(
+                r#"{"command_id":""#,
+                $id,
+                r#"","instance_id":""#,
+                $instance,
+                r#"","type":""#,
+                $type,
+                r#"","state":""#,
+                $state,
+                r#"","expected_revision":1"#,
+                $revision,
+                r#","correlation_id":"corr-scripted","idempotency_key":"key-scripted","created_at":"2026-11-19T00:00:00Z""#,
+                $tail,
+                "}"
+            )
+        };
+    }
+
+    macro_rules! step {
+        ($method:literal, $path:expr, $status:literal, $json:expr) => {
+            ScriptStep {
+                method: $method,
+                path: $path,
+                response_status: $status,
+                response_json: $json,
+            }
+        };
+    }
+
+    const POST: &str = "/api/v2/commands";
+    const GET_A: &str = "/api/v2/commands/c0ffee00000000000000000000000a01";
+    const GET_A3: &str = "/api/v2/commands/c0ffee00000000000000000000000a03";
+    const GET_MARK_BETA: &str = "/api/v2/commands/c0ffee00000000000000000000000a12";
+    const GET_B: &str = "/api/v2/commands/badd0000000000000000000000000b01";
+
+    // ── Records ─────────────────────────────────────────────────────────────
+
+    /// POST: `start` admitted as Running under A on the expected incarnation.
+    pub(crate) const RUNNING_A: &str = fid_record!(
+        "c0ffee00000000000000000000000a01",
+        "i-test",
+        "start",
+        "running",
+        "",
+        ""
+    );
+    /// Original-ID success on the expected incarnation.
+    pub(crate) const SUCCEEDED_A: &str = fid_record!(
+        "c0ffee00000000000000000000000a01",
+        "i-test",
+        "start",
+        "succeeded",
+        r#","result_revision":2"#,
+        ""
+    );
+    /// Original-ID stale failure on the expected incarnation.
+    pub(crate) const STALE_A: &str = fid_record!(
+        "c0ffee00000000000000000000000a01",
+        "i-test",
+        "start",
+        "failed",
+        "",
+        r#","detail":"original stale detail","error_code":"stale_revision""#
+    );
+    const RUNNING_B: &str = fid_record!(
+        "badd0000000000000000000000000b01",
+        "i-test",
+        "start",
+        "running",
+        "",
+        ""
+    );
+    const SUCCEEDED_B: &str = fid_record!(
+        "badd0000000000000000000000000b01",
+        "i-test",
+        "start",
+        "succeeded",
+        r#","result_revision":2"#,
+        ""
+    );
+    const NOOP_B: &str = fid_record!(
+        "badd0000000000000000000000000b01",
+        "i-test",
+        "start",
+        "no_op",
+        r#","result_revision":2"#,
+        ""
+    );
+    const STALE_B: &str = fid_record!(
+        "badd0000000000000000000000000b01",
+        "i-test",
+        "start",
+        "failed",
+        "",
+        r#","detail":"foreign stale detail","error_code":"stale_revision""#
+    );
+    /// The foreign refusal record, with a typed result carrying a sentinel.
+    pub(crate) const REFUSED_B: &str = fid_record!(
+        "badd0000000000000000000000000b01",
+        "i-test",
+        "refresh_proposal",
+        "failed",
+        "",
+        r#","detail":"FOREIGN-DETAIL-SENTINEL","error_code":"refresh_refused","result":{"kind":"refresh_proposal","change_id":"alpha","outcome":null,"reason":"candidate_dirty","source_ref":"develop","source_commit":null,"source_blob":null,"candidate_head_before":null,"candidate_head_after":null,"candidate_blob_before":null,"path":"openspec/changes/alpha/proposal.md","effects":{"file_written":false,"staged":false,"committed":false,"clean_after":true},"hook_output_tail":null,"detail":"FOREIGN-RESULT-SENTINEL"}"#
+    );
+    const TARGET_INELIGIBLE_B: &str = fid_record!(
+        "badd0000000000000000000000000b01",
+        "i-test",
+        "start",
+        "failed",
+        "",
+        r#","detail":"foreign eligibility detail","error_code":"target_ineligible""#
+    );
+    const LIFECYCLE_CONFLICT_B: &str = fid_record!(
+        "badd0000000000000000000000000b01",
+        "i-test",
+        "start",
+        "failed",
+        "",
+        r#","detail":"foreign eligibility detail","error_code":"lifecycle_conflict""#
+    );
+    const ROOT_BUSY_B: &str = fid_record!(
+        "badd0000000000000000000000000b01",
+        "i-test",
+        "start",
+        "failed",
+        "",
+        r#","detail":"foreign eligibility detail","error_code":"root_busy""#
+    );
+    const EXECUTOR_UNBOUND_B: &str = fid_record!(
+        "badd0000000000000000000000000b01",
+        "i-test",
+        "start",
+        "failed",
+        "",
+        r#","detail":"foreign executor detail","error_code":"command_executor_unbound""#
+    );
+    const INTERNAL_ERROR_B: &str = fid_record!(
+        "badd0000000000000000000000000b01",
+        "i-test",
+        "start",
+        "failed",
+        "",
+        r#","detail":"FOREIGN-FREE-TEXT","error_code":"internal_error""#
+    );
+    const UNCODED_FAILURE_B: &str = fid_record!(
+        "badd0000000000000000000000000b01",
+        "i-test",
+        "start",
+        "failed",
+        "",
+        r#","detail":"FOREIGN-FREE-TEXT""#
+    );
+    const RUNNING_B_OTHER: &str = fid_record!(
+        "badd0000000000000000000000000b01",
+        "i-replacement",
+        "start",
+        "running",
+        "",
+        ""
+    );
+    const SUCCEEDED_B_OTHER: &str = fid_record!(
+        "badd0000000000000000000000000b01",
+        "i-replacement",
+        "start",
+        "succeeded",
+        r#","result_revision":2"#,
+        ""
+    );
+    const NOOP_B_OTHER: &str = fid_record!(
+        "badd0000000000000000000000000b01",
+        "i-replacement",
+        "start",
+        "no_op",
+        r#","result_revision":2"#,
+        ""
+    );
+    const STALE_B_OTHER: &str = fid_record!(
+        "badd0000000000000000000000000b01",
+        "i-replacement",
+        "start",
+        "failed",
+        "",
+        r#","detail":"foreign stale detail","error_code":"stale_revision""#
+    );
+    const ADMITTED_STALE_A: &str = STALE_A;
+    const ADMITTED_STALE_A2: &str = fid_record!(
+        "c0ffee00000000000000000000000a02",
+        "i-test",
+        "start",
+        "failed",
+        "",
+        r#","detail":"original stale detail","error_code":"stale_revision""#
+    );
+    const RUNNING_A3: &str = fid_record!(
+        "c0ffee00000000000000000000000a03",
+        "i-test",
+        "start",
+        "running",
+        "",
+        ""
+    );
+    const SUCCEEDED_A2: &str = fid_record!(
+        "c0ffee00000000000000000000000a02",
+        "i-test",
+        "start",
+        "succeeded",
+        r#","result_revision":2"#,
+        ""
+    );
+    const RUNNING_FORCE_A: &str = fid_record!(
+        "c0ffee00000000000000000000000a01",
+        "i-test",
+        "force_stop_change",
+        "running",
+        "",
+        ""
+    );
+    const RUNNING_REFRESH_A: &str = fid_record!(
+        "c0ffee00000000000000000000000a01",
+        "i-test",
+        "refresh_proposal",
+        "running",
+        "",
+        ""
+    );
+    const MARK_ALPHA_SUCCEEDED: &str = fid_record!(
+        "c0ffee00000000000000000000000a11",
+        "i-test",
+        "set_execution_mark",
+        "succeeded",
+        r#","result_revision":2"#,
+        ""
+    );
+    const MARK_BETA_RUNNING: &str = fid_record!(
+        "c0ffee00000000000000000000000a12",
+        "i-test",
+        "set_execution_mark",
+        "running",
+        "",
+        ""
+    );
+    const MARK_GAMMA_SUCCEEDED: &str = fid_record!(
+        "c0ffee00000000000000000000000a13",
+        "i-test",
+        "set_execution_mark",
+        "succeeded",
+        r#","result_revision":3"#,
+        ""
+    );
+
+    // ── Core rows: `submit_and_settle_within` ───────────────────────────────
+
+    /// Running B, then (base-only) a GET of B answering succeeded B.
+    pub(crate) const FG01: &[&[ScriptStep]] = &[&[
+        step!("POST", POST, 202, RUNNING_A),
+        step!("GET", GET_A, 200, RUNNING_B),
+        step!("GET", GET_B, 200, SUCCEEDED_B),
+    ]];
+    pub(crate) const FG02: &[&[ScriptStep]] = &[&[
+        step!("POST", POST, 202, RUNNING_A),
+        step!("GET", GET_A, 200, SUCCEEDED_B),
+    ]];
+    pub(crate) const FG03: &[&[ScriptStep]] = &[&[
+        step!("POST", POST, 202, RUNNING_A),
+        step!("GET", GET_A, 200, NOOP_B),
+    ]];
+    pub(crate) const FG04: &[&[ScriptStep]] = &[&[
+        step!("POST", POST, 202, RUNNING_A),
+        step!("GET", GET_A, 200, STALE_B),
+    ]];
+    pub(crate) const FG05: &[&[ScriptStep]] = &[&[
+        step!("POST", POST, 202, RUNNING_A),
+        step!("GET", GET_A, 200, REFUSED_B),
+    ]];
+    /// Subcases: `target_ineligible`, `lifecycle_conflict`, `root_busy`.
+    pub(crate) const FG06: &[&[ScriptStep]] = &[
+        &[
+            step!("POST", POST, 202, RUNNING_A),
+            step!("GET", GET_A, 200, TARGET_INELIGIBLE_B),
+        ],
+        &[
+            step!("POST", POST, 202, RUNNING_A),
+            step!("GET", GET_A, 200, LIFECYCLE_CONFLICT_B),
+        ],
+        &[
+            step!("POST", POST, 202, RUNNING_A),
+            step!("GET", GET_A, 200, ROOT_BUSY_B),
+        ],
+    ];
+    pub(crate) const FG07: &[&[ScriptStep]] = &[&[
+        step!("POST", POST, 202, RUNNING_A),
+        step!("GET", GET_A, 200, EXECUTOR_UNBOUND_B),
+    ]];
+    /// Subcases: `internal_error`, then no `error_code` at all.
+    pub(crate) const FG08: &[&[ScriptStep]] = &[
+        &[
+            step!("POST", POST, 202, RUNNING_A),
+            step!("GET", GET_A, 200, INTERNAL_ERROR_B),
+        ],
+        &[
+            step!("POST", POST, 202, RUNNING_A),
+            step!("GET", GET_A, 200, UNCODED_FAILURE_B),
+        ],
+    ];
+    /// Foreign ID on another incarnation; subcases Running, succeeded, no_op,
+    /// failed stale. The GET of B is a continuation no client may consume.
+    pub(crate) const FG09: &[&[ScriptStep]] = &[
+        &[
+            step!("POST", POST, 202, RUNNING_A),
+            step!("GET", GET_A, 200, RUNNING_B_OTHER),
+            step!("GET", GET_B, 200, SUCCEEDED_B_OTHER),
+        ],
+        &[
+            step!("POST", POST, 202, RUNNING_A),
+            step!("GET", GET_A, 200, SUCCEEDED_B_OTHER),
+        ],
+        &[
+            step!("POST", POST, 202, RUNNING_A),
+            step!("GET", GET_A, 200, NOOP_B_OTHER),
+        ],
+        &[
+            step!("POST", POST, 202, RUNNING_A),
+            step!("GET", GET_A, 200, STALE_B_OTHER),
+        ],
+    ];
+    pub(crate) const FG10: &[&[ScriptStep]] = &[&[
+        step!("POST", POST, 202, RUNNING_A),
+        step!("GET", GET_A, 200, SUCCEEDED_A),
+    ]];
+    pub(crate) const FG11: &[&[ScriptStep]] = &[&[
+        step!("POST", POST, 202, RUNNING_A),
+        step!("GET", GET_A, 200, STALE_A),
+    ]];
+
+    // ── Caller rows: the five observation reads, then commands ──────────────
+
+    macro_rules! observe {
+        (capabilities $json:expr) => {
+            step!("GET", "/api/v2/capabilities", 200, $json)
+        };
+        (instance) => {
+            step!("GET", "/api/v2/instance", 200, INSTANCE_JSON)
+        };
+        (contract) => {
+            step!("GET", "/api/v2/execution-contract", 200, CONTRACT)
+        };
+        (execution) => {
+            step!("GET", "/api/v2/execution-status", 200, EXECUTION)
+        };
+        (state $json:expr) => {
+            step!("GET", "/api/v2/state", 200, $json)
+        };
+    }
+
+    /// Lifecycle `start`; the first GET answers a foreign success.
+    pub(crate) const FG12: &[&[ScriptStep]] = &[&[
+        observe!(capabilities CAPABILITIES),
+        observe!(instance),
+        observe!(contract),
+        observe!(execution),
+        observe!(state STATE_EMPTY),
+        step!("POST", POST, 202, RUNNING_A),
+        step!("GET", GET_A, 200, SUCCEEDED_B),
+    ]];
+    /// Lifecycle `start`; foreign stale on the first attempt, after which the
+    /// peer can answer a second observation and a successful second POST.
+    pub(crate) const FG13: &[&[ScriptStep]] = &[&[
+        observe!(capabilities CAPABILITIES),
+        observe!(instance),
+        observe!(contract),
+        observe!(execution),
+        observe!(state STATE_EMPTY),
+        step!("POST", POST, 202, RUNNING_A),
+        step!("GET", GET_A, 200, STALE_B),
+        observe!(capabilities CAPABILITIES),
+        observe!(instance),
+        observe!(contract),
+        observe!(execution),
+        observe!(state STATE_EMPTY),
+        step!("POST", POST, 200, SUCCEEDED_A2),
+    ]];
+    /// Lifecycle `start`; two admitted-stale records, then Running A3 whose
+    /// readback is a foreign stale failure on the final attempt.
+    pub(crate) const FG14: &[&[ScriptStep]] = &[&[
+        observe!(capabilities CAPABILITIES),
+        observe!(instance),
+        observe!(contract),
+        observe!(execution),
+        observe!(state STATE_EMPTY),
+        step!("POST", POST, 409, ADMITTED_STALE_A),
+        observe!(capabilities CAPABILITIES),
+        observe!(instance),
+        observe!(contract),
+        observe!(execution),
+        observe!(state STATE_EMPTY),
+        step!("POST", POST, 409, ADMITTED_STALE_A2),
+        observe!(capabilities CAPABILITIES),
+        observe!(instance),
+        observe!(contract),
+        observe!(execution),
+        observe!(state STATE_EMPTY),
+        step!("POST", POST, 202, RUNNING_A3),
+        step!("GET", GET_A3, 200, STALE_B),
+    ]];
+    /// `force-stop-change alpha`; the first GET answers a foreign success.
+    pub(crate) const FG15: &[&[ScriptStep]] = &[&[
+        observe!(capabilities CAPABILITIES),
+        observe!(instance),
+        observe!(contract),
+        observe!(execution),
+        observe!(state STATE_FORCE),
+        step!("POST", POST, 202, RUNNING_FORCE_A),
+        step!("GET", GET_A, 200, SUCCEEDED_B),
+    ]];
+    /// `mark alpha beta gamma`; alpha succeeds, beta's GET answers a foreign
+    /// success, and gamma could succeed if it were ever submitted.
+    pub(crate) const FG16: &[&[ScriptStep]] = &[&[
+        observe!(capabilities CAPABILITIES),
+        observe!(instance),
+        observe!(contract),
+        observe!(execution),
+        observe!(state STATE_MARK),
+        step!("POST", POST, 200, MARK_ALPHA_SUCCEEDED),
+        step!("POST", POST, 202, MARK_BETA_RUNNING),
+        step!("GET", GET_MARK_BETA, 200, SUCCEEDED_B),
+        step!("POST", POST, 200, MARK_GAMMA_SUCCEEDED),
+    ]];
+    /// `refresh-proposal alpha` apply; the first GET answers a foreign
+    /// `refresh_refused` record whose typed result carries a sentinel.
+    /// Imported by the refresh row in `refresh.rs`.
+    pub(crate) const FG17: &[&[ScriptStep]] = &[&[
+        observe!(capabilities CAPABILITIES_REFRESH),
+        observe!(instance),
+        observe!(contract),
+        observe!(execution),
+        observe!(state STATE_REFRESH),
+        step!("POST", POST, 202, RUNNING_REFRESH_A),
+        step!("GET", GET_A, 200, REFUSED_B),
+    ]];
+    /// Lifecycle `start`; the GET answers a foreign success on another
+    /// incarnation, and a GET of B would succeed if anyone asked for it.
+    pub(crate) const FG18: &[&[ScriptStep]] = &[&[
+        observe!(capabilities CAPABILITIES),
+        observe!(instance),
+        observe!(contract),
+        observe!(execution),
+        observe!(state STATE_EMPTY),
+        step!("POST", POST, 202, RUNNING_A),
+        step!("GET", GET_A, 200, SUCCEEDED_B_OTHER),
+        step!("GET", GET_B, 200, SUCCEEDED_B_OTHER),
+    ]];
+}
+
+/// A bounded, row-owned scripted Unix-socket peer for the foreign-ID rows.
+///
+/// Test-only. The peer answers the `n`-th request with the `n`-th step of its
+/// script when method and path match, and records every request it saw. An
+/// unscripted or out-of-order request is answered `500` and still recorded, so
+/// a row's exact trace comparison fails on it rather than the peer hanging.
+/// The peer stays available until the client under test has returned, which
+/// is what lets a capture prove the *absence* of a further request.
+#[cfg(test)]
+pub(crate) mod foreign_id_harness {
+    use super::foreign_id_fixture::ScriptStep;
+    use crate::client::session::{connection_for_test, Connection};
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{UnixListener, UnixStream};
+
+    /// Per-row bound. A row that exceeds it fails; it never sleeps forever.
+    pub(crate) const ROW_BOUND: Duration = Duration::from_secs(5);
+
+    /// The five observation reads, in the order `observe` issues them.
+    const OBSERVATION: [&str; 5] = [
+        "/api/v2/capabilities",
+        "/api/v2/instance",
+        "/api/v2/execution-contract",
+        "/api/v2/execution-status",
+        "/api/v2/state",
+    ];
+
+    /// One request the peer observed.
+    #[derive(Debug, Clone)]
+    pub(crate) struct Captured {
+        pub method: String,
+        pub path: String,
+        pub body: String,
+    }
+
+    /// The peer: its listener task, socket root, and capture.
+    pub(crate) struct ScriptedPeer {
+        root: Option<tempfile::TempDir>,
+        socket: PathBuf,
+        captured: Arc<Mutex<Vec<Captured>>>,
+        shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+        task: Option<tokio::task::JoinHandle<()>>,
+    }
+
+    impl ScriptedPeer {
+        pub(crate) fn start(script: &'static [ScriptStep]) -> Self {
+            let root = tempfile::Builder::new()
+                .prefix("cflx-fid-")
+                .tempdir()
+                .expect("a private socket root");
+            let socket = root.path().join("owner.sock");
+            let listener = UnixListener::bind(&socket).expect("bind the scripted socket");
+            let captured = Arc::new(Mutex::new(Vec::new()));
+            let log = Arc::clone(&captured);
+            let (shutdown, mut stop) = tokio::sync::oneshot::channel::<()>();
+            let task = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = &mut stop => break,
+                        accepted = listener.accept() => {
+                            let Ok((mut stream, _)) = accepted else { break };
+                            let Some(request) = read_request(&mut stream).await else {
+                                continue;
+                            };
+                            let index = {
+                                let mut log = log.lock().unwrap();
+                                log.push(request.clone());
+                                log.len() - 1
+                            };
+                            let (status, body) = match script.get(index) {
+                                Some(step)
+                                    if step.method == request.method
+                                        && step.path == request.path =>
+                                {
+                                    (step.response_status, step.response_json)
+                                }
+                                _ => (500, r#"{"scripted_peer":"unscripted request"}"#),
+                            };
+                            let raw = format!(
+                                "HTTP/1.1 {status} Scripted\r\nContent-Type: \
+                                 application/json\r\nContent-Length: {}\r\n\
+                                 Connection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(raw.as_bytes()).await;
+                            let _ = stream.shutdown().await;
+                        }
+                    }
+                }
+            });
+            Self {
+                root: Some(root),
+                socket,
+                captured,
+                shutdown: Some(shutdown),
+                task: Some(task),
+            }
+        }
+
+        pub(crate) fn connection(&self) -> Connection {
+            connection_for_test(self.socket.clone())
+        }
+
+        /// Stop and join this row's listener, remove its socket root, and
+        /// return every request it observed, in order.
+        pub(crate) async fn finish(mut self) -> Vec<Captured> {
+            if let Some(shutdown) = self.shutdown.take() {
+                let _ = shutdown.send(());
+            }
+            if let Some(task) = self.task.take() {
+                task.await.expect("the scripted peer task joins cleanly");
+            }
+            let root = self.root.take().expect("the root is owned until finish");
+            let path = root.path().to_path_buf();
+            drop(root);
+            assert!(!path.exists(), "the socket root must be removed");
+            self.captured.lock().unwrap().clone()
+        }
+    }
+
+    impl Drop for ScriptedPeer {
+        /// A failing or timed-out row retires only its own listener.
+        fn drop(&mut self) {
+            if let Some(task) = self.task.take() {
+                task.abort();
+            }
+        }
+    }
+
+    async fn read_request(stream: &mut UnixStream) -> Option<Captured> {
+        const LIMIT: usize = 1024 * 1024;
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let head_end = loop {
+            if let Some(at) = raw.windows(4).position(|w: &[u8]| w == b"\r\n\r\n") {
+                break at;
+            }
+            let read = stream.read(&mut chunk).await.ok()?;
+            if read == 0 || raw.len() + read > LIMIT {
+                return None;
+            }
+            raw.extend_from_slice(&chunk[..read]);
+        };
+        let head = String::from_utf8(raw[..head_end].to_vec()).ok()?;
+        let mut lines = head.split("\r\n");
+        let mut request_line = lines.next()?.split(' ');
+        let method = request_line.next()?.to_string();
+        let path = request_line.next()?.to_string();
+        let length = lines
+            .filter_map(|line| line.split_once(':'))
+            .find(|(name, _)| name.trim().eq_ignore_ascii_case("content-length"))
+            .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        let mut body = raw[head_end + 4..].to_vec();
+        while body.len() < length {
+            let read = stream.read(&mut chunk).await.ok()?;
+            if read == 0 || body.len() + read > LIMIT {
+                return None;
+            }
+            body.extend_from_slice(&chunk[..read]);
+        }
+        Some(Captured {
+            method,
+            path,
+            body: String::from_utf8(body).ok()?,
+        })
+    }
+
+    /// Run one client call under the per-row bound.
+    pub(crate) async fn bounded<T>(future: impl std::future::Future<Output = T>) -> T {
+        tokio::time::timeout(ROW_BOUND, future)
+            .await
+            .expect("a foreign-ID row must finish within its bound")
+    }
+
+    /// Render a capture as a comparable trace.
+    ///
+    /// Five consecutive observation reads in `observe` order become
+    /// `OBSERVE`; a POST names its command type, target, and expected
+    /// revision; every other request is `METHOD path`.
+    pub(crate) fn trace(captured: &[Captured]) -> Vec<String> {
+        let mut rendered = Vec::new();
+        let mut at = 0;
+        while at < captured.len() {
+            let window = captured.get(at..at + OBSERVATION.len());
+            if let Some(window) = window {
+                if window
+                    .iter()
+                    .zip(OBSERVATION)
+                    .all(|(request, path)| request.method == "GET" && request.path == path)
+                {
+                    rendered.push("OBSERVE".to_string());
+                    at += OBSERVATION.len();
+                    continue;
+                }
+            }
+            let request = &captured[at];
+            if request.method == "POST" {
+                let body: serde_json::Value =
+                    serde_json::from_str(&request.body).unwrap_or(serde_json::Value::Null);
+                // `CommandRequest` flattens its command, so the discriminant
+                // and target sit beside `expected_revision`.
+                let target = body["change_id"]
+                    .as_str()
+                    .map(|id| format!(" {id}"))
+                    .unwrap_or_default();
+                rendered.push(format!(
+                    "POST {} {}{target} rev={}",
+                    request.path,
+                    body["type"].as_str().unwrap_or("?"),
+                    body["expected_revision"]
+                ));
+            } else {
+                rendered.push(format!("{} {}", request.method, request.path));
+            }
+            at += 1;
+        }
+        rendered
+    }
+}
+
+/// Foreign-command readback rows: the actual submit helper and the actual
+/// callers against row-owned scripted peers.
+///
+/// Every row holds two fixed expectation columns. *Base* is what this client
+/// did before the original-ID guard existed; *Guarded* is what it does with
+/// it. [`foreign_id_fixture::GUARD_INSTALLED`] selects which one is asserted,
+/// and each row also asserts that its two columns differ or are identical, as
+/// `acceptance-matrix.md` declares, so a row cannot pass vacuously. The peer is
+/// no owner: a pass is evidence about the client's handling of the scripted
+/// bytes and nothing about a real owner.
+#[cfg(test)]
+mod client_foreign_id_guard {
+    use super::foreign_id_fixture::{self as fx, ScriptStep, GUARD_INSTALLED};
+    use super::foreign_id_harness::{bounded, trace, Captured, ScriptedPeer};
+    use super::*;
+    use crate::client::envelope::foreign_id_fixture as pairs;
+    use crate::client::envelope::foreign_id_fixture::EnvelopePair;
+
+    const POST_START: &str = "POST /api/v2/commands start rev=1";
+    const GET_A: &str = "GET /api/v2/commands/c0ffee00000000000000000000000a01";
+    const GET_B: &str = "GET /api/v2/commands/badd0000000000000000000000000b01";
+    /// The guard's exact diagnostic for the original ID.
+    const MISMATCH: &str = "failed: command 'c0ffee00000000000000000000000a01' readback named a \
+                            different command; its effect is unknown and no second command was \
+                            submitted";
+
+    /// One expectation column of a core row.
+    #[derive(Debug, PartialEq, Eq)]
+    struct Column {
+        result: &'static str,
+        trace: &'static [&'static str],
+    }
+
+    /// Both columns of one subcase.
+    struct Subcase {
+        base: Column,
+        guarded: Column,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Columns {
+        Differ,
+        Identical,
+    }
+
+    fn selected<T>(base: T, guarded: T) -> T {
+        if GUARD_INSTALLED {
+            guarded
+        } else {
+            base
+        }
+    }
+
+    fn assert_declared<T: PartialEq + std::fmt::Debug>(
+        row: &str,
+        base: &T,
+        guarded: &T,
+        columns: Columns,
+    ) {
+        match columns {
+            Columns::Differ => assert_ne!(base, guarded, "{row}: columns are declared different"),
+            Columns::Identical => {
+                assert_eq!(base, guarded, "{row}: columns are declared identical")
+            }
+        }
+    }
+
+    /// A comparable rendering of the helper's full return value.
+    fn render(result: &Result<CommandRecord, SubmitFailure>) -> String {
+        match result {
+            Ok(record) => format!(
+                "ok {} {} {}",
+                serde_json::to_value(record.state)
+                    .unwrap()
+                    .as_str()
+                    .unwrap(),
+                record.command_id,
+                record.instance_id
+            ),
+            Err(SubmitFailure::Stale { current }) => format!("stale {current:?}"),
+            Err(SubmitFailure::ExecutorUnbound(message)) => format!("executor_unbound: {message}"),
+            Err(SubmitFailure::Ineligible(message)) => format!("ineligible: {message}"),
+            Err(SubmitFailure::Failed(message)) => format!("failed: {message}"),
+            Err(SubmitFailure::Restarted(observed)) => format!("restarted: {observed}"),
+            Err(SubmitFailure::Unauthenticated(message)) => format!("unauthenticated: {message}"),
+            Err(SubmitFailure::Transport(message)) => format!("transport: {message}"),
+            Err(SubmitFailure::Refused(record)) => {
+                let result_detail = match &record.result {
+                    Some(crate::web::remote_control_api::dto::CommandResult::RefreshProposal(
+                        result,
+                    )) => result.detail.clone().unwrap_or_default(),
+                    _ => String::new(),
+                };
+                format!(
+                    "refused: {} detail={} result={result_detail}",
+                    record.command_id,
+                    record.detail.clone().unwrap_or_default()
+                )
+            }
+        }
+    }
+
+    /// Drive `start` through the real `submit_and_settle_within`.
+    async fn submit_row(
+        script: &'static [ScriptStep],
+    ) -> (String, Vec<serde_json::Value>, Vec<Captured>) {
+        let peer = ScriptedPeer::start(script);
+        let connection = peer.connection();
+        let mut audit = Vec::new();
+        let result = bounded(submit_and_settle_within(
+            &connection,
+            CommandSpec::Start,
+            "start",
+            None,
+            1,
+            fx::INSTANCE,
+            &mut audit,
+            std::time::Duration::from_secs(2),
+        ))
+        .await;
+        let captured = peer.finish().await;
+        (render(&result), audit, captured)
+    }
+
+    async fn check_core(
+        row: &str,
+        scripts: &'static [&'static [ScriptStep]],
+        cases: &[Subcase],
+        columns: Columns,
+    ) {
+        assert_eq!(
+            scripts.len(),
+            cases.len(),
+            "{row}: one column pair per subcase"
+        );
+        for (index, (script, case)) in scripts.iter().zip(cases).enumerate() {
+            let row = format!("{row}[{index}]");
+            assert_declared(&row, &case.base, &case.guarded, columns);
+            let expected = selected(&case.base, &case.guarded);
+            let (result, audit, captured) = submit_row(script).await;
+            let rendered = trace(&captured);
+            assert_eq!(result, expected.result, "{row}: result");
+            assert_eq!(rendered, expected.trace, "{row}: requests");
+            // The audit is the POST's own owner-issued record and nothing else.
+            assert_eq!(
+                audit,
+                vec![serde_json::json!({"command": "start", "command_id": fx::ORIGINAL_ID})],
+                "{row}: audit"
+            );
+            assert_eq!(
+                captured
+                    .iter()
+                    .filter(|request| request.method == "POST")
+                    .count(),
+                1,
+                "{row}: one POST"
+            );
+            assert!(!result.contains("Bearer"), "{row}: no credential in output");
+            if GUARD_INSTALLED && columns == Columns::Differ {
+                assert!(
+                    !result.contains(fx::FOREIGN_ID),
+                    "{row}: foreign ID not published"
+                );
+                assert!(
+                    !result.contains("FOREIGN-"),
+                    "{row}: foreign text not surfaced"
+                );
+            }
+        }
+    }
+
+    // ── Core rows ───────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn fg01_running_foreign_readback_is_not_followed() {
+        check_core(
+            "FG01",
+            fx::FG01,
+            &[Subcase {
+                base: Column {
+                    result: "ok succeeded badd0000000000000000000000000b01 i-test",
+                    trace: &[POST_START, GET_A, GET_B],
+                },
+                guarded: Column {
+                    result: MISMATCH,
+                    trace: &[POST_START, GET_A],
+                },
+            }],
+            Columns::Differ,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn fg02_foreign_success_cannot_settle_this_command() {
+        check_core(
+            "FG02",
+            fx::FG02,
+            &[Subcase {
+                base: Column {
+                    result: "ok succeeded badd0000000000000000000000000b01 i-test",
+                    trace: &[POST_START, GET_A],
+                },
+                guarded: Column {
+                    result: MISMATCH,
+                    trace: &[POST_START, GET_A],
+                },
+            }],
+            Columns::Differ,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn fg03_foreign_no_op_cannot_settle_this_command() {
+        check_core(
+            "FG03",
+            fx::FG03,
+            &[Subcase {
+                base: Column {
+                    result: "ok no_op badd0000000000000000000000000b01 i-test",
+                    trace: &[POST_START, GET_A],
+                },
+                guarded: Column {
+                    result: MISMATCH,
+                    trace: &[POST_START, GET_A],
+                },
+            }],
+            Columns::Differ,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn fg04_foreign_stale_is_not_stale() {
+        check_core(
+            "FG04",
+            fx::FG04,
+            &[Subcase {
+                base: Column {
+                    result: "stale None",
+                    trace: &[POST_START, GET_A],
+                },
+                guarded: Column {
+                    result: MISMATCH,
+                    trace: &[POST_START, GET_A],
+                },
+            }],
+            Columns::Differ,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn fg05_foreign_refusal_result_is_not_surfaced() {
+        check_core(
+            "FG05",
+            fx::FG05,
+            &[Subcase {
+                base: Column {
+                    result: "refused: badd0000000000000000000000000b01 \
+                             detail=FOREIGN-DETAIL-SENTINEL result=FOREIGN-RESULT-SENTINEL",
+                    trace: &[POST_START, GET_A],
+                },
+                guarded: Column {
+                    result: MISMATCH,
+                    trace: &[POST_START, GET_A],
+                },
+            }],
+            Columns::Differ,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn fg06_foreign_eligibility_failures_are_not_ineligible() {
+        const BASE: Column = Column {
+            result: "ineligible: foreign eligibility detail",
+            trace: &[POST_START, GET_A],
+        };
+        const GUARDED: Column = Column {
+            result: MISMATCH,
+            trace: &[POST_START, GET_A],
+        };
+        check_core(
+            "FG06",
+            fx::FG06,
+            &[
+                Subcase {
+                    base: BASE,
+                    guarded: GUARDED,
+                },
+                Subcase {
+                    base: BASE,
+                    guarded: GUARDED,
+                },
+                Subcase {
+                    base: BASE,
+                    guarded: GUARDED,
+                },
+            ],
+            Columns::Differ,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn fg07_foreign_executor_unbound_is_not_executor_unbound() {
+        check_core(
+            "FG07",
+            fx::FG07,
+            &[Subcase {
+                base: Column {
+                    result: "executor_unbound: foreign executor detail",
+                    trace: &[POST_START, GET_A],
+                },
+                guarded: Column {
+                    result: MISMATCH,
+                    trace: &[POST_START, GET_A],
+                },
+            }],
+            Columns::Differ,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn fg08_foreign_generic_failure_text_is_not_surfaced() {
+        check_core(
+            "FG08",
+            fx::FG08,
+            &[
+                Subcase {
+                    base: Column {
+                        result: "failed: FOREIGN-FREE-TEXT (internal_error)",
+                        trace: &[POST_START, GET_A],
+                    },
+                    guarded: Column {
+                        result: MISMATCH,
+                        trace: &[POST_START, GET_A],
+                    },
+                },
+                Subcase {
+                    base: Column {
+                        result: "failed: FOREIGN-FREE-TEXT (unspecified)",
+                        trace: &[POST_START, GET_A],
+                    },
+                    guarded: Column {
+                        result: MISMATCH,
+                        trace: &[POST_START, GET_A],
+                    },
+                },
+            ],
+            Columns::Differ,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn fg09_other_incarnation_precedes_the_command_id_in_every_state() {
+        const RESTARTED: Column = Column {
+            result: "restarted: i-replacement",
+            trace: &[POST_START, GET_A],
+        };
+        const SAME: Column = Column {
+            result: "restarted: i-replacement",
+            trace: &[POST_START, GET_A],
+        };
+        check_core(
+            "FG09",
+            fx::FG09,
+            &[
+                Subcase {
+                    base: RESTARTED,
+                    guarded: SAME,
+                },
+                Subcase {
+                    base: RESTARTED,
+                    guarded: SAME,
+                },
+                Subcase {
+                    base: RESTARTED,
+                    guarded: SAME,
+                },
+                Subcase {
+                    base: RESTARTED,
+                    guarded: SAME,
+                },
+            ],
+            Columns::Identical,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn fg10_original_id_success_is_unchanged() {
+        check_core(
+            "FG10",
+            fx::FG10,
+            &[Subcase {
+                base: Column {
+                    result: "ok succeeded c0ffee00000000000000000000000a01 i-test",
+                    trace: &[POST_START, GET_A],
+                },
+                guarded: Column {
+                    result: "ok succeeded c0ffee00000000000000000000000a01 i-test",
+                    trace: &[POST_START, GET_A],
+                },
+            }],
+            Columns::Identical,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn fg11_original_id_stale_is_unchanged() {
+        check_core(
+            "FG11",
+            fx::FG11,
+            &[Subcase {
+                base: Column {
+                    result: "stale None",
+                    trace: &[POST_START, GET_A],
+                },
+                guarded: Column {
+                    result: "stale None",
+                    trace: &[POST_START, GET_A],
+                },
+            }],
+            Columns::Identical,
+        )
+        .await;
+    }
+
+    // ── Caller rows ─────────────────────────────────────────────────────────
+
+    /// One expectation column of a caller row: the full default envelope, the
+    /// library exit mapping, and the request trace.
+    #[derive(Debug, PartialEq, Eq)]
+    struct CallerColumn {
+        envelope: &'static str,
+        exit: i32,
+        trace: &'static [&'static str],
+    }
+
+    async fn check_caller(
+        row: &str,
+        script: &'static [&'static [ScriptStep]],
+        drive: Action,
+        targets: &[&str],
+        base: CallerColumn,
+        guarded: CallerColumn,
+        columns: Columns,
+    ) {
+        assert_eq!(script.len(), 1, "{row}: one arrangement");
+        assert_declared(row, &base, &guarded, columns);
+        let expected = selected(&base, &guarded);
+        let peer = ScriptedPeer::start(script[0]);
+        let connection = peer.connection();
+        let targets: Vec<String> = targets.iter().map(|id| id.to_string()).collect();
+        let envelope = bounded(run(&connection, drive, &targets)).await;
+        let captured = peer.finish().await;
+        assert_eq!(
+            envelope.to_json_line(),
+            expected.envelope,
+            "{row}: envelope"
+        );
+        assert_eq!(envelope.exit_code(), expected.exit, "{row}: exit mapping");
+        assert_eq!(trace(&captured), expected.trace, "{row}: requests");
+        let rendered = envelope.to_json_line();
+        assert!(
+            !rendered.contains("Bearer"),
+            "{row}: no credential in output"
+        );
+        if GUARD_INSTALLED && columns == Columns::Differ {
+            assert!(
+                !rendered.contains(fx::FOREIGN_ID),
+                "{row}: foreign ID not published"
+            );
+        }
+    }
+
+    fn envelope_columns(pair: &EnvelopePair) -> (&'static str, &'static str) {
+        (pair.before, pair.after)
+    }
+
+    #[tokio::test]
+    async fn fg12_lifecycle_foreign_success_is_command_failed() {
+        let (before, after) = envelope_columns(&pairs::FG12);
+        check_caller(
+            "FG12",
+            fx::FG12,
+            Action::Start,
+            &[],
+            CallerColumn {
+                envelope: before,
+                exit: 0,
+                trace: &["OBSERVE", POST_START, GET_A],
+            },
+            CallerColumn {
+                envelope: after,
+                exit: 14,
+                trace: &["OBSERVE", POST_START, GET_A],
+            },
+            Columns::Differ,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn fg13_lifecycle_foreign_stale_does_not_recompute() {
+        let (before, after) = envelope_columns(&pairs::FG13);
+        check_caller(
+            "FG13",
+            fx::FG13,
+            Action::Start,
+            &[],
+            CallerColumn {
+                envelope: before,
+                exit: 0,
+                trace: &["OBSERVE", POST_START, GET_A, "OBSERVE", POST_START],
+            },
+            CallerColumn {
+                envelope: after,
+                exit: 14,
+                trace: &["OBSERVE", POST_START, GET_A],
+            },
+            Columns::Differ,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn fg14_lifecycle_final_attempt_foreign_stale_is_not_revision_conflict() {
+        let (before, after) = envelope_columns(&pairs::FG14);
+        const TRACE: &[&str] = &[
+            "OBSERVE",
+            POST_START,
+            "OBSERVE",
+            POST_START,
+            "OBSERVE",
+            POST_START,
+            "GET /api/v2/commands/c0ffee00000000000000000000000a03",
+        ];
+        check_caller(
+            "FG14",
+            fx::FG14,
+            Action::Start,
+            &[],
+            CallerColumn {
+                envelope: before,
+                exit: 12,
+                trace: TRACE,
+            },
+            CallerColumn {
+                envelope: after,
+                exit: 14,
+                trace: TRACE,
+            },
+            Columns::Differ,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn fg15_force_stop_change_foreign_success_is_command_failed() {
+        let (before, after) = envelope_columns(&pairs::FG15);
+        const TRACE: &[&str] = &[
+            "OBSERVE",
+            "POST /api/v2/commands force_stop_change alpha rev=1",
+            GET_A,
+        ];
+        check_caller(
+            "FG15",
+            fx::FG15,
+            Action::ForceStopChange,
+            &["alpha"],
+            CallerColumn {
+                envelope: before,
+                exit: 0,
+                trace: TRACE,
+            },
+            CallerColumn {
+                envelope: after,
+                exit: 14,
+                trace: TRACE,
+            },
+            Columns::Differ,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn fg16_mark_foreign_success_stops_before_later_targets() {
+        let (before, after) = envelope_columns(&pairs::FG16);
+        check_caller(
+            "FG16",
+            fx::FG16,
+            Action::Mark,
+            &["alpha", "beta", "gamma"],
+            CallerColumn {
+                envelope: before,
+                exit: 0,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands set_execution_mark alpha rev=1",
+                    "POST /api/v2/commands set_execution_mark beta rev=2",
+                    "GET /api/v2/commands/c0ffee00000000000000000000000a12",
+                    "POST /api/v2/commands set_execution_mark gamma rev=2",
+                ],
+            },
+            CallerColumn {
+                envelope: after,
+                exit: 15,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands set_execution_mark alpha rev=1",
+                    "POST /api/v2/commands set_execution_mark beta rev=2",
+                    "GET /api/v2/commands/c0ffee00000000000000000000000a12",
+                ],
+            },
+            Columns::Differ,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn fg18_other_incarnation_foreign_success_stays_owner_restarted() {
+        let (before, after) = envelope_columns(&pairs::FG18);
+        check_caller(
+            "FG18",
+            fx::FG18,
+            Action::Start,
+            &[],
+            CallerColumn {
+                envelope: before,
+                exit: 8,
+                trace: &["OBSERVE", POST_START, GET_A],
+            },
+            CallerColumn {
+                envelope: after,
+                exit: 8,
+                trace: &["OBSERVE", POST_START, GET_A],
+            },
+            Columns::Identical,
+        )
+        .await;
     }
 }
