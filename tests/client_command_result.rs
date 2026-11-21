@@ -24,6 +24,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// Private receipt directories for spawned children; see the module.
+#[path = "support/receipt_isolation.rs"]
+mod receipt_isolation;
+use receipt_isolation::{ReceiptIsolation, RECEIPT_DIR_ENV};
+
 use async_trait::async_trait;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -66,10 +71,13 @@ const DOCUMENT_KEYS: [&str; 8] = [
 /// Run the compiled CLI to completion under [`GUARD`].
 fn run_cli(args: &[&str], env: &[(&str, &str)]) -> Output {
     let cwd = tempfile::tempdir().expect("a neutral working directory");
+    // Kept until this function returns, after the child has exited.
+    let receipts = ReceiptIsolation::new();
     let mut child = Command::new(env!("CARGO_BIN_EXE_cflx"))
         .args(args)
         .current_dir(cwd.path())
         .env_remove(TOKEN_ENV)
+        .env(RECEIPT_DIR_ENV, receipts.directory())
         .envs(env.iter().copied())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -180,15 +188,19 @@ struct McpHost {
     initialize: serde_json::Value,
     /// The server's working directory, kept for as long as it runs.
     _cwd: tempfile::TempDir,
+    /// The server's private receipt directory, kept for as long as it runs.
+    _receipts: ReceiptIsolation,
 }
 
 impl McpHost {
     fn spawn(args: &[&str], env: &[(&str, &str)]) -> Self {
         let cwd = tempfile::tempdir().expect("a neutral working directory");
+        let receipts = ReceiptIsolation::new();
         let mut child = Command::new(env!("CARGO_BIN_EXE_cflx"))
             .args(args)
             .current_dir(cwd.path())
             .env_remove(TOKEN_ENV)
+            .env(RECEIPT_DIR_ENV, receipts.directory())
             .envs(env.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -223,6 +235,7 @@ impl McpHost {
             finished,
             initialize: serde_json::Value::Null,
             _cwd: cwd,
+            _receipts: receipts,
         };
         let initialize = host.request(
             "initialize",

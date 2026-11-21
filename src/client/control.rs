@@ -1201,6 +1201,18 @@ async fn submit_observed(
     // same status with an `ApiError`. Reading the record first is what keeps a
     // settled `target_ineligible` from being reported as a generic failure.
     if let Ok(record) = response.json::<CommandRecord>() {
+        // The one point where an owner-issued ID is first held. Its external
+        // handle receipt is published here, before the audit entry, before
+        // settlement is polled, and before anything interprets the record, so
+        // an exit that later drops the ID (or a client that dies before its
+        // final output) leaves the handle behind. Write-only: the call returns
+        // nothing, and no later step reads what it wrote. A record read back
+        // by GET never reaches this line.
+        connection.record_command_handle(
+            &record.command_id,
+            expected_instance,
+            &record.instance_id,
+        );
         // The record is the owner's own proof that this command was admitted for
         // execution, so the audit is written here — before settlement is even
         // polled, let alone interpreted. Whether the command then succeeds

@@ -64,6 +64,8 @@ pub mod control;
 #[cfg(feature = "web-monitoring")]
 pub mod mcp;
 #[cfg(feature = "web-monitoring")]
+pub(crate) mod receipt;
+#[cfg(feature = "web-monitoring")]
 pub mod refresh;
 #[cfg(feature = "web-monitoring")]
 pub mod repo;

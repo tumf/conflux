@@ -25,6 +25,11 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+/// Private receipt directories for spawned children; see the module.
+#[path = "support/receipt_isolation.rs"]
+mod receipt_isolation;
+use receipt_isolation::{ReceiptIsolation, RECEIPT_DIR_ENV};
+
 use async_trait::async_trait;
 use chrono::Utc;
 
@@ -462,6 +467,8 @@ struct McpHost {
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     next_id: i64,
+    /// The server's private receipt directory, kept for as long as it runs.
+    _receipts: ReceiptIsolation,
 }
 
 impl McpHost {
@@ -479,9 +486,11 @@ impl McpHost {
     }
 
     fn spawn(cwd: &Path, args: &[&str]) -> Self {
+        let receipts = ReceiptIsolation::new();
         let mut child = Command::new(env!("CARGO_BIN_EXE_cflx"))
             .args(args)
             .current_dir(cwd)
+            .env(RECEIPT_DIR_ENV, receipts.directory())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -494,6 +503,7 @@ impl McpHost {
             stdin,
             stdout,
             next_id: 0,
+            _receipts: receipts,
         };
         let initialize = host.request(
             "initialize",
@@ -994,9 +1004,11 @@ fn mcp_subscribe_refuses_a_malformed_request_before_contacting_an_owner() {
 #[test]
 fn mcp_initialization_text_teaches_explicit_control_and_subscription() {
     let elsewhere = tempfile::tempdir().expect("temp dir");
+    let receipts = ReceiptIsolation::new();
     let mut child = Command::new(env!("CARGO_BIN_EXE_cflx"))
         .args(["client", "mcp"])
         .current_dir(elsewhere.path())
+        .env(RECEIPT_DIR_ENV, receipts.directory())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1510,9 +1522,11 @@ async fn mcp_terminates_on_a_newline_free_oversized_frame_without_dispatching() 
     let socket = repo.path().join("cflx-api.sock");
     let owner = Owner::start(&repo, socket.clone(), &["alpha"]).await;
 
+    let receipts = ReceiptIsolation::new();
     let mut child = Command::new(env!("CARGO_BIN_EXE_cflx"))
         .args(["client", "--unix-socket", socket.to_str().unwrap(), "mcp"])
         .current_dir(repo.path())
+        .env(RECEIPT_DIR_ENV, receipts.directory())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1565,9 +1579,11 @@ async fn mcp_refuses_tool_traffic_before_initialization_and_off_protocol_frames(
     let socket = repo.path().join("cflx-api.sock");
     let owner = Owner::start(&repo, socket.clone(), &["alpha"]).await;
 
+    let receipts = ReceiptIsolation::new();
     let mut child = Command::new(env!("CARGO_BIN_EXE_cflx"))
         .args(["client", "--unix-socket", socket.to_str().unwrap(), "mcp"])
         .current_dir(repo.path())
+        .env(RECEIPT_DIR_ENV, receipts.directory())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1940,7 +1956,9 @@ async fn wait_certifies_evidence_from_the_selected_project_and_is_absent_from_mc
     let b_path = project_b.path().to_path_buf();
     let cwd = a_path.clone();
     let completed = tokio::task::spawn_blocking(move || {
+        let receipts = ReceiptIsolation::new();
         Command::new(env!("CARGO_BIN_EXE_cflx"))
+            .env(RECEIPT_DIR_ENV, receipts.directory())
             .args([
                 "client",
                 "--project-dir",
@@ -1971,7 +1989,9 @@ async fn wait_certifies_evidence_from_the_selected_project_and_is_absent_from_mc
     // must time out rather than borrow project B's proof.
     let cwd = a_path.clone();
     let unproven = tokio::task::spawn_blocking(move || {
+        let receipts = ReceiptIsolation::new();
         Command::new(env!("CARGO_BIN_EXE_cflx"))
+            .env(RECEIPT_DIR_ENV, receipts.directory())
             .args([
                 "client",
                 "--project-dir",
