@@ -23,6 +23,45 @@ Rollback reverts Δ3, then Δ2, then Δ0, restoring the D3-integrated tree. No
 data, schema, owner, or persisted state migrates in either direction, and a
 source rollback undoes no effect an owner already admitted.
 
+### Parent validation and test-only corrections (2026-11-21)
+
+The parent independently exercised the committed implementation and corrected
+only test organization: `ea43a94b4` belongs to Δ2 and `f0d088198` belongs to Δ3.
+The two new CLI/evidence test modules use separate `cfg(test)` and
+`cfg(feature = "web-monitoring")` attributes, with the same conjunction, so the
+unchanged production-source inventory recognizes them as tests. EV-A5 keeps
+its CLI assertions; its two MCP startup assertions now run in MV1, in the
+MCP delta that owns the field. No assertion, expectation, row, or production
+behavior was removed. The archived matrix's EV-A5 description denotes this
+combined obligation, not a requirement to make Δ2 depend on Δ3.
+
+For source rollback, revert `f0d088198` before the original Δ3 commits and
+`ea43a94b4` before the original Δ2 commits, then revert Δ0. The isolated
+rehearsal first undid archive/checklist metadata, and restored the full
+pre-change tree `d9b7de670`. This validation note is separate documentation;
+revert it as well when an exact historical tree is required.
+
+On the corrected candidate `f0d088198`, the focused gates passed 440 test
+executions. The real per-delta reverts passed 243, 184, and 48 executions,
+respectively, with formatting and all-target/all-feature checks at each stage.
+The guard-only → base withdrawal passed 184 executions at unchanged Δ0;
+combined → core-only was repeated on the corrected candidate and passed 440.
+These are selector execution totals, not distinct-test counts. No withdrawn
+build was distributed or applied to a running owner.
+
+The default full suite returned 5,765 passed, 2 failed, and 229 ignored. The
+remaining wait-publication and completion-callback failures reproduced at the
+exact pre-change tree with the same assertions; this is not a full-suite pass.
+A supplemental all-target `--no-default-features` check also failed with the
+same ten compiler errors at that tree and remains unresolved. The corrected
+candidate passed formatting, all-target/all-feature clippy, and check.
+
+The post-ledger guard-withdrawal condition R6 is demonstrated only for these
+source and isolated configurations. The parent task remains open: flag-off ID
+loss, pre-final-emit crash loss, authorized same-ID/same-incarnation readback,
+older/running-owner compatibility, and production rollout are not established
+by these tests.
+
 ## The typed core observes and never controls
 
 Every decision stays in the unchanged control code: each caller's `match` on
@@ -160,8 +199,8 @@ result gives no such warning.
 The post-ledger single-adapter withdrawal (R6) is a candidate acceptance gate:
 it is shown only by real withdrawal runs on disposable candidates (guard-only →
 base before the typed code, combined → core-only on the final tree), never by
-this document. Until both phases have run on the implementation, R6 is
-unproven. Per-delta rollback is Δ3 → Δ2 → Δ0.
+this document alone. The parent validation above records both phases on their
+fixed source configurations. Per-delta rollback is Δ3 → Δ2 → Δ0.
 
 ## Residuals
 
@@ -175,8 +214,8 @@ Not fixed by this change, and kept open:
 - R4: idempotency keys are not published and there is no replay.
 - R5: behavior against older or deployed owners, real restarts, eviction, and
   the production bounds end to end is unproven.
-- R6: post-ledger single-adapter withdrawal remains unproven until the real
-  withdrawal phases pass.
+- R6 (source/isolated gate now demonstrated): both guard-withdrawal phases
+  passed as recorded above. This does not establish the R5 runtime claims.
 
 ## Rows
 
