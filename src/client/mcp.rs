@@ -2082,3 +2082,605 @@ mod client_submit_legacy {
         assert_eq!(list["result"], snapshot, "X06: tools/list");
     }
 }
+
+/// MCP evidence rows MV1–MV12 (acceptance-matrix section 11; gate M), tier
+/// mcp-fake-host: the real session and dispatch with a host that answers
+/// fixture envelopes and fixture evidence.
+#[cfg(all(test, feature = "web-monitoring"))]
+mod client_submit_mcp_evidence {
+    use super::client_evidence_base::{frame, initialize_literal, TOOLS_LIST_RESULT};
+    use super::*;
+    use crate::client::envelope::client_submit_legacy::FIXTURES;
+    use crate::client::envelope::{
+        CommandEvidence, EvidenceAttempt, EvidenceTarget, EvidencedEnvelope,
+    };
+    use std::sync::Mutex;
+
+    /// Answers one fixture envelope and, for `cflx_control`, one fixture
+    /// evidence; counts calls of each host method.
+    struct EvidenceHost {
+        envelope: ResultEnvelope,
+        evidence: Mutex<Vec<CommandEvidence>>,
+        calls: Mutex<usize>,
+        evidence_calls: Mutex<usize>,
+    }
+
+    impl EvidenceHost {
+        fn new(envelope: ResultEnvelope, evidence: Vec<CommandEvidence>) -> Self {
+            Self {
+                envelope,
+                evidence: Mutex::new(evidence),
+                calls: Mutex::new(0),
+                evidence_calls: Mutex::new(0),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ToolHost for EvidenceHost {
+        async fn call(
+            &self,
+            _name: &str,
+            _arguments: &serde_json::Value,
+        ) -> Result<ResultEnvelope, ToolError> {
+            *self.calls.lock().unwrap() += 1;
+            Ok(self.envelope.clone())
+        }
+
+        async fn call_with_evidence(
+            &self,
+            name: &str,
+            arguments: &serde_json::Value,
+        ) -> Result<(ResultEnvelope, Option<CommandEvidence>), ToolError> {
+            *self.evidence_calls.lock().unwrap() += 1;
+            if name != "cflx_control" {
+                return Ok((self.envelope.clone(), None));
+            }
+            if arguments.get("action").is_none() {
+                return Err(ToolError::new("the tool arguments were not accepted"));
+            }
+            let mut queue = self.evidence.lock().unwrap();
+            let evidence = (!queue.is_empty()).then(|| queue.remove(0));
+            Ok((self.envelope.clone(), evidence))
+        }
+    }
+
+    /// A host that only implements `call`: the default evidence method.
+    struct LegacyHost {
+        envelope: ResultEnvelope,
+        calls: Mutex<usize>,
+    }
+
+    #[async_trait::async_trait]
+    impl ToolHost for LegacyHost {
+        async fn call(
+            &self,
+            _name: &str,
+            _arguments: &serde_json::Value,
+        ) -> Result<ResultEnvelope, ToolError> {
+            *self.calls.lock().unwrap() += 1;
+            Ok(self.envelope.clone())
+        }
+    }
+
+    async fn session<H: ToolHost>(host: H, on: bool) -> Session<H> {
+        let mut session = Session::with_evidence(host, on);
+        let response = frame(
+            &mut session,
+            serde_json::json!({"jsonrpc": "2.0", "id": 0, "method": "initialize",
+                "params": {"protocolVersion": PROTOCOL_VERSION, "capabilities": {}}}),
+        )
+        .await;
+        assert!(response["result"].is_object());
+        session
+    }
+
+    async fn control<H: ToolHost>(
+        session: &mut Session<H>,
+        arguments: serde_json::Value,
+    ) -> serde_json::Value {
+        frame(
+            session,
+            serde_json::json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": {"name": "cflx_control", "arguments": arguments}}),
+        )
+        .await["result"]
+            .clone()
+    }
+
+    fn fixture(row: &str) -> ResultEnvelope {
+        let literal = FIXTURES
+            .iter()
+            .find(|f| f.row == row)
+            .expect("a fixture")
+            .literal;
+        serde_json::from_str(literal).unwrap()
+    }
+
+    fn attempt(
+        seq: usize,
+        certainty: &str,
+        command_id: Option<&str>,
+        reason: Option<&str>,
+    ) -> EvidenceAttempt {
+        EvidenceAttempt {
+            seq,
+            command: "start".to_string(),
+            change_id: None,
+            post: if command_id.is_some() || certainty == "refused_before_admission" {
+                "answered"
+            } else {
+                "no_usable_answer"
+            }
+            .to_string(),
+            post_status: (command_id.is_some() || certainty == "refused_before_admission")
+                .then_some(200),
+            admission: if command_id.is_some() {
+                "record"
+            } else if certainty == "refused_before_admission" {
+                "typed_refusal"
+            } else {
+                "none"
+            }
+            .to_string(),
+            code: None,
+            command_id: command_id.map(str::to_string),
+            issued_by: command_id.map(|_| "i-test".to_string()),
+            certainty: certainty.to_string(),
+            unknown_reason: reason.map(str::to_string),
+            readback_count: 0,
+            readback_status: None,
+            observed_instance_id: None,
+        }
+    }
+
+    fn evidence(attempts: Vec<EvidenceAttempt>, targets: Vec<EvidenceTarget>) -> CommandEvidence {
+        CommandEvidence {
+            version: 1,
+            collection_scope: crate::client::envelope::COLLECTION_SCOPE.to_string(),
+            expected_instance_id: Some("i-test".to_string()),
+            attempts,
+            targets,
+        }
+    }
+
+    fn target(id: &str, status: &str, attempts: &[usize]) -> EvidenceTarget {
+        EvidenceTarget {
+            change_id: id.to_string(),
+            status: status.to_string(),
+            attempts: attempts.to_vec(),
+        }
+    }
+
+    /// The five MV4–MV8 cases: fixture row, evidence, `isError`.
+    fn cases() -> Vec<(&'static str, CommandEvidence, bool)> {
+        vec![
+            (
+                "L-n1",
+                evidence(
+                    vec![attempt(
+                        0,
+                        "settled_success",
+                        Some("c0ffee00000000000000000000000c01"),
+                        None,
+                    )],
+                    vec![],
+                ),
+                false,
+            ),
+            (
+                "L.i",
+                evidence(
+                    vec![attempt(0, "refused_before_admission", None, None)],
+                    vec![],
+                ),
+                true,
+            ),
+            (
+                "L.e",
+                evidence(
+                    vec![attempt(0, "unknown", None, Some("post_no_usable_answer"))],
+                    vec![],
+                ),
+                true,
+            ),
+            (
+                "M-p1",
+                evidence(
+                    vec![
+                        attempt(
+                            0,
+                            "settled_success",
+                            Some("c0ffee00000000000000000000000d01"),
+                            None,
+                        ),
+                        attempt(
+                            1,
+                            "unknown",
+                            Some("c0ffee00000000000000000000000d02"),
+                            Some("running_at_deadline"),
+                        ),
+                    ],
+                    vec![
+                        target("alpha", "settled", &[0]),
+                        target("beta", "unknown", &[1]),
+                        target("gamma", "not_attempted", &[]),
+                    ],
+                ),
+                true,
+            ),
+            ("L-r2", evidence(vec![], vec![]), true),
+        ]
+    }
+
+    const ADVERTISEMENT_WORDS: [&str; 2] = ["command_evidence", "version 1"];
+
+    #[tokio::test]
+    async fn off_initialize_and_tools_list_equal_the_base_snapshot() {
+        let mut session = Session::with_evidence(
+            LegacyHost {
+                envelope: fixture("L-n1"),
+                calls: Mutex::new(0),
+            },
+            false,
+        );
+        let init = frame(&mut session, serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": PROTOCOL_VERSION}})).await;
+        let list = frame(
+            &mut session,
+            serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+        )
+        .await;
+        assert_eq!(
+            serde_json::to_string(&init["result"]).unwrap(),
+            initialize_literal(),
+            "MV1: initialize"
+        );
+        assert_eq!(
+            serde_json::to_string(&list["result"]).unwrap(),
+            TOOLS_LIST_RESULT,
+            "MV1: tools/list"
+        );
+    }
+
+    async fn descriptors(on: bool) -> (serde_json::Value, serde_json::Value) {
+        let mut session = Session::with_evidence(
+            LegacyHost {
+                envelope: fixture("L-n1"),
+                calls: Mutex::new(0),
+            },
+            on,
+        );
+        let init = frame(&mut session, serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": PROTOCOL_VERSION}})).await;
+        let list = frame(
+            &mut session,
+            serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+        )
+        .await;
+        (init["result"].clone(), list["result"].clone())
+    }
+
+    #[tokio::test]
+    async fn on_initialize_and_control_description_advertise_evidence() {
+        let (off_init, off_list) = descriptors(false).await;
+        let (on_init, on_list) = descriptors(true).await;
+        assert_eq!(
+            on_init["instructions"].as_str().unwrap(),
+            format!(
+                "{}{EVIDENCE_ADVERTISEMENT}",
+                off_init["instructions"].as_str().unwrap()
+            ),
+            "MV2: instructions"
+        );
+        for word in ADVERTISEMENT_WORDS {
+            assert!(
+                EVIDENCE_ADVERTISEMENT.contains(word),
+                "MV2: the sentence names {word}"
+            );
+        }
+        assert_eq!(on_init["capabilities"], off_init["capabilities"]);
+        assert_eq!(on_init["serverInfo"], off_init["serverInfo"]);
+        for (on_tool, off_tool) in on_list["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(off_list["tools"].as_array().unwrap())
+        {
+            assert_eq!(on_tool["name"], off_tool["name"]);
+            if on_tool["name"] == "cflx_control" {
+                assert_eq!(
+                    on_tool["description"].as_str().unwrap(),
+                    format!(
+                        "{}{EVIDENCE_ADVERTISEMENT}",
+                        off_tool["description"].as_str().unwrap()
+                    ),
+                    "MV2: cflx_control description"
+                );
+            } else {
+                assert_eq!(
+                    on_tool["description"], off_tool["description"],
+                    "MV2: other descriptions"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn on_input_schemas_equal_off_and_no_tool_is_added() {
+        let (_, off_list) = descriptors(false).await;
+        let (_, on_list) = descriptors(true).await;
+        let names: Vec<&str> = on_list["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, TOOL_NAMES.to_vec(), "MV3: tool names");
+        assert!(
+            !names.iter().any(|name| name.contains("refresh")),
+            "MV3: no refresh tool"
+        );
+        for (on_tool, off_tool) in on_list["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(off_list["tools"].as_array().unwrap())
+        {
+            assert_eq!(
+                on_tool["inputSchema"], off_tool["inputSchema"],
+                "MV3: input schema"
+            );
+            assert!(on_tool["inputSchema"]["properties"]
+                .get("command_evidence")
+                .is_none());
+        }
+    }
+
+    async fn on_case(index: usize) {
+        let (row, evidence, is_error) = cases().remove(index);
+        let envelope = fixture(row);
+        let mut session = session(
+            EvidenceHost::new(envelope.clone(), vec![evidence.clone()]),
+            true,
+        )
+        .await;
+        let result = control(&mut session, serde_json::json!({"action": "start"})).await;
+        let expected = serde_json::to_value(EvidencedEnvelope {
+            envelope: &envelope,
+            command_evidence: &evidence,
+        })
+        .unwrap();
+        assert_eq!(
+            result["structuredContent"], expected,
+            "MV {row}: structuredContent"
+        );
+        let text: serde_json::Value =
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(text, expected, "MV {row}: text copy");
+        assert_eq!(result["isError"], is_error, "MV {row}: isError");
+        assert_eq!(
+            *session.host.evidence_calls.lock().unwrap(),
+            1,
+            "MV {row}: one evidence call"
+        );
+        assert_eq!(
+            *session.host.calls.lock().unwrap(),
+            0,
+            "MV {row}: no second, plain call"
+        );
+    }
+
+    #[tokio::test]
+    async fn on_success_result_carries_evidence() {
+        on_case(0).await;
+    }
+
+    #[tokio::test]
+    async fn on_known_refusal_result_carries_evidence() {
+        on_case(1).await;
+    }
+
+    #[tokio::test]
+    async fn on_unknown_result_carries_evidence() {
+        on_case(2).await;
+    }
+
+    #[tokio::test]
+    async fn on_partial_result_carries_evidence() {
+        on_case(3).await;
+        let (_, evidence, _) = cases().remove(3);
+        let order: Vec<&str> = evidence
+            .targets
+            .iter()
+            .map(|t| t.change_id.as_str())
+            .collect();
+        assert_eq!(order, ["alpha", "beta", "gamma"], "MV7: target order");
+    }
+
+    #[tokio::test]
+    async fn on_empty_attempts_result_carries_evidence() {
+        on_case(4).await;
+    }
+
+    #[tokio::test]
+    async fn off_results_equal_the_default_fixtures() {
+        for (row, evidence, is_error) in cases() {
+            let envelope = fixture(row);
+            let mut session =
+                session(EvidenceHost::new(envelope.clone(), vec![evidence]), false).await;
+            let result = control(&mut session, serde_json::json!({"action": "start"})).await;
+            let literal = FIXTURES.iter().find(|f| f.row == row).unwrap().literal;
+            assert_eq!(
+                result["structuredContent"],
+                serde_json::from_str::<serde_json::Value>(literal).unwrap(),
+                "MV9 {row}"
+            );
+            assert!(result["structuredContent"]
+                .get("command_evidence")
+                .is_none());
+            assert_eq!(
+                result["content"][0]["text"], literal,
+                "MV9 {row}: text copy"
+            );
+            assert_eq!(result["isError"], is_error);
+            assert_eq!(
+                *session.host.evidence_calls.lock().unwrap(),
+                0,
+                "MV9 {row}: evidence method not called"
+            );
+            assert_eq!(*session.host.calls.lock().unwrap(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn on_other_tools_and_argument_errors_carry_no_evidence() {
+        let envelope = fixture("L-n1");
+        for (name, arguments) in [
+            ("cflx_status", serde_json::json!({})),
+            (
+                "cflx_subscribe",
+                serde_json::json!({"action": "get", "change_ids": ["alpha"]}),
+            ),
+            ("cflx_control", serde_json::json!({"change_ids": ["alpha"]})),
+        ] {
+            let mut results = Vec::new();
+            for on in [false, true] {
+                let mut session = session(EvidenceHost::new(envelope.clone(), vec![]), on).await;
+                let response = frame(&mut session, serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": name, "arguments": arguments}})).await;
+                results.push(response["result"].clone());
+            }
+            let rendered = results[1].to_string();
+            assert!(
+                !rendered.contains("command_evidence"),
+                "MV10 {name}: no evidence"
+            );
+            if name == "cflx_control" {
+                assert_eq!(results[1]["isError"], true, "MV10: the argument refusal");
+                assert_eq!(
+                    results[1]["content"][0]["text"],
+                    "the tool arguments were not accepted"
+                );
+            } else {
+                assert_eq!(results[0], results[1], "MV10 {name}: on equals off");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn evidence_is_local_to_each_call() {
+        let first = evidence(
+            vec![attempt(
+                0,
+                "settled_failure",
+                Some("c0ffee000000000000000000000000aa"),
+                None,
+            )],
+            vec![],
+        );
+        let second = evidence(
+            vec![attempt(
+                0,
+                "settled_success",
+                Some("c0ffee000000000000000000000000cc"),
+                None,
+            )],
+            vec![],
+        );
+        let mut session = session(
+            EvidenceHost::new(fixture("L-n1"), vec![first, second]),
+            true,
+        )
+        .await;
+        let (before_on, before_init) = (session.command_evidence, session.initialized);
+        let one = control(&mut session, serde_json::json!({"action": "start"})).await;
+        let two = control(&mut session, serde_json::json!({"action": "start"})).await;
+        assert!(one.to_string().contains("c0ffee000000000000000000000000aa"));
+        let two_rendered = two.to_string();
+        assert!(
+            two_rendered.contains("c0ffee000000000000000000000000cc"),
+            "MV11: its own ID"
+        );
+        assert!(
+            !two_rendered.contains("c0ffee000000000000000000000000aa"),
+            "MV11: not the previous call's"
+        );
+        assert_eq!(
+            two["structuredContent"]["command_evidence"]["attempts"][0]["seq"],
+            0
+        );
+        assert_eq!(
+            (session.command_evidence, session.initialized),
+            (before_on, before_init),
+            "MV11: only the startup flag and the handshake"
+        );
+    }
+
+    #[tokio::test]
+    async fn on_structured_content_keeps_d3_results() {
+        use crate::client::envelope::client_submit_legacy::CONSUMED_PAIRS;
+        for consumed in &CONSUMED_PAIRS {
+            let envelope: ResultEnvelope = serde_json::from_str(consumed.pair.after).unwrap();
+            let mismatch = EvidenceAttempt {
+                unknown_reason: Some("readback_identity_mismatch".to_string()),
+                readback_count: 1,
+                ..attempt(0, "unknown", Some("c0ffee00000000000000000000000a01"), None)
+            };
+            let mut session = session(
+                EvidenceHost::new(envelope.clone(), vec![evidence(vec![mismatch], vec![])]),
+                true,
+            )
+            .await;
+            let result = control(&mut session, serde_json::json!({"action": "start"})).await;
+            assert_eq!(
+                result["isError"], true,
+                "MV12 {}: isError as X08",
+                consumed.row
+            );
+            let mut default_keys = result["structuredContent"].clone();
+            default_keys
+                .as_object_mut()
+                .unwrap()
+                .remove("command_evidence");
+            assert_eq!(
+                default_keys,
+                serde_json::from_str::<serde_json::Value>(consumed.pair.after).unwrap(),
+                "MV12 {}",
+                consumed.row
+            );
+            assert!(
+                !result
+                    .to_string()
+                    .contains("badd0000000000000000000000000b01"),
+                "MV12 {}: original ID only",
+                consumed.row
+            );
+            // The default evidence method: one host call, no fabricated evidence.
+            let mut legacy = session_legacy(envelope.clone()).await;
+            let plain = control(&mut legacy, serde_json::json!({"action": "start"})).await;
+            assert_eq!(
+                *legacy.host.calls.lock().unwrap(),
+                1,
+                "MV12 {}: exactly one host call",
+                consumed.row
+            );
+            assert!(
+                plain["structuredContent"].get("command_evidence").is_none(),
+                "MV12: nothing fabricated"
+            );
+            assert_eq!(
+                plain["structuredContent"],
+                serde_json::from_str::<serde_json::Value>(consumed.pair.after).unwrap()
+            );
+        }
+    }
+
+    async fn session_legacy(envelope: ResultEnvelope) -> Session<LegacyHost> {
+        session(
+            LegacyHost {
+                envelope,
+                calls: Mutex::new(0),
+            },
+            true,
+        )
+        .await
+    }
+}
