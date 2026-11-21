@@ -168,7 +168,34 @@ pub trait ToolHost: Send + Sync {
         name: &str,
         arguments: &serde_json::Value,
     ) -> Result<ResultEnvelope, ToolError>;
+
+    /// Run one named tool and return its envelope with the `command_evidence`
+    /// of that one call, when the call reached the control operation.
+    ///
+    /// The default calls [`Self::call`] exactly once and reports no evidence,
+    /// so a host that predates the opt-in keeps working unedited. `None`
+    /// means "serialize the returned envelope"; the dispatcher never calls the
+    /// host a second time.
+    async fn call_with_evidence(
+        &self,
+        name: &str,
+        arguments: &serde_json::Value,
+    ) -> Result<
+        (
+            ResultEnvelope,
+            Option<crate::client::envelope::CommandEvidence>,
+        ),
+        ToolError,
+    > {
+        Ok((self.call(name, arguments).await?, None))
+    }
 }
+
+/// The sentence appended to the `initialize` instructions and to the
+/// `cflx_control` description when the server starts with the opt-in.
+pub const EVIDENCE_ADVERTISEMENT: &str = " Command evidence version 1 is enabled in \
+                                          command_evidence; unknown effects do not authorize \
+                                          resubmission.";
 
 /// The production host: every call goes through the same client modules the CLI
 /// uses, so a tool and a command cannot disagree about routing or truthfulness.
@@ -234,6 +261,63 @@ impl ClientToolHost {
     }
 }
 
+impl ClientToolHost {
+    /// One `cflx_control` call: the existing argument and route validation,
+    /// then exactly one control operation. With `with_evidence` the operation
+    /// runs through `run_reported` and its report is projected once; the
+    /// envelope is identical either way. Refusals before the operation carry
+    /// no evidence.
+    async fn control(
+        &self,
+        arguments: &serde_json::Value,
+        with_evidence: bool,
+    ) -> Result<
+        (
+            ResultEnvelope,
+            Option<crate::client::envelope::CommandEvidence>,
+        ),
+        ToolError,
+    > {
+        let args: ControlArgs = parse_args(arguments)?;
+        let action = crate::client::control::Action::parse(&args.action).ok_or_else(|| {
+            ToolError::new(format!(
+                "'{}' is not a control action; use one of mark, unmark, start, stop, \
+                 force_stop, or force_stop_change",
+                args.action
+            ))
+        })?;
+        let change_ids = validated_change_ids(&args.change_ids)?;
+        let operation = action.operation();
+        // Shape refusals are answered as the stable `usage_error`
+        // envelope rather than as a protocol error, because they are
+        // facts about the request a model has to read and correct — and
+        // they happen here, before any route is even resolved.
+        if let Err(message) = crate::client::control::validate_request(action, &change_ids) {
+            return Ok((usage_error(operation, message), None));
+        }
+        let route = self.route(&args.connection)?;
+        let connection = match self.connect(&route, &args.connection, operation) {
+            Ok(connection) => connection,
+            Err(envelope) => return Ok((*envelope, None)),
+        };
+        if !with_evidence {
+            return Ok((
+                crate::client::control::run(&connection, action, &change_ids).await,
+                None,
+            ));
+        }
+        let report = crate::client::control::run_reported(
+            &connection,
+            action,
+            &change_ids,
+            crate::client::control::SettlementBounds::PRODUCTION,
+        )
+        .await;
+        let evidence = report.evidence();
+        Ok((report.envelope, Some(evidence)))
+    }
+}
+
 #[async_trait::async_trait]
 impl ToolHost for ClientToolHost {
     async fn call(
@@ -251,33 +335,7 @@ impl ToolHost for ClientToolHost {
                 };
                 Ok(crate::client::session::status(&connection).await)
             }
-            "cflx_control" => {
-                let args: ControlArgs = parse_args(arguments)?;
-                let action =
-                    crate::client::control::Action::parse(&args.action).ok_or_else(|| {
-                        ToolError::new(format!(
-                            "'{}' is not a control action; use one of mark, unmark, start, stop, \
-                             force_stop, or force_stop_change",
-                            args.action
-                        ))
-                    })?;
-                let change_ids = validated_change_ids(&args.change_ids)?;
-                let operation = action.operation();
-                // Shape refusals are answered as the stable `usage_error`
-                // envelope rather than as a protocol error, because they are
-                // facts about the request a model has to read and correct — and
-                // they happen here, before any route is even resolved.
-                if let Err(message) = crate::client::control::validate_request(action, &change_ids)
-                {
-                    return Ok(usage_error(operation, message));
-                }
-                let route = self.route(&args.connection)?;
-                let connection = match self.connect(&route, &args.connection, operation) {
-                    Ok(connection) => connection,
-                    Err(envelope) => return Ok(*envelope),
-                };
-                Ok(crate::client::control::run(&connection, action, &change_ids).await)
-            }
+            "cflx_control" => Ok(self.control(arguments, false).await?.0),
             "cflx_subscribe" => {
                 let args: SubscribeArgs = parse_args(arguments)?;
                 let change_ids = validated_change_ids(&args.change_ids)?;
@@ -334,6 +392,23 @@ impl ToolHost for ClientToolHost {
             other => Err(ToolError::new(format!(
                 "'{other}' is not a tool this server exposes"
             ))),
+        }
+    }
+
+    async fn call_with_evidence(
+        &self,
+        name: &str,
+        arguments: &serde_json::Value,
+    ) -> Result<
+        (
+            ResultEnvelope,
+            Option<crate::client::envelope::CommandEvidence>,
+        ),
+        ToolError,
+    > {
+        match name {
+            "cflx_control" => self.control(arguments, true).await,
+            _ => Ok((self.call(name, arguments).await?, None)),
         }
     }
 }
@@ -521,14 +596,24 @@ pub struct Session<H: ToolHost> {
     /// violation worth naming rather than serving, and an unanswered handshake
     /// enables nothing.
     initialized: bool,
+    /// The startup opt-in, fixed for the life of the session. The session
+    /// stores no ledger, attempt, or ID between calls.
+    command_evidence: bool,
 }
 
 impl<H: ToolHost> Session<H> {
     /// Build a session over one tool host.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(host: H) -> Self {
+        Self::with_evidence(host, false)
+    }
+
+    /// Build a session with the `command_evidence` startup opt-in set or not.
+    pub fn with_evidence(host: H, command_evidence: bool) -> Self {
         Self {
             host,
             initialized: false,
+            command_evidence,
         }
     }
 
@@ -629,7 +714,7 @@ impl<H: ToolHost> Session<H> {
                 rpc::SERVER_NOT_INITIALIZED,
                 format!("'{method}' is served only after a successful initialize handshake"),
             )),
-            "tools/list" => Some(result_frame(id, tool_descriptors())),
+            "tools/list" => Some(result_frame(id, self.descriptors())),
             "tools/call" => Some(result_frame(id, self.call_tool(&params).await)),
             other => Some(error_frame(
                 id,
@@ -637,6 +722,24 @@ impl<H: ToolHost> Session<H> {
                 format!("'{other}' is not a method this server implements"),
             )),
         }
+    }
+
+    /// `tools/list`: the base descriptors, with the advertisement appended to
+    /// the `cflx_control` description when the opt-in is set.
+    fn descriptors(&self) -> serde_json::Value {
+        let mut descriptors = tool_descriptors();
+        if self.command_evidence {
+            if let Some(tools) = descriptors["tools"].as_array_mut() {
+                for tool in tools {
+                    if tool["name"] == "cflx_control" {
+                        let description = tool["description"].as_str().unwrap_or_default();
+                        tool["description"] =
+                            serde_json::json!(format!("{description}{EVIDENCE_ADVERTISEMENT}"));
+                    }
+                }
+            }
+        }
+        descriptors
     }
 
     fn initialize_result(&self, params: &serde_json::Value) -> serde_json::Value {
@@ -647,7 +750,7 @@ impl<H: ToolHost> Session<H> {
             .and_then(|value| value.as_str())
             .filter(|version| SUPPORTED_PROTOCOL_VERSIONS.contains(version))
             .unwrap_or(PROTOCOL_VERSION);
-        serde_json::json!({
+        let mut result = serde_json::json!({
             "protocolVersion": requested,
             "capabilities": {"tools": {"listChanged": false}},
             "serverInfo": {
@@ -664,7 +767,13 @@ impl<H: ToolHost> Session<H> {
                              notifies rather than resumes. There is no wait tool: use \
                              `cflx client wait` when a bounded synchronous observation is what \
                              you need. Branch on the envelope's `outcome` field, never on prose.",
-        })
+        });
+        if self.command_evidence {
+            let instructions = result["instructions"].as_str().unwrap_or_default();
+            result["instructions"] =
+                serde_json::json!(format!("{instructions}{EVIDENCE_ADVERTISEMENT}"));
+        }
+        result
     }
 
     /// Run one `tools/call`.
@@ -685,6 +794,33 @@ impl<H: ToolHost> Session<H> {
             .cloned()
             .unwrap_or(serde_json::Value::Null);
 
+        if self.command_evidence {
+            return match self.host.call_with_evidence(name, &arguments).await {
+                Ok((envelope, Some(evidence))) => {
+                    let evidenced = crate::client::envelope::EvidencedEnvelope {
+                        envelope: &envelope,
+                        command_evidence: &evidence,
+                    };
+                    let value =
+                        serde_json::to_value(&evidenced).unwrap_or_else(|_| serde_json::json!({}));
+                    serde_json::json!({
+                        "content": [{"type": "text", "text": evidenced.to_json_line()}],
+                        "structuredContent": value,
+                        "isError": !envelope.ok,
+                    })
+                }
+                Ok((envelope, None)) => {
+                    let value =
+                        serde_json::to_value(&envelope).unwrap_or_else(|_| serde_json::json!({}));
+                    serde_json::json!({
+                        "content": [{"type": "text", "text": envelope.to_json_line()}],
+                        "structuredContent": value,
+                        "isError": !envelope.ok,
+                    })
+                }
+                Err(error) => tool_failure(error.message),
+            };
+        }
         match self.host.call(name, &arguments).await {
             Ok(envelope) => {
                 let value =
@@ -831,13 +967,24 @@ fn decode(buffer: &[u8]) -> Frame {
 ///
 /// Reads newline-delimited JSON-RPC from `input` and writes newline-delimited
 /// JSON-RPC to `output`, and nothing else to `output` ever.
-pub async fn serve<H, R, W>(host: H, input: R, mut output: W) -> i32
+#[cfg_attr(not(test), allow(dead_code))]
+pub async fn serve<H, R, W>(host: H, input: R, output: W) -> i32
 where
     H: ToolHost,
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
-    let mut session = Session::new(host);
+    serve_with(host, input, output, false).await
+}
+
+/// [`serve`] with the `command_evidence` startup opt-in set or not.
+pub async fn serve_with<H, R, W>(host: H, input: R, mut output: W, command_evidence: bool) -> i32
+where
+    H: ToolHost,
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let mut session = Session::with_evidence(host, command_evidence);
     let mut reader = BufReader::new(input);
     let mut buffer: Vec<u8> = Vec::new();
     loop {
@@ -871,11 +1018,16 @@ where
 }
 
 /// Run `cflx client mcp` over the process's own stdio.
-pub async fn run(default_route: RouteSelector, default_token_env: Option<String>) -> i32 {
-    serve(
+pub async fn run(
+    default_route: RouteSelector,
+    default_token_env: Option<String>,
+    command_evidence: bool,
+) -> i32 {
+    serve_with(
         ClientToolHost::new(default_route, default_token_env),
         tokio::io::stdin(),
         tokio::io::stdout(),
+        command_evidence,
     )
     .await
 }

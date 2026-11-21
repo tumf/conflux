@@ -1457,10 +1457,19 @@ pub enum ClientCommands {
 
 /// Arguments for `cflx client mcp`.
 ///
-/// Empty on purpose: the connection options are the namespace's globals, and a
-/// protocol server has no per-invocation output mode to select.
+/// The connection options are the namespace's globals, and a protocol server
+/// has no per-invocation output mode to select. The one option is fixed for
+/// the life of the process.
 #[derive(Parser, Debug)]
-pub struct ClientMcpArgs {}
+pub struct ClientMcpArgs {
+    /// Return `command_evidence` version 1 with every `cflx_control` result
+    ///
+    /// A startup opt-in: tool names and input schemas do not change, and
+    /// nothing is stored between calls. An `unknown` effect never authorizes
+    /// resubmission.
+    #[arg(long)]
+    pub command_evidence: bool,
+}
 
 /// Arguments for `cflx client status`.
 #[derive(Parser, Debug)]

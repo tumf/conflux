@@ -672,7 +672,11 @@ async fn serve_mcp(args: ClientArgs) -> i32 {
             return Outcome::UsageError.exit_code();
         }
     };
-    mcp::run(default_route, args.auth_token_env).await
+    let command_evidence = match &args.command {
+        ClientCommands::Mcp(mcp) => mcp.command_evidence,
+        _ => false,
+    };
+    mcp::run(default_route, args.auth_token_env, command_evidence).await
 }
 
 #[cfg(not(feature = "web-monitoring"))]
