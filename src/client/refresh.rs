@@ -1220,3 +1220,758 @@ mod client_evidence_base {
         );
     }
 }
+
+/// Typed refresh caller rows (acceptance-matrix sections 4, 4.1; gates T
+/// and R).
+#[cfg(test)]
+mod client_submit_typed {
+    use super::client_submit_base::apply_form;
+    use super::*;
+    use crate::client::certainty::{AuditScope, EffectCertainty, UnknownStage};
+    use crate::client::control::certainty_harness::*;
+    use crate::client::control::foreign_id_fixture::{self as fx};
+    use crate::client::control::typed_check::{check_keys, check_typed};
+    use crate::web::remote_control_api::dto::{CommandState, ErrorCode};
+    use std::time::Duration;
+
+    async fn typed_refresh(
+        row: &str,
+        owner: Owner,
+        bounds: SettlementBounds,
+        trace: &[&str],
+    ) -> ControlReport {
+        let peer = Peer::start(owner.script());
+        let connection = peer.connection();
+        let report = guarded(run_reported(
+            &connection,
+            "alpha",
+            "develop",
+            apply_form(),
+            bounds,
+        ))
+        .await;
+        let captured = peer.finish().await;
+        assert_trace(row, &captured, trace);
+        assert_common(row, &report.envelope.to_json_line(), &captured);
+        check_keys(row, &report, &captured);
+        report
+    }
+
+    /// R-d1 (typed): the foreign refresh refusal is unknown with no code.
+    #[tokio::test]
+    async fn refresh_readback_foreign_id_refused() {
+        use crate::client::envelope::foreign_id_fixture as pairs;
+        let peer = Peer::steps(fx::FG17[0]);
+        let connection = peer.connection();
+        let bounds = SettlementBounds {
+            ordinary: Duration::from_secs(2),
+            refresh: Duration::from_secs(2),
+        };
+        let report = guarded(run_reported(
+            &connection,
+            "alpha",
+            "develop",
+            apply_form(),
+            bounds,
+        ))
+        .await;
+        peer.finish().await;
+        let literal = column("R-d1", pairs::FG17.after, pairs::FG17.before);
+        check_typed(
+            "R-d1",
+            &report,
+            AuditScope::LastAttempt,
+            &[(
+                EffectCertainty::Unknown(UnknownStage::ReadbackIdentityMismatch),
+                Some((fx::ORIGINAL_ID, I)),
+            )],
+            Some(literal),
+            None,
+        );
+        assert_eq!(
+            report.evidence().attempts[0].code,
+            None,
+            "R-d1: no foreign code"
+        );
+    }
+
+    /// R.a (typed): `refresh_running_deadline`.
+    #[tokio::test]
+    async fn refresh_running_deadline() {
+        const ROW: &str = "R.a";
+        let report = typed_refresh(
+            ROW,
+            Owner::new(
+                vec![Obs::refresh()],
+                vec![running(A, I, "refresh_proposal")],
+            )
+            .get(A, vec![readback(running(A, I, "refresh_proposal"))])
+            .repeating(),
+            short_bounds(),
+            &[
+                "OBSERVE",
+                "POST /api/v2/commands refresh_proposal alpha rev=1",
+                "GET /api/v2/commands/c0ffee00000000000000000000000c01 *",
+            ],
+        )
+        .await;
+        check_typed(
+            ROW,
+            &report,
+            AuditScope::LastAttempt,
+            &[(
+                EffectCertainty::Unknown(UnknownStage::RunningAtDeadline),
+                Some((A, I)),
+            )],
+            Some(
+                r#"{"schema_version":1,"ok":false,"operation":"control_refresh_proposal","outcome":"command_failed","instance_id":"i-test","message":"command 'c0ffee00000000000000000000000c01' was still running after 60ms; its effect is unknown and no second command was submitted","detail":{"commands_submitted":[{"change_id":"alpha","command":"refresh_proposal","command_id":"c0ffee00000000000000000000000c01"}]}}"#,
+            ),
+            None,
+        );
+    }
+
+    /// R.b (typed): `refresh_readback_404`.
+    #[tokio::test]
+    async fn refresh_readback_404() {
+        const ROW: &str = "R.b";
+        let report = typed_refresh(
+            ROW,
+            Owner::new(
+                vec![Obs::refresh()],
+                vec![running(A, I, "refresh_proposal")],
+            )
+            .get(A, vec![refusal(404, ErrorCode::NotFound, None)]),
+            short_bounds(),
+            &[
+                "OBSERVE",
+                "POST /api/v2/commands refresh_proposal alpha rev=1",
+                "GET /api/v2/commands/c0ffee00000000000000000000000c01",
+            ],
+        )
+        .await;
+        check_typed(
+            ROW,
+            &report,
+            AuditScope::LastAttempt,
+            &[(
+                EffectCertainty::Unknown(UnknownStage::ReadbackStatus(404)),
+                Some((A, I)),
+            )],
+            Some(
+                r#"{"schema_version":1,"ok":false,"operation":"control_refresh_proposal","outcome":"command_failed","instance_id":"i-test","message":"scripted refusal (not_found)","detail":{"commands_submitted":[{"change_id":"alpha","command":"refresh_proposal","command_id":"c0ffee00000000000000000000000c01"}]}}"#,
+            ),
+            None,
+        );
+    }
+
+    /// R.c (typed): `refresh_readback_malformed`.
+    #[tokio::test]
+    async fn refresh_readback_malformed() {
+        const ROW: &str = "R.c";
+        let report = typed_refresh(
+            ROW,
+            Owner::new(
+                vec![Obs::refresh()],
+                vec![running(A, I, "refresh_proposal")],
+            )
+            .get(A, vec![Reply::Respond(200, "not json".to_string())]),
+            short_bounds(),
+            &[
+                "OBSERVE",
+                "POST /api/v2/commands refresh_proposal alpha rev=1",
+                "GET /api/v2/commands/c0ffee00000000000000000000000c01",
+            ],
+        )
+        .await;
+        check_typed(
+            ROW,
+            &report,
+            AuditScope::LastAttempt,
+            &[(
+                EffectCertainty::Unknown(UnknownStage::ReadbackMalformed),
+                Some((A, I)),
+            )],
+            Some(
+                r#"{"schema_version":1,"ok":false,"operation":"control_refresh_proposal","outcome":"command_failed","instance_id":"i-test","message":"the command record was not usable: the owner's response was not usable: response body is not the expected JSON: expected ident at line 1 column 2","detail":{"commands_submitted":[{"change_id":"alpha","command":"refresh_proposal","command_id":"c0ffee00000000000000000000000c01"}]}}"#,
+            ),
+            None,
+        );
+    }
+
+    /// R.d (typed): `refresh_readback_transport`.
+    #[tokio::test]
+    async fn refresh_readback_transport() {
+        const ROW: &str = "R.d";
+        let report = typed_refresh(
+            ROW,
+            Owner::new(
+                vec![Obs::refresh()],
+                vec![running(A, I, "refresh_proposal")],
+            )
+            .get(A, vec![Reply::Drop]),
+            short_bounds(),
+            &[
+                "OBSERVE",
+                "POST /api/v2/commands refresh_proposal alpha rev=1",
+                "GET /api/v2/commands/c0ffee00000000000000000000000c01",
+            ],
+        )
+        .await;
+        check_typed(
+            ROW,
+            &report,
+            AuditScope::LastAttempt,
+            &[(
+                EffectCertainty::Unknown(UnknownStage::ReadbackTransport),
+                Some((A, I)),
+            )],
+            Some(
+                r#"{"schema_version":1,"ok":false,"operation":"control_refresh_proposal","outcome":"transport_error","instance_id":"i-test","message":"the owner's response was not usable: the owner closed the connection without answering","detail":{"commands_submitted":[{"change_id":"alpha","command":"refresh_proposal","command_id":"c0ffee00000000000000000000000c01"}]}}"#,
+            ),
+            None,
+        );
+    }
+
+    /// R.e (typed): `refresh_post_lost`.
+    #[tokio::test]
+    async fn refresh_post_lost() {
+        const ROW: &str = "R.e";
+        let report = typed_refresh(
+            ROW,
+            Owner::new(vec![Obs::refresh()], vec![Reply::Drop]),
+            short_bounds(),
+            &[
+                "OBSERVE",
+                "POST /api/v2/commands refresh_proposal alpha rev=1",
+            ],
+        )
+        .await;
+        check_typed(
+            ROW,
+            &report,
+            AuditScope::LastAttempt,
+            &[(
+                EffectCertainty::Unknown(UnknownStage::PostNoUsableAnswer),
+                None,
+            )],
+            Some(
+                r#"{"schema_version":1,"ok":false,"operation":"control_refresh_proposal","outcome":"transport_error","instance_id":"i-test","message":"the owner's response was not usable: the owner closed the connection without answering","detail":{"commands_submitted":[]}}"#,
+            ),
+            None,
+        );
+    }
+
+    /// R.f (typed): `refresh_post_unmapped_typed`.
+    #[tokio::test]
+    async fn refresh_post_unmapped_typed() {
+        const ROW: &str = "R.f";
+        let report = typed_refresh(
+            ROW,
+            Owner::new(
+                vec![Obs::refresh()],
+                vec![refusal(422, ErrorCode::ValidationFailed, None)],
+            ),
+            short_bounds(),
+            &[
+                "OBSERVE",
+                "POST /api/v2/commands refresh_proposal alpha rev=1",
+            ],
+        )
+        .await;
+        check_typed(
+            ROW,
+            &report,
+            AuditScope::LastAttempt,
+            &[(
+                EffectCertainty::Unknown(UnknownStage::PostTypedUnmapped),
+                None,
+            )],
+            Some(
+                r#"{"schema_version":1,"ok":false,"operation":"control_refresh_proposal","outcome":"command_failed","instance_id":"i-test","message":"scripted refusal (validation_failed)","detail":{"commands_submitted":[]}}"#,
+            ),
+            None,
+        );
+    }
+
+    /// R.g (typed): `refresh_foreign_initial_record`.
+    #[tokio::test]
+    async fn refresh_foreign_initial_record() {
+        const ROW: &str = "R.g";
+        let report = typed_refresh(
+            ROW,
+            Owner::new(
+                vec![Obs::refresh()],
+                vec![running(A, O, "refresh_proposal")],
+            ),
+            short_bounds(),
+            &[
+                "OBSERVE",
+                "POST /api/v2/commands refresh_proposal alpha rev=1",
+            ],
+        )
+        .await;
+        check_typed(
+            ROW,
+            &report,
+            AuditScope::LastAttempt,
+            &[(
+                EffectCertainty::Unknown(UnknownStage::ForeignInitialRecord),
+                Some((A, O)),
+            )],
+            Some(
+                r#"{"schema_version":1,"ok":false,"operation":"control_refresh_proposal","outcome":"owner_restarted","instance_id":"i-test","message":"the command record belongs to owner incarnation 'i-replacement', so this socket began serving a different process","detail":{"commands_submitted":[{"change_id":"alpha","command":"refresh_proposal","command_id":"c0ffee00000000000000000000000c01"}]}}"#,
+            ),
+            None,
+        );
+    }
+
+    /// R.h (typed): `refresh_foreign_readback`.
+    #[tokio::test]
+    async fn refresh_foreign_readback() {
+        const ROW: &str = "R.h";
+        let report = typed_refresh(
+            ROW,
+            Owner::new(
+                vec![Obs::refresh()],
+                vec![running(A, I, "refresh_proposal")],
+            )
+            .get(A, vec![readback(running(A, O, "refresh_proposal"))]),
+            short_bounds(),
+            &[
+                "OBSERVE",
+                "POST /api/v2/commands refresh_proposal alpha rev=1",
+                "GET /api/v2/commands/c0ffee00000000000000000000000c01",
+            ],
+        )
+        .await;
+        check_typed(
+            ROW,
+            &report,
+            AuditScope::LastAttempt,
+            &[(
+                EffectCertainty::Unknown(UnknownStage::ReadbackForeignIncarnation),
+                Some((A, I)),
+            )],
+            Some(
+                r#"{"schema_version":1,"ok":false,"operation":"control_refresh_proposal","outcome":"owner_restarted","instance_id":"i-test","message":"the command record belongs to owner incarnation 'i-replacement', so this socket began serving a different process","detail":{"commands_submitted":[{"change_id":"alpha","command":"refresh_proposal","command_id":"c0ffee00000000000000000000000c01"}]}}"#,
+            ),
+            None,
+        );
+    }
+
+    /// R.i (typed): `refresh_pre_admission_refusal`.
+    #[tokio::test]
+    async fn refresh_pre_admission_refusal() {
+        const ROW: &str = "R.i";
+        let report = typed_refresh(
+            ROW,
+            Owner::new(
+                vec![Obs::refresh()],
+                vec![refusal(409, ErrorCode::TargetIneligible, None)],
+            ),
+            short_bounds(),
+            &[
+                "OBSERVE",
+                "POST /api/v2/commands refresh_proposal alpha rev=1",
+            ],
+        )
+        .await;
+        check_typed(
+            ROW,
+            &report,
+            AuditScope::LastAttempt,
+            &[(
+                EffectCertainty::RefusedBeforeAdmission {
+                    code: Some(ErrorCode::TargetIneligible),
+                },
+                None,
+            )],
+            Some(
+                r#"{"schema_version":1,"ok":false,"operation":"control_refresh_proposal","outcome":"target_ineligible","instance_id":"i-test","message":"scripted refusal","detail":{"commands_submitted":[]}}"#,
+            ),
+            None,
+        );
+    }
+
+    /// R.j (typed): `refresh_admitted_typed_failure`.
+    #[tokio::test]
+    async fn refresh_admitted_typed_failure() {
+        const ROW: &str = "R.j";
+        let report = typed_refresh(
+            ROW,
+            Owner::new(
+                vec![Obs::refresh()],
+                vec![failed(A, "refresh_proposal", ErrorCode::TargetIneligible)],
+            ),
+            short_bounds(),
+            &[
+                "OBSERVE",
+                "POST /api/v2/commands refresh_proposal alpha rev=1",
+            ],
+        )
+        .await;
+        check_typed(
+            ROW,
+            &report,
+            AuditScope::LastAttempt,
+            &[(
+                EffectCertainty::SettledFailure {
+                    code: Some(ErrorCode::TargetIneligible),
+                },
+                Some((A, I)),
+            )],
+            Some(
+                r#"{"schema_version":1,"ok":false,"operation":"control_refresh_proposal","outcome":"target_ineligible","instance_id":"i-test","message":"scripted failure detail","detail":{"commands_submitted":[{"change_id":"alpha","command":"refresh_proposal","command_id":"c0ffee00000000000000000000000c01"}]}}"#,
+            ),
+            None,
+        );
+    }
+
+    /// R.k (typed): `refresh_pre_admission_stale_exhaustion`.
+    #[tokio::test]
+    async fn refresh_pre_admission_stale_exhaustion() {
+        const ROW: &str = "R.k";
+        let report = typed_refresh(
+            ROW,
+            Owner::new(
+                vec![Obs::refresh(), Obs::refresh(), Obs::refresh()],
+                vec![
+                    refusal(409, ErrorCode::StaleRevision, Some(1)),
+                    refusal(409, ErrorCode::StaleRevision, Some(1)),
+                    refusal(409, ErrorCode::StaleRevision, Some(1)),
+                ],
+            ),
+            short_bounds(),
+            &[
+                "OBSERVE",
+                "POST /api/v2/commands refresh_proposal alpha rev=1",
+                "OBSERVE",
+                "POST /api/v2/commands refresh_proposal alpha rev=1",
+                "OBSERVE",
+                "POST /api/v2/commands refresh_proposal alpha rev=1",
+            ],
+        )
+        .await;
+        check_typed(
+            ROW,
+            &report,
+            AuditScope::LastAttempt,
+            &[
+                (
+                    EffectCertainty::RefusedBeforeAdmission {
+                        code: Some(ErrorCode::StaleRevision),
+                    },
+                    None,
+                ),
+                (
+                    EffectCertainty::RefusedBeforeAdmission {
+                        code: Some(ErrorCode::StaleRevision),
+                    },
+                    None,
+                ),
+                (
+                    EffectCertainty::RefusedBeforeAdmission {
+                        code: Some(ErrorCode::StaleRevision),
+                    },
+                    None,
+                ),
+            ],
+            Some(
+                r#"{"schema_version":1,"ok":false,"operation":"control_refresh_proposal","outcome":"revision_conflict","instance_id":"i-test","message":"the owner's state advanced past every observation this client made; 3 bounded recomputations were exhausted without a settled command","detail":{}}"#,
+            ),
+            None,
+        );
+    }
+
+    /// R.l (typed): `refresh_admitted_stale_exhaustion`.
+    #[tokio::test]
+    async fn refresh_admitted_stale_exhaustion() {
+        const ROW: &str = "R.l";
+        let report = typed_refresh(
+            ROW,
+            Owner::new(
+                vec![Obs::refresh(), Obs::refresh(), Obs::refresh()],
+                vec![
+                    failed(A, "refresh_proposal", ErrorCode::StaleRevision),
+                    failed(A2, "refresh_proposal", ErrorCode::StaleRevision),
+                    failed(A3, "refresh_proposal", ErrorCode::StaleRevision),
+                ],
+            ),
+            short_bounds(),
+            &[
+                "OBSERVE",
+                "POST /api/v2/commands refresh_proposal alpha rev=1",
+                "OBSERVE",
+                "POST /api/v2/commands refresh_proposal alpha rev=1",
+                "OBSERVE",
+                "POST /api/v2/commands refresh_proposal alpha rev=1",
+            ],
+        )
+        .await;
+        check_typed(
+            ROW,
+            &report,
+            AuditScope::LastAttempt,
+            &[
+                (
+                    EffectCertainty::SettledFailure {
+                        code: Some(ErrorCode::StaleRevision),
+                    },
+                    Some((A, I)),
+                ),
+                (
+                    EffectCertainty::SettledFailure {
+                        code: Some(ErrorCode::StaleRevision),
+                    },
+                    Some((A2, I)),
+                ),
+                (
+                    EffectCertainty::SettledFailure {
+                        code: Some(ErrorCode::StaleRevision),
+                    },
+                    Some((A3, I)),
+                ),
+            ],
+            Some(
+                r#"{"schema_version":1,"ok":false,"operation":"control_refresh_proposal","outcome":"revision_conflict","instance_id":"i-test","message":"the owner's state advanced past every observation this client made; 3 bounded recomputations were exhausted without a settled command","detail":{}}"#,
+            ),
+            None,
+        );
+    }
+
+    /// R.m (typed): `refresh_admitted_stale_then_success`.
+    #[tokio::test]
+    async fn refresh_admitted_stale_then_success() {
+        const ROW: &str = "R.m";
+        let report = typed_refresh(
+            ROW,
+            Owner::new(
+                vec![Obs::refresh(), Obs::refresh()],
+                vec![
+                    failed(A, "refresh_proposal", ErrorCode::StaleRevision),
+                    settled_ok(A2, "refresh_proposal", 2),
+                ],
+            ),
+            short_bounds(),
+            &[
+                "OBSERVE",
+                "POST /api/v2/commands refresh_proposal alpha rev=1",
+                "OBSERVE",
+                "POST /api/v2/commands refresh_proposal alpha rev=1",
+            ],
+        )
+        .await;
+        check_typed(
+            ROW,
+            &report,
+            AuditScope::LastAttempt,
+            &[
+                (
+                    EffectCertainty::SettledFailure {
+                        code: Some(ErrorCode::StaleRevision),
+                    },
+                    Some((A, I)),
+                ),
+                (
+                    EffectCertainty::SettledSuccess { no_op: false },
+                    Some((A2, I)),
+                ),
+            ],
+            Some(
+                r#"{"schema_version":1,"ok":true,"operation":"control_refresh_proposal","outcome":"refreshed","instance_id":"i-test","message":"","detail":{"command_state":"succeeded","commands_submitted":[{"change_id":"alpha","command":"refresh_proposal","command_id":"c0ffee00000000000000000000000c02"}],"result_revision":2}}"#,
+            ),
+            None,
+        );
+    }
+
+    /// R-n1 (typed): `refresh_uses_the_refresh_bound`.
+    #[tokio::test]
+    async fn refresh_uses_the_refresh_bound() {
+        const ROW: &str = "R-n1";
+        let report = typed_refresh(
+            ROW,
+            Owner::new(
+                vec![Obs::refresh()],
+                vec![running(A, I, "refresh_proposal")],
+            )
+            .get(
+                A,
+                vec![
+                    readback(running(A, I, "refresh_proposal")),
+                    readback(running(A, I, "refresh_proposal")),
+                    readback(running(A, I, "refresh_proposal")),
+                    readback(running(A, I, "refresh_proposal")),
+                    settled_ok(A, "refresh_proposal", 2),
+                ],
+            ),
+            SettlementBounds {
+                ordinary: Duration::from_millis(50),
+                refresh: Duration::from_secs(30),
+            },
+            &[
+                "OBSERVE",
+                "POST /api/v2/commands refresh_proposal alpha rev=1",
+                "GET /api/v2/commands/c0ffee00000000000000000000000c01",
+                "GET /api/v2/commands/c0ffee00000000000000000000000c01",
+                "GET /api/v2/commands/c0ffee00000000000000000000000c01",
+                "GET /api/v2/commands/c0ffee00000000000000000000000c01",
+                "GET /api/v2/commands/c0ffee00000000000000000000000c01",
+            ],
+        )
+        .await;
+        check_typed(
+            ROW,
+            &report,
+            AuditScope::LastAttempt,
+            &[(
+                EffectCertainty::SettledSuccess { no_op: false },
+                Some((A, I)),
+            )],
+            Some(
+                r#"{"schema_version":1,"ok":true,"operation":"control_refresh_proposal","outcome":"refreshed","instance_id":"i-test","message":"","detail":{"command_state":"succeeded","commands_submitted":[{"change_id":"alpha","command":"refresh_proposal","command_id":"c0ffee00000000000000000000000c01"}],"result_revision":2}}"#,
+            ),
+            None,
+        );
+    }
+
+    /// R-n2 (typed): `refresh_refused_record`.
+    #[tokio::test]
+    async fn refresh_refused_record() {
+        const ROW: &str = "R-n2";
+        let report = typed_refresh(
+            ROW,
+            Owner::new(
+                vec![Obs::refresh()],
+                vec![Reply::Respond(
+                    409,
+                    record_with(
+                        A,
+                        I,
+                        "refresh_proposal",
+                        CommandState::Failed,
+                        Some(ErrorCode::RefreshRefused),
+                        None,
+                        Some(refresh_refusal_result()),
+                    ),
+                )],
+            ),
+            short_bounds(),
+            &[
+                "OBSERVE",
+                "POST /api/v2/commands refresh_proposal alpha rev=1",
+            ],
+        )
+        .await;
+        check_typed(
+            ROW,
+            &report,
+            AuditScope::LastAttempt,
+            &[(
+                EffectCertainty::SettledFailure {
+                    code: Some(ErrorCode::RefreshRefused),
+                },
+                Some((A, I)),
+            )],
+            Some(
+                r#"{"schema_version":1,"ok":false,"operation":"control_refresh_proposal","outcome":"refresh_refused","instance_id":"i-test","message":"scripted failure detail","detail":{"candidate_blob_before":null,"candidate_head_after":null,"candidate_head_before":null,"change_id":"alpha","command_state":"failed","commands_submitted":[{"change_id":"alpha","command":"refresh_proposal","command_id":"c0ffee00000000000000000000000c01"}],"detail":"scripted refusal result","effects":{"clean_after":true,"committed":false,"file_written":false,"staged":false},"hook_output_tail":null,"outcome":null,"path":"openspec/changes/alpha/proposal.md","reason":"candidate_dirty","result_revision":null,"source_blob":null,"source_commit":null,"source_ref":"develop"}}"#,
+            ),
+            None,
+        );
+    }
+
+    /// R-n3 (typed): `refresh_success_control`.
+    #[tokio::test]
+    async fn refresh_success_control() {
+        const ROW: &str = "R-n3";
+        let report = typed_refresh(
+            ROW,
+            Owner::new(
+                vec![Obs::refresh()],
+                vec![settled_ok(A, "refresh_proposal", 2)],
+            ),
+            short_bounds(),
+            &[
+                "OBSERVE",
+                "POST /api/v2/commands refresh_proposal alpha rev=1",
+            ],
+        )
+        .await;
+        check_typed(
+            ROW,
+            &report,
+            AuditScope::LastAttempt,
+            &[(
+                EffectCertainty::SettledSuccess { no_op: false },
+                Some((A, I)),
+            )],
+            Some(
+                r#"{"schema_version":1,"ok":true,"operation":"control_refresh_proposal","outcome":"refreshed","instance_id":"i-test","message":"","detail":{"command_state":"succeeded","commands_submitted":[{"change_id":"alpha","command":"refresh_proposal","command_id":"c0ffee00000000000000000000000c01"}],"result_revision":2}}"#,
+            ),
+            None,
+        );
+    }
+
+    /// R-n4 (typed): `refresh_noop_control`.
+    #[tokio::test]
+    async fn refresh_noop_control() {
+        const ROW: &str = "R-n4";
+        let report = typed_refresh(
+            ROW,
+            Owner::new(vec![Obs::refresh()], vec![no_op(A, "refresh_proposal")]),
+            short_bounds(),
+            &[
+                "OBSERVE",
+                "POST /api/v2/commands refresh_proposal alpha rev=1",
+            ],
+        )
+        .await;
+        check_typed(
+            ROW,
+            &report,
+            AuditScope::LastAttempt,
+            &[(
+                EffectCertainty::SettledSuccess { no_op: true },
+                Some((A, I)),
+            )],
+            Some(
+                r#"{"schema_version":1,"ok":true,"operation":"control_refresh_proposal","outcome":"unchanged","instance_id":"i-test","message":"","detail":{"command_state":"no_op","commands_submitted":[{"change_id":"alpha","command":"refresh_proposal","command_id":"c0ffee00000000000000000000000c01"}],"result_revision":1}}"#,
+            ),
+            None,
+        );
+    }
+
+    /// R-r1 (typed): `refresh_restart_at_reobservation_after_admitted_stale`.
+    #[tokio::test]
+    async fn refresh_restart_at_reobservation_after_admitted_stale() {
+        const ROW: &str = "R-r1";
+        let report = typed_refresh(
+            ROW,
+            Owner::new(
+                vec![Obs::refresh(), Obs::refresh().on(O)],
+                vec![failed(A, "refresh_proposal", ErrorCode::StaleRevision)],
+            ),
+            short_bounds(),
+            &[
+                "OBSERVE",
+                "POST /api/v2/commands refresh_proposal alpha rev=1",
+                "OBSERVE",
+            ],
+        )
+        .await;
+        check_typed(
+            ROW,
+            &report,
+            AuditScope::LastAttempt,
+            &[(
+                EffectCertainty::SettledFailure {
+                    code: Some(ErrorCode::StaleRevision),
+                },
+                Some((A, I)),
+            )],
+            Some(
+                r#"{"schema_version":1,"ok":false,"operation":"control_refresh_proposal","outcome":"owner_restarted","instance_id":"i-replacement","message":"the socket began serving a different owner incarnation, which cannot prove whether a command submitted to the previous one settled","detail":{"expected_instance_id":"i-test","observed_instance_id":"i-replacement"}}"#,
+            ),
+            None,
+        );
+    }
+}
