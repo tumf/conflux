@@ -1068,3 +1068,831 @@ mod client_foreign_id_public {
         assert_eq!(SCHEMA_VERSION, 1);
     }
 }
+
+/// Default envelope fixtures on the dependency-integrated tree
+/// (acceptance-matrix section 6; gate X).
+///
+/// The literals are the default envelopes the base rows of tasks 3 and 5
+/// captured on G, reused byte for byte. None depends on a ledger.
+#[cfg(test)]
+pub(crate) mod client_submit_legacy {
+    use super::*;
+
+    /// One default envelope literal captured on G by its base row (tasks 3 and 5),
+    /// with the base exit status of section 4 and its `detail` key set.
+    pub(crate) struct Fixture {
+        pub row: &'static str,
+        pub literal: &'static str,
+        pub exit: i32,
+        pub detail_keys: &'static [&'static str],
+    }
+
+    pub(crate) const FIXTURES: &[Fixture] = &[
+        Fixture {
+            row: "L-n1",
+            literal: r#"{"schema_version":1,"ok":true,"operation":"control_start","outcome":"accepted","instance_id":"i-test","message":"the owner accepted the shared 'start' intent","detail":{"action":"start","command_state":"succeeded","commands_submitted":[{"command":"start","command_id":"c0ffee00000000000000000000000c01"}],"detail":null,"result_revision":2}}"#,
+            exit: 0,
+            detail_keys: &[
+                "action",
+                "command_state",
+                "commands_submitted",
+                "detail",
+                "result_revision",
+            ],
+        },
+        Fixture {
+            row: "L-r1",
+            literal: r#"{"schema_version":1,"ok":false,"operation":"control_start","outcome":"owner_restarted","instance_id":"i-replacement","message":"the socket began serving a different owner incarnation, which cannot prove whether a command submitted to the previous one settled","detail":{"expected_instance_id":"i-test","observed_instance_id":"i-replacement"}}"#,
+            exit: 8,
+            detail_keys: &["expected_instance_id", "observed_instance_id"],
+        },
+        Fixture {
+            row: "L-r2",
+            literal: r#"{"schema_version":1,"ok":false,"operation":"control_start","outcome":"owner_not_command_capable","instance_id":"i-test","message":"this owner serves reads but has no command executor bound, so it can run no control command. A headless `cflx run` is read-only for control purposes","detail":{}}"#,
+            exit: 7,
+            detail_keys: &[],
+        },
+        Fixture {
+            row: "L-r3",
+            literal: r#"{"schema_version":1,"ok":false,"operation":"control_start","outcome":"transport_error","message":"'/api/v2/state' returned unexpected status 500","detail":{}}"#,
+            exit: 21,
+            detail_keys: &[],
+        },
+        Fixture {
+            row: "L.a",
+            literal: r#"{"schema_version":1,"ok":false,"operation":"control_start","outcome":"command_failed","instance_id":"i-test","message":"command 'c0ffee00000000000000000000000c01' was still running after 60ms; its effect is unknown and no second command was submitted","detail":{"action":"start","commands_submitted":[{"command":"start","command_id":"c0ffee00000000000000000000000c01"}]}}"#,
+            exit: 14,
+            detail_keys: &["action", "commands_submitted"],
+        },
+        Fixture {
+            row: "L.b",
+            literal: r#"{"schema_version":1,"ok":false,"operation":"control_start","outcome":"command_failed","instance_id":"i-test","message":"scripted refusal (not_found)","detail":{"action":"start","commands_submitted":[{"command":"start","command_id":"c0ffee00000000000000000000000c01"}]}}"#,
+            exit: 14,
+            detail_keys: &["action", "commands_submitted"],
+        },
+        Fixture {
+            row: "L.c",
+            literal: r#"{"schema_version":1,"ok":false,"operation":"control_start","outcome":"command_failed","instance_id":"i-test","message":"the command record was not usable: the owner's response was not usable: response body is not the expected JSON: expected ident at line 1 column 2","detail":{"action":"start","commands_submitted":[{"command":"start","command_id":"c0ffee00000000000000000000000c01"}]}}"#,
+            exit: 14,
+            detail_keys: &["action", "commands_submitted"],
+        },
+        Fixture {
+            row: "L.d",
+            literal: r#"{"schema_version":1,"ok":false,"operation":"control_start","outcome":"transport_error","instance_id":"i-test","message":"the owner's response was not usable: the owner closed the connection without answering","detail":{"action":"start","commands_submitted":[{"command":"start","command_id":"c0ffee00000000000000000000000c01"}]}}"#,
+            exit: 21,
+            detail_keys: &["action", "commands_submitted"],
+        },
+        Fixture {
+            row: "L.e",
+            literal: r#"{"schema_version":1,"ok":false,"operation":"control_start","outcome":"transport_error","instance_id":"i-test","message":"the owner's response was not usable: the owner closed the connection without answering","detail":{"action":"start","commands_submitted":[]}}"#,
+            exit: 21,
+            detail_keys: &["action", "commands_submitted"],
+        },
+        Fixture {
+            row: "L.f",
+            literal: r#"{"schema_version":1,"ok":false,"operation":"control_start","outcome":"command_failed","instance_id":"i-test","message":"scripted refusal (validation_failed)","detail":{"action":"start","commands_submitted":[]}}"#,
+            exit: 14,
+            detail_keys: &["action", "commands_submitted"],
+        },
+        Fixture {
+            row: "L.h",
+            literal: r#"{"schema_version":1,"ok":false,"operation":"control_start","outcome":"owner_restarted","instance_id":"i-test","message":"the command record belongs to owner incarnation 'i-replacement', so this socket began serving a different process","detail":{"action":"start","commands_submitted":[{"command":"start","command_id":"c0ffee00000000000000000000000c01"}]}}"#,
+            exit: 8,
+            detail_keys: &["action", "commands_submitted"],
+        },
+        Fixture {
+            row: "L.i",
+            literal: r#"{"schema_version":1,"ok":false,"operation":"control_start","outcome":"target_ineligible","instance_id":"i-test","message":"scripted refusal","detail":{"action":"start","commands_submitted":[]}}"#,
+            exit: 10,
+            detail_keys: &["action", "commands_submitted"],
+        },
+        Fixture {
+            row: "L.j",
+            literal: r#"{"schema_version":1,"ok":false,"operation":"control_start","outcome":"target_ineligible","instance_id":"i-test","message":"scripted failure detail","detail":{"action":"start","commands_submitted":[{"command":"start","command_id":"c0ffee00000000000000000000000c01"}]}}"#,
+            exit: 10,
+            detail_keys: &["action", "commands_submitted"],
+        },
+        Fixture {
+            row: "L.m",
+            literal: r#"{"schema_version":1,"ok":true,"operation":"control_start","outcome":"accepted","instance_id":"i-test","message":"the owner accepted the shared 'start' intent","detail":{"action":"start","command_state":"succeeded","commands_submitted":[{"command":"start","command_id":"c0ffee00000000000000000000000c02"}],"detail":null,"result_revision":2}}"#,
+            exit: 0,
+            detail_keys: &[
+                "action",
+                "command_state",
+                "commands_submitted",
+                "detail",
+                "result_revision",
+            ],
+        },
+        Fixture {
+            row: "S-n1",
+            literal: r#"{"schema_version":1,"ok":true,"operation":"control_force_stop_change","outcome":"stopped","instance_id":"i-test","change_id":"alpha","message":"'alpha' was force-stopped and dequeued; completed worktree effects were not rolled back","detail":{"action":"force_stop_change","command_state":"succeeded","commands_submitted":[{"change_id":"alpha","command":"force_stop_change","command_id":"c0ffee00000000000000000000000c01"}],"detail":null,"result":{"apply_commit":{"oid":null,"present":false},"cancelled_phase":"apply","change_id":"alpha","effects_rolled_back":false,"execution_id":"exec-scripted","kind":"force_stop_change","last_completed_phase":null,"terminated":true},"result_revision":2}}"#,
+            exit: 0,
+            detail_keys: &[
+                "action",
+                "command_state",
+                "commands_submitted",
+                "detail",
+                "result",
+                "result_revision",
+            ],
+        },
+        Fixture {
+            row: "S-r1",
+            literal: r#"{"schema_version":1,"ok":false,"operation":"control_force_stop_change","outcome":"owner_restarted","instance_id":"i-replacement","message":"the socket began serving a different owner incarnation, which cannot prove whether a command submitted to the previous one settled","detail":{"expected_instance_id":"i-test","observed_instance_id":"i-replacement"}}"#,
+            exit: 8,
+            detail_keys: &["expected_instance_id", "observed_instance_id"],
+        },
+        Fixture {
+            row: "S-r2",
+            literal: r#"{"schema_version":1,"ok":false,"operation":"control_force_stop_change","outcome":"owner_not_command_capable","instance_id":"i-test","message":"this owner serves reads but has no command executor bound, so it can run no control command. A headless `cflx run` is read-only for control purposes","detail":{}}"#,
+            exit: 7,
+            detail_keys: &[],
+        },
+        Fixture {
+            row: "S-r3",
+            literal: r#"{"schema_version":1,"ok":false,"operation":"control_force_stop_change","outcome":"transport_error","message":"'/api/v2/state' returned unexpected status 500","detail":{}}"#,
+            exit: 21,
+            detail_keys: &[],
+        },
+        Fixture {
+            row: "S.a",
+            literal: r#"{"schema_version":1,"ok":false,"operation":"control_force_stop_change","outcome":"command_failed","instance_id":"i-test","change_id":"alpha","message":"command 'c0ffee00000000000000000000000c01' was still running after 60ms; its effect is unknown and no second command was submitted","detail":{"action":"force_stop_change","commands_submitted":[{"change_id":"alpha","command":"force_stop_change","command_id":"c0ffee00000000000000000000000c01"}]}}"#,
+            exit: 14,
+            detail_keys: &["action", "commands_submitted"],
+        },
+        Fixture {
+            row: "S.b",
+            literal: r#"{"schema_version":1,"ok":false,"operation":"control_force_stop_change","outcome":"command_failed","instance_id":"i-test","change_id":"alpha","message":"scripted refusal (not_found)","detail":{"action":"force_stop_change","commands_submitted":[{"change_id":"alpha","command":"force_stop_change","command_id":"c0ffee00000000000000000000000c01"}]}}"#,
+            exit: 14,
+            detail_keys: &["action", "commands_submitted"],
+        },
+        Fixture {
+            row: "S.c",
+            literal: r#"{"schema_version":1,"ok":false,"operation":"control_force_stop_change","outcome":"command_failed","instance_id":"i-test","change_id":"alpha","message":"the command record was not usable: the owner's response was not usable: response body is not the expected JSON: expected ident at line 1 column 2","detail":{"action":"force_stop_change","commands_submitted":[{"change_id":"alpha","command":"force_stop_change","command_id":"c0ffee00000000000000000000000c01"}]}}"#,
+            exit: 14,
+            detail_keys: &["action", "commands_submitted"],
+        },
+        Fixture {
+            row: "S.d",
+            literal: r#"{"schema_version":1,"ok":false,"operation":"control_force_stop_change","outcome":"transport_error","instance_id":"i-test","change_id":"alpha","message":"the owner's response was not usable: the owner closed the connection without answering","detail":{"action":"force_stop_change","commands_submitted":[{"change_id":"alpha","command":"force_stop_change","command_id":"c0ffee00000000000000000000000c01"}]}}"#,
+            exit: 21,
+            detail_keys: &["action", "commands_submitted"],
+        },
+        Fixture {
+            row: "S.e",
+            literal: r#"{"schema_version":1,"ok":false,"operation":"control_force_stop_change","outcome":"transport_error","instance_id":"i-test","change_id":"alpha","message":"the owner's response was not usable: the owner closed the connection without answering","detail":{"action":"force_stop_change","commands_submitted":[]}}"#,
+            exit: 21,
+            detail_keys: &["action", "commands_submitted"],
+        },
+        Fixture {
+            row: "S.f",
+            literal: r#"{"schema_version":1,"ok":false,"operation":"control_force_stop_change","outcome":"command_failed","instance_id":"i-test","change_id":"alpha","message":"scripted refusal (validation_failed)","detail":{"action":"force_stop_change","commands_submitted":[]}}"#,
+            exit: 14,
+            detail_keys: &["action", "commands_submitted"],
+        },
+        Fixture {
+            row: "S.g",
+            literal: r#"{"schema_version":1,"ok":false,"operation":"control_force_stop_change","outcome":"owner_restarted","instance_id":"i-test","change_id":"alpha","message":"the command record belongs to owner incarnation 'i-replacement', so this socket began serving a different process","detail":{"action":"force_stop_change","commands_submitted":[{"change_id":"alpha","command":"force_stop_change","command_id":"c0ffee00000000000000000000000c01"}]}}"#,
+            exit: 8,
+            detail_keys: &["action", "commands_submitted"],
+        },
+        Fixture {
+            row: "S.h",
+            literal: r#"{"schema_version":1,"ok":false,"operation":"control_force_stop_change","outcome":"owner_restarted","instance_id":"i-test","change_id":"alpha","message":"the command record belongs to owner incarnation 'i-replacement', so this socket began serving a different process","detail":{"action":"force_stop_change","commands_submitted":[{"change_id":"alpha","command":"force_stop_change","command_id":"c0ffee00000000000000000000000c01"}]}}"#,
+            exit: 8,
+            detail_keys: &["action", "commands_submitted"],
+        },
+        Fixture {
+            row: "S.i",
+            literal: r#"{"schema_version":1,"ok":false,"operation":"control_force_stop_change","outcome":"target_ineligible","instance_id":"i-test","change_id":"alpha","message":"scripted refusal","detail":{"action":"force_stop_change","commands_submitted":[]}}"#,
+            exit: 10,
+            detail_keys: &["action", "commands_submitted"],
+        },
+        Fixture {
+            row: "S.j",
+            literal: r#"{"schema_version":1,"ok":false,"operation":"control_force_stop_change","outcome":"target_ineligible","instance_id":"i-test","change_id":"alpha","message":"scripted failure detail","detail":{"action":"force_stop_change","commands_submitted":[{"change_id":"alpha","command":"force_stop_change","command_id":"c0ffee00000000000000000000000c01"}]}}"#,
+            exit: 10,
+            detail_keys: &["action", "commands_submitted"],
+        },
+        Fixture {
+            row: "S.k",
+            literal: r#"{"schema_version":1,"ok":false,"operation":"control_force_stop_change","outcome":"revision_conflict","instance_id":"i-test","message":"the owner's state advanced past every observation this client made; 3 bounded recomputations were exhausted without a settled command","detail":{}}"#,
+            exit: 12,
+            detail_keys: &[],
+        },
+        Fixture {
+            row: "S.l",
+            literal: r#"{"schema_version":1,"ok":false,"operation":"control_force_stop_change","outcome":"revision_conflict","instance_id":"i-test","message":"the owner's state advanced past every observation this client made; 3 bounded recomputations were exhausted without a settled command","detail":{}}"#,
+            exit: 12,
+            detail_keys: &[],
+        },
+        Fixture {
+            row: "S.m",
+            literal: r#"{"schema_version":1,"ok":true,"operation":"control_force_stop_change","outcome":"stopped","instance_id":"i-test","change_id":"alpha","message":"'alpha' was force-stopped and dequeued; completed worktree effects were not rolled back","detail":{"action":"force_stop_change","command_state":"succeeded","commands_submitted":[{"change_id":"alpha","command":"force_stop_change","command_id":"c0ffee00000000000000000000000c02"}],"detail":null,"result":null,"result_revision":2}}"#,
+            exit: 0,
+            detail_keys: &[
+                "action",
+                "command_state",
+                "commands_submitted",
+                "detail",
+                "result",
+                "result_revision",
+            ],
+        },
+        Fixture {
+            row: "M-n1",
+            literal: r#"{"schema_version":1,"ok":true,"operation":"control_mark","outcome":"marked","instance_id":"i-test","message":"3 of 3 named proposals changed; the owner's own settlement may later admit stable marked work, and nothing here waited for it","detail":{"action":"mark","commands_submitted":[{"change_id":"alpha","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d01"},{"change_id":"beta","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d02"},{"change_id":"gamma","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d03"}],"targets":[{"change_id":"alpha","changed":true,"reason":"the execution mark was updated"},{"change_id":"beta","changed":true,"reason":"the execution mark was updated"},{"change_id":"gamma","changed":true,"reason":"the execution mark was updated"}]}}"#,
+            exit: 0,
+            detail_keys: &["action", "commands_submitted", "targets"],
+        },
+        Fixture {
+            row: "M-p1",
+            literal: r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"partial_intent","instance_id":"i-test","message":"1 of the named proposals settled before the request stopped: command 'c0ffee00000000000000000000000d02' was still running after 60ms; its effect is unknown and no second command was submitted. Nothing was rolled back and the settled marks stand","detail":{"commands_submitted":[{"change_id":"alpha","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d01"},{"change_id":"beta","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d02"}],"rolled_back":false,"targets":[{"change_id":"alpha","changed":true,"reason":"the execution mark was updated"}]}}"#,
+            exit: 15,
+            detail_keys: &["commands_submitted", "rolled_back", "targets"],
+        },
+        Fixture {
+            row: "M-p10",
+            literal: r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"partial_intent","instance_id":"i-test","message":"1 of the named proposals settled before the request stopped: command 'c0ffee00000000000000000000000d02' was still running after 60ms; its effect is unknown and no second command was submitted. Nothing was rolled back and the settled marks stand","detail":{"commands_submitted":[{"change_id":"beta","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d02"}],"rolled_back":false,"targets":[{"change_id":"alpha","changed":false,"reason":"execution mark already had the requested value"}]}}"#,
+            exit: 15,
+            detail_keys: &["commands_submitted", "rolled_back", "targets"],
+        },
+        Fixture {
+            row: "M-p11",
+            literal: r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"partial_intent","instance_id":"i-test","message":"1 of the named proposals settled before the request stopped: the owner's response was not usable: the owner closed the connection without answering. Nothing was rolled back and the settled marks stand","detail":{"commands_submitted":[{"change_id":"alpha","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d01"},{"change_id":"beta","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d02"}],"rolled_back":false,"targets":[{"change_id":"alpha","changed":true,"reason":"the execution mark was updated"}]}}"#,
+            exit: 15,
+            detail_keys: &["commands_submitted", "rolled_back", "targets"],
+        },
+        Fixture {
+            row: "M-p12",
+            literal: r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"partial_intent","instance_id":"i-test","message":"1 of the named proposals settled before the request stopped: the command record was not usable: the owner's response was not usable: response body is not the expected JSON: expected ident at line 1 column 2. Nothing was rolled back and the settled marks stand","detail":{"commands_submitted":[{"change_id":"alpha","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d01"},{"change_id":"beta","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d02"}],"rolled_back":false,"targets":[{"change_id":"alpha","changed":true,"reason":"the execution mark was updated"}]}}"#,
+            exit: 15,
+            detail_keys: &["commands_submitted", "rolled_back", "targets"],
+        },
+        Fixture {
+            row: "M-p13",
+            literal: r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"owner_restarted","instance_id":"i-replacement","message":"the socket began serving a different owner incarnation, which cannot prove whether a command submitted to the previous one settled","detail":{"action":"mark","commands_submitted":[{"change_id":"alpha","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d01"},{"change_id":"beta","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d02"}],"expected_instance_id":"i-test","observed_instance_id":"i-replacement","stopped_at":"beta"}}"#,
+            exit: 8,
+            detail_keys: &[
+                "action",
+                "commands_submitted",
+                "expected_instance_id",
+                "observed_instance_id",
+                "stopped_at",
+            ],
+        },
+        Fixture {
+            row: "M-p14",
+            literal: r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"owner_not_command_capable","instance_id":"i-test","message":"this owner serves reads but has no command executor bound, so it can run no control command. A headless `cflx run` is read-only for control purposes","detail":{}}"#,
+            exit: 7,
+            detail_keys: &[],
+        },
+        Fixture {
+            row: "M-p15",
+            literal: r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"target_ineligible","instance_id":"i-test","change_id":"alpha","message":"this owner refuses execution-mark mutation right now (stop_pending), so no proposal in this request was marked","detail":{"action":"mark","commands_submitted":[],"targets":[]}}"#,
+            exit: 10,
+            detail_keys: &["action", "commands_submitted", "targets"],
+        },
+        Fixture {
+            row: "M-p2",
+            literal: r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"partial_intent","instance_id":"i-test","message":"1 of the named proposals settled before the request stopped: the owner's response was not usable: the owner closed the connection without answering. Nothing was rolled back and the settled marks stand","detail":{"commands_submitted":[{"change_id":"alpha","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d01"}],"rolled_back":false,"targets":[{"change_id":"alpha","changed":true,"reason":"the execution mark was updated"}]}}"#,
+            exit: 15,
+            detail_keys: &["commands_submitted", "rolled_back", "targets"],
+        },
+        Fixture {
+            row: "M-p3",
+            literal: r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"partial_intent","instance_id":"i-test","message":"1 of the named proposals settled before the request stopped: scripted refusal (not_found). Nothing was rolled back and the settled marks stand","detail":{"commands_submitted":[{"change_id":"alpha","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d01"},{"change_id":"beta","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d02"}],"rolled_back":false,"targets":[{"change_id":"alpha","changed":true,"reason":"the execution mark was updated"}]}}"#,
+            exit: 15,
+            detail_keys: &["commands_submitted", "rolled_back", "targets"],
+        },
+        Fixture {
+            row: "M-p4",
+            literal: r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"owner_restarted","instance_id":"i-replacement","message":"the socket began serving a different owner incarnation, which cannot prove whether a command submitted to the previous one settled","detail":{"action":"mark","commands_submitted":[{"change_id":"alpha","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d01"},{"change_id":"beta","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d02"}],"expected_instance_id":"i-test","observed_instance_id":"i-replacement","stopped_at":"beta"}}"#,
+            exit: 8,
+            detail_keys: &[
+                "action",
+                "commands_submitted",
+                "expected_instance_id",
+                "observed_instance_id",
+                "stopped_at",
+            ],
+        },
+        Fixture {
+            row: "M-p5",
+            literal: r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"partial_intent","instance_id":"i-test","message":"1 of the named proposals settled before the request stopped: scripted failure detail. Nothing was rolled back and the settled marks stand","detail":{"commands_submitted":[{"change_id":"alpha","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d01"},{"change_id":"beta","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d02"}],"rolled_back":false,"targets":[{"change_id":"alpha","changed":true,"reason":"the execution mark was updated"}]}}"#,
+            exit: 15,
+            detail_keys: &["commands_submitted", "rolled_back", "targets"],
+        },
+        Fixture {
+            row: "M-p6",
+            literal: r#"{"schema_version":1,"ok":true,"operation":"control_mark","outcome":"marked","instance_id":"i-test","message":"3 of 3 named proposals changed; the owner's own settlement may later admit stable marked work, and nothing here waited for it","detail":{"action":"mark","commands_submitted":[{"change_id":"alpha","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d01"},{"change_id":"beta","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d02"},{"change_id":"gamma","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d03"}],"targets":[{"change_id":"alpha","changed":true,"reason":"the execution mark was updated"},{"change_id":"beta","changed":true,"reason":"the execution mark was updated"},{"change_id":"gamma","changed":true,"reason":"the execution mark was updated"}]}}"#,
+            exit: 0,
+            detail_keys: &["action", "commands_submitted", "targets"],
+        },
+        Fixture {
+            row: "M-p7",
+            literal: r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"partial_intent","instance_id":"i-test","message":"1 of the named proposals settled before the request stopped: the owner's state advanced past every observation this client made; 3 bounded recomputations were exhausted. Nothing was rolled back and the settled marks stand","detail":{"commands_submitted":[{"change_id":"alpha","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d01"},{"change_id":"beta","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d02"},{"change_id":"beta","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d12"},{"change_id":"beta","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d22"}],"rolled_back":false,"targets":[{"change_id":"alpha","changed":true,"reason":"the execution mark was updated"}]}}"#,
+            exit: 15,
+            detail_keys: &["commands_submitted", "rolled_back", "targets"],
+        },
+        Fixture {
+            row: "M-p8",
+            literal: r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"partial_intent","instance_id":"i-test","message":"1 of the named proposals settled before the request stopped: scripted refusal (validation_failed). Nothing was rolled back and the settled marks stand","detail":{"commands_submitted":[{"change_id":"alpha","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d01"}],"rolled_back":false,"targets":[{"change_id":"alpha","changed":true,"reason":"the execution mark was updated"}]}}"#,
+            exit: 15,
+            detail_keys: &["commands_submitted", "rolled_back", "targets"],
+        },
+        Fixture {
+            row: "M-p9",
+            literal: r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"owner_restarted","instance_id":"i-replacement","message":"the socket began serving a different owner incarnation, which cannot prove whether a command submitted to the previous one settled","detail":{"expected_instance_id":"i-test","observed_instance_id":"i-replacement"}}"#,
+            exit: 8,
+            detail_keys: &["expected_instance_id", "observed_instance_id"],
+        },
+        Fixture {
+            row: "M-r1",
+            literal: r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"transport_error","message":"'/api/v2/state' returned unexpected status 500","detail":{}}"#,
+            exit: 21,
+            detail_keys: &[],
+        },
+        Fixture {
+            row: "M.a",
+            literal: r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"command_failed","instance_id":"i-test","change_id":"alpha","message":"command 'c0ffee00000000000000000000000c01' was still running after 60ms; its effect is unknown and no second command was submitted","detail":{"action":"mark","commands_submitted":[{"change_id":"alpha","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000c01"}],"targets":[]}}"#,
+            exit: 14,
+            detail_keys: &["action", "commands_submitted", "targets"],
+        },
+        Fixture {
+            row: "M.b",
+            literal: r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"command_failed","instance_id":"i-test","change_id":"alpha","message":"scripted refusal (not_found)","detail":{"action":"mark","commands_submitted":[{"change_id":"alpha","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000c01"}],"targets":[]}}"#,
+            exit: 14,
+            detail_keys: &["action", "commands_submitted", "targets"],
+        },
+        Fixture {
+            row: "M.c",
+            literal: r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"command_failed","instance_id":"i-test","change_id":"alpha","message":"the command record was not usable: the owner's response was not usable: response body is not the expected JSON: expected ident at line 1 column 2","detail":{"action":"mark","commands_submitted":[{"change_id":"alpha","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000c01"}],"targets":[]}}"#,
+            exit: 14,
+            detail_keys: &["action", "commands_submitted", "targets"],
+        },
+        Fixture {
+            row: "M.d",
+            literal: r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"transport_error","instance_id":"i-test","change_id":"alpha","message":"the owner's response was not usable: the owner closed the connection without answering","detail":{"action":"mark","commands_submitted":[{"change_id":"alpha","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000c01"}],"targets":[]}}"#,
+            exit: 21,
+            detail_keys: &["action", "commands_submitted", "targets"],
+        },
+        Fixture {
+            row: "M.e",
+            literal: r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"transport_error","instance_id":"i-test","change_id":"alpha","message":"the owner's response was not usable: the owner closed the connection without answering","detail":{"action":"mark","commands_submitted":[],"targets":[]}}"#,
+            exit: 21,
+            detail_keys: &["action", "commands_submitted", "targets"],
+        },
+        Fixture {
+            row: "M.f",
+            literal: r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"command_failed","instance_id":"i-test","change_id":"alpha","message":"scripted refusal (validation_failed)","detail":{"action":"mark","commands_submitted":[],"targets":[]}}"#,
+            exit: 14,
+            detail_keys: &["action", "commands_submitted", "targets"],
+        },
+        Fixture {
+            row: "M.h",
+            literal: r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"owner_restarted","instance_id":"i-replacement","message":"the socket began serving a different owner incarnation, which cannot prove whether a command submitted to the previous one settled","detail":{"action":"mark","commands_submitted":[{"change_id":"alpha","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000c01"}],"expected_instance_id":"i-test","observed_instance_id":"i-replacement","stopped_at":"alpha"}}"#,
+            exit: 8,
+            detail_keys: &[
+                "action",
+                "commands_submitted",
+                "expected_instance_id",
+                "observed_instance_id",
+                "stopped_at",
+            ],
+        },
+        Fixture {
+            row: "M.i",
+            literal: r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"target_ineligible","instance_id":"i-test","change_id":"alpha","message":"scripted refusal","detail":{"action":"mark","commands_submitted":[],"targets":[]}}"#,
+            exit: 10,
+            detail_keys: &["action", "commands_submitted", "targets"],
+        },
+        Fixture {
+            row: "M.j",
+            literal: r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"target_ineligible","instance_id":"i-test","change_id":"alpha","message":"scripted failure detail","detail":{"action":"mark","commands_submitted":[{"change_id":"alpha","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000c01"}],"targets":[]}}"#,
+            exit: 10,
+            detail_keys: &["action", "commands_submitted", "targets"],
+        },
+        Fixture {
+            row: "M.k",
+            literal: r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"revision_conflict","instance_id":"i-test","message":"the owner's state advanced past every observation this client made; 3 bounded recomputations were exhausted without a settled command","detail":{}}"#,
+            exit: 12,
+            detail_keys: &[],
+        },
+        Fixture {
+            row: "M.l",
+            literal: r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"revision_conflict","instance_id":"i-test","message":"the owner's state advanced past every observation this client made; 3 bounded recomputations were exhausted without a settled command","detail":{}}"#,
+            exit: 12,
+            detail_keys: &[],
+        },
+        Fixture {
+            row: "M.m",
+            literal: r#"{"schema_version":1,"ok":true,"operation":"control_mark","outcome":"marked","instance_id":"i-test","change_id":"alpha","message":"1 of 1 named proposals changed; the owner's own settlement may later admit stable marked work, and nothing here waited for it","detail":{"action":"mark","commands_submitted":[{"change_id":"alpha","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000c01"},{"change_id":"alpha","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000c02"}],"targets":[{"change_id":"alpha","changed":true,"reason":"the execution mark was updated"}]}}"#,
+            exit: 0,
+            detail_keys: &["action", "commands_submitted", "targets"],
+        },
+        Fixture {
+            row: "R-n1",
+            literal: r#"{"schema_version":1,"ok":true,"operation":"control_refresh_proposal","outcome":"refreshed","instance_id":"i-test","message":"","detail":{"command_state":"succeeded","commands_submitted":[{"change_id":"alpha","command":"refresh_proposal","command_id":"c0ffee00000000000000000000000c01"}],"result_revision":2}}"#,
+            exit: 0,
+            detail_keys: &["command_state", "commands_submitted", "result_revision"],
+        },
+        Fixture {
+            row: "R-n2",
+            literal: r#"{"schema_version":1,"ok":false,"operation":"control_refresh_proposal","outcome":"refresh_refused","instance_id":"i-test","message":"scripted failure detail","detail":{"candidate_blob_before":null,"candidate_head_after":null,"candidate_head_before":null,"change_id":"alpha","command_state":"failed","commands_submitted":[{"change_id":"alpha","command":"refresh_proposal","command_id":"c0ffee00000000000000000000000c01"}],"detail":"scripted refusal result","effects":{"clean_after":true,"committed":false,"file_written":false,"staged":false},"hook_output_tail":null,"outcome":null,"path":"openspec/changes/alpha/proposal.md","reason":"candidate_dirty","result_revision":null,"source_blob":null,"source_commit":null,"source_ref":"develop"}}"#,
+            exit: 28,
+            detail_keys: &[
+                "candidate_blob_before",
+                "candidate_head_after",
+                "candidate_head_before",
+                "change_id",
+                "command_state",
+                "commands_submitted",
+                "detail",
+                "effects",
+                "hook_output_tail",
+                "outcome",
+                "path",
+                "reason",
+                "result_revision",
+                "source_blob",
+                "source_commit",
+                "source_ref",
+            ],
+        },
+        Fixture {
+            row: "R-n3",
+            literal: r#"{"schema_version":1,"ok":true,"operation":"control_refresh_proposal","outcome":"refreshed","instance_id":"i-test","message":"","detail":{"command_state":"succeeded","commands_submitted":[{"change_id":"alpha","command":"refresh_proposal","command_id":"c0ffee00000000000000000000000c01"}],"result_revision":2}}"#,
+            exit: 0,
+            detail_keys: &["command_state", "commands_submitted", "result_revision"],
+        },
+        Fixture {
+            row: "R-n4",
+            literal: r#"{"schema_version":1,"ok":true,"operation":"control_refresh_proposal","outcome":"unchanged","instance_id":"i-test","message":"","detail":{"command_state":"no_op","commands_submitted":[{"change_id":"alpha","command":"refresh_proposal","command_id":"c0ffee00000000000000000000000c01"}],"result_revision":1}}"#,
+            exit: 0,
+            detail_keys: &["command_state", "commands_submitted", "result_revision"],
+        },
+        Fixture {
+            row: "R-r1",
+            literal: r#"{"schema_version":1,"ok":false,"operation":"control_refresh_proposal","outcome":"owner_restarted","instance_id":"i-replacement","message":"the socket began serving a different owner incarnation, which cannot prove whether a command submitted to the previous one settled","detail":{"expected_instance_id":"i-test","observed_instance_id":"i-replacement"}}"#,
+            exit: 8,
+            detail_keys: &["expected_instance_id", "observed_instance_id"],
+        },
+        Fixture {
+            row: "R-r2",
+            literal: r#"{"schema_version":1,"ok":false,"operation":"control_refresh_proposal","outcome":"owner_not_command_capable","instance_id":"i-test","message":"this owner serves reads but has no command executor bound, so it can run no control command. A headless `cflx run` is read-only for control purposes","detail":{}}"#,
+            exit: 7,
+            detail_keys: &[],
+        },
+        Fixture {
+            row: "R-r3",
+            literal: r#"{"schema_version":1,"ok":false,"operation":"control_refresh_proposal","outcome":"transport_error","message":"'/api/v2/state' returned unexpected status 500","detail":{}}"#,
+            exit: 21,
+            detail_keys: &[],
+        },
+        Fixture {
+            row: "R.a",
+            literal: r#"{"schema_version":1,"ok":false,"operation":"control_refresh_proposal","outcome":"command_failed","instance_id":"i-test","message":"command 'c0ffee00000000000000000000000c01' was still running after 60ms; its effect is unknown and no second command was submitted","detail":{"commands_submitted":[{"change_id":"alpha","command":"refresh_proposal","command_id":"c0ffee00000000000000000000000c01"}]}}"#,
+            exit: 14,
+            detail_keys: &["commands_submitted"],
+        },
+        Fixture {
+            row: "R.b",
+            literal: r#"{"schema_version":1,"ok":false,"operation":"control_refresh_proposal","outcome":"command_failed","instance_id":"i-test","message":"scripted refusal (not_found)","detail":{"commands_submitted":[{"change_id":"alpha","command":"refresh_proposal","command_id":"c0ffee00000000000000000000000c01"}]}}"#,
+            exit: 14,
+            detail_keys: &["commands_submitted"],
+        },
+        Fixture {
+            row: "R.c",
+            literal: r#"{"schema_version":1,"ok":false,"operation":"control_refresh_proposal","outcome":"command_failed","instance_id":"i-test","message":"the command record was not usable: the owner's response was not usable: response body is not the expected JSON: expected ident at line 1 column 2","detail":{"commands_submitted":[{"change_id":"alpha","command":"refresh_proposal","command_id":"c0ffee00000000000000000000000c01"}]}}"#,
+            exit: 14,
+            detail_keys: &["commands_submitted"],
+        },
+        Fixture {
+            row: "R.d",
+            literal: r#"{"schema_version":1,"ok":false,"operation":"control_refresh_proposal","outcome":"transport_error","instance_id":"i-test","message":"the owner's response was not usable: the owner closed the connection without answering","detail":{"commands_submitted":[{"change_id":"alpha","command":"refresh_proposal","command_id":"c0ffee00000000000000000000000c01"}]}}"#,
+            exit: 21,
+            detail_keys: &["commands_submitted"],
+        },
+        Fixture {
+            row: "R.e",
+            literal: r#"{"schema_version":1,"ok":false,"operation":"control_refresh_proposal","outcome":"transport_error","instance_id":"i-test","message":"the owner's response was not usable: the owner closed the connection without answering","detail":{"commands_submitted":[]}}"#,
+            exit: 21,
+            detail_keys: &["commands_submitted"],
+        },
+        Fixture {
+            row: "R.f",
+            literal: r#"{"schema_version":1,"ok":false,"operation":"control_refresh_proposal","outcome":"command_failed","instance_id":"i-test","message":"scripted refusal (validation_failed)","detail":{"commands_submitted":[]}}"#,
+            exit: 14,
+            detail_keys: &["commands_submitted"],
+        },
+        Fixture {
+            row: "R.g",
+            literal: r#"{"schema_version":1,"ok":false,"operation":"control_refresh_proposal","outcome":"owner_restarted","instance_id":"i-test","message":"the command record belongs to owner incarnation 'i-replacement', so this socket began serving a different process","detail":{"commands_submitted":[{"change_id":"alpha","command":"refresh_proposal","command_id":"c0ffee00000000000000000000000c01"}]}}"#,
+            exit: 8,
+            detail_keys: &["commands_submitted"],
+        },
+        Fixture {
+            row: "R.h",
+            literal: r#"{"schema_version":1,"ok":false,"operation":"control_refresh_proposal","outcome":"owner_restarted","instance_id":"i-test","message":"the command record belongs to owner incarnation 'i-replacement', so this socket began serving a different process","detail":{"commands_submitted":[{"change_id":"alpha","command":"refresh_proposal","command_id":"c0ffee00000000000000000000000c01"}]}}"#,
+            exit: 8,
+            detail_keys: &["commands_submitted"],
+        },
+        Fixture {
+            row: "R.i",
+            literal: r#"{"schema_version":1,"ok":false,"operation":"control_refresh_proposal","outcome":"target_ineligible","instance_id":"i-test","message":"scripted refusal","detail":{"commands_submitted":[]}}"#,
+            exit: 10,
+            detail_keys: &["commands_submitted"],
+        },
+        Fixture {
+            row: "R.j",
+            literal: r#"{"schema_version":1,"ok":false,"operation":"control_refresh_proposal","outcome":"target_ineligible","instance_id":"i-test","message":"scripted failure detail","detail":{"commands_submitted":[{"change_id":"alpha","command":"refresh_proposal","command_id":"c0ffee00000000000000000000000c01"}]}}"#,
+            exit: 10,
+            detail_keys: &["commands_submitted"],
+        },
+        Fixture {
+            row: "R.k",
+            literal: r#"{"schema_version":1,"ok":false,"operation":"control_refresh_proposal","outcome":"revision_conflict","instance_id":"i-test","message":"the owner's state advanced past every observation this client made; 3 bounded recomputations were exhausted without a settled command","detail":{}}"#,
+            exit: 12,
+            detail_keys: &[],
+        },
+        Fixture {
+            row: "R.l",
+            literal: r#"{"schema_version":1,"ok":false,"operation":"control_refresh_proposal","outcome":"revision_conflict","instance_id":"i-test","message":"the owner's state advanced past every observation this client made; 3 bounded recomputations were exhausted without a settled command","detail":{}}"#,
+            exit: 12,
+            detail_keys: &[],
+        },
+        Fixture {
+            row: "R.m",
+            literal: r#"{"schema_version":1,"ok":true,"operation":"control_refresh_proposal","outcome":"refreshed","instance_id":"i-test","message":"","detail":{"command_state":"succeeded","commands_submitted":[{"change_id":"alpha","command":"refresh_proposal","command_id":"c0ffee00000000000000000000000c02"}],"result_revision":2}}"#,
+            exit: 0,
+            detail_keys: &["command_state", "commands_submitted", "result_revision"],
+        },
+    ];
+
+    /// A strict, frozen copy of the base `ResultEnvelope` field set.
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    pub(crate) struct FrozenEnvelope {
+        pub schema_version: u32,
+        pub ok: bool,
+        pub operation: String,
+        pub outcome: String,
+        #[serde(default)]
+        pub instance_id: Option<String>,
+        #[serde(default)]
+        pub execution_id: Option<String>,
+        #[serde(default)]
+        pub change_id: Option<String>,
+        #[serde(default)]
+        pub message: Option<String>,
+        pub detail: serde_json::Map<String, serde_json::Value>,
+    }
+
+    /// X01: every fixture reparses and reserializes to the identical string.
+    #[test]
+    fn fixtures_round_trip_byte_for_byte() {
+        assert_eq!(FIXTURES.len(), 80, "X01: the captured fixture set");
+        for fixture in FIXTURES {
+            let envelope: ResultEnvelope =
+                serde_json::from_str(fixture.literal).expect("a decodable fixture");
+            assert_eq!(envelope.schema_version, 1, "X01 {}", fixture.row);
+            assert_eq!(
+                envelope.to_json_line(),
+                fixture.literal,
+                "X01 {}",
+                fixture.row
+            );
+        }
+    }
+
+    /// X02: the library exit mapping of each fixture is the base number.
+    #[test]
+    fn fixture_exit_statuses_are_the_base_numbers() {
+        for fixture in FIXTURES {
+            let envelope: ResultEnvelope = serde_json::from_str(fixture.literal).unwrap();
+            assert_eq!(envelope.exit_code(), fixture.exit, "X02 {}", fixture.row);
+            assert_eq!(envelope.ok, fixture.exit == 0, "X02 {}: ok", fixture.row);
+        }
+    }
+
+    /// X03: the complete outcome and operation token sets are the base's.
+    #[test]
+    fn outcome_and_operation_tokens_are_the_base_lists() {
+        const OUTCOMES: [&str; 35] = [
+            "observed",
+            "completed",
+            "subscribed",
+            "cleared",
+            "marked",
+            "unmarked",
+            "unchanged",
+            "stopped",
+            "accepted",
+            "previewed",
+            "refreshed",
+            "not_in_repository",
+            "owner_not_running",
+            "authentication_failed",
+            "incompatible_owner",
+            "owner_not_command_capable",
+            "owner_restarted",
+            "change_not_found",
+            "target_ineligible",
+            "revision_conflict",
+            "observation_conflict",
+            "command_failed",
+            "partial_intent",
+            "unsupported_terminal_mode",
+            "evidence_error",
+            "change_rejected",
+            "change_requires_action",
+            "process_failed",
+            "timeout",
+            "feature_unavailable",
+            "transport_error",
+            "usage_error",
+            "transport_not_permitted",
+            "unsupported_owner",
+            "refresh_refused",
+        ];
+        const OPERATIONS: [&str; 13] = [
+            "status",
+            "wait",
+            "control_mark",
+            "control_unmark",
+            "control_start",
+            "control_stop",
+            "control_force_stop",
+            "control_force_stop_change",
+            "subscribe_set",
+            "subscribe_get",
+            "subscribe_clear",
+            "refresh_proposal_preview",
+            "control_refresh_proposal",
+        ];
+        let outcomes: Vec<&str> = ALL_OUTCOMES
+            .iter()
+            .map(|outcome| outcome.as_str())
+            .collect();
+        assert_eq!(outcomes, OUTCOMES.to_vec(), "X03: outcome tokens");
+        let operations: Vec<&str> = ALL_OPERATIONS.iter().map(|op| op.as_str()).collect();
+        assert_eq!(operations, OPERATIONS.to_vec(), "X03: operation tokens");
+        for token in outcomes.iter().chain(operations.iter()) {
+            let wire = serde_json::to_value(token).unwrap();
+            assert_eq!(wire.as_str(), Some(*token));
+        }
+    }
+
+    /// The six D3 pairs this change consumes, imported byte for byte from the
+    /// prerequisite, with the local row each maps to and its exits.
+    pub(crate) struct ConsumedPair {
+        pub row: &'static str,
+        pub pair: &'static foreign_id_fixture::EnvelopePair,
+        pub exit_before: i32,
+        pub exit_after: i32,
+        pub outcome_after: &'static str,
+    }
+
+    pub(crate) const CONSUMED_PAIRS: [ConsumedPair; 6] = [
+        ConsumedPair {
+            row: "L-d1",
+            pair: &foreign_id_fixture::FG12,
+            exit_before: 0,
+            exit_after: 14,
+            outcome_after: "command_failed",
+        },
+        ConsumedPair {
+            row: "L-d2",
+            pair: &foreign_id_fixture::FG13,
+            exit_before: 0,
+            exit_after: 14,
+            outcome_after: "command_failed",
+        },
+        ConsumedPair {
+            row: "L-d4",
+            pair: &foreign_id_fixture::FG14,
+            exit_before: 12,
+            exit_after: 14,
+            outcome_after: "command_failed",
+        },
+        ConsumedPair {
+            row: "S-d1",
+            pair: &foreign_id_fixture::FG15,
+            exit_before: 0,
+            exit_after: 14,
+            outcome_after: "command_failed",
+        },
+        ConsumedPair {
+            row: "M-d1",
+            pair: &foreign_id_fixture::FG16,
+            exit_before: 0,
+            exit_after: 15,
+            outcome_after: "partial_intent",
+        },
+        ConsumedPair {
+            row: "R-d1",
+            pair: &foreign_id_fixture::FG17,
+            exit_before: 28,
+            exit_after: 14,
+            outcome_after: "command_failed",
+        },
+    ];
+
+    /// X07: the consumed D3 pairs, exit status and `ok` before → after, with
+    /// both literals used exactly as the prerequisite stored them.
+    #[test]
+    fn consumed_d3_pairs_change_exit_and_ok_as_declared() {
+        for consumed in &CONSUMED_PAIRS {
+            let before: ResultEnvelope = serde_json::from_str(consumed.pair.before).unwrap();
+            let after: ResultEnvelope = serde_json::from_str(consumed.pair.after).unwrap();
+            assert_eq!(
+                before.to_json_line(),
+                consumed.pair.before,
+                "X07 {}: before bytes",
+                consumed.row
+            );
+            assert_eq!(
+                after.to_json_line(),
+                consumed.pair.after,
+                "X07 {}: after bytes",
+                consumed.row
+            );
+            assert_eq!(
+                before.exit_code(),
+                consumed.exit_before,
+                "X07 {}: exit before",
+                consumed.row
+            );
+            assert_eq!(
+                after.exit_code(),
+                consumed.exit_after,
+                "X07 {}: exit after",
+                consumed.row
+            );
+            assert_eq!(
+                after.outcome.as_str(),
+                consumed.outcome_after,
+                "X07 {}: token",
+                consumed.row
+            );
+            assert!(!after.ok, "X07 {}: ok after", consumed.row);
+            assert_eq!(
+                before.ok,
+                consumed.exit_before == 0,
+                "X07 {}: ok before",
+                consumed.row
+            );
+        }
+        // Final-attempt stale: `revision_conflict` 12 with an empty detail
+        // becomes `command_failed` 14 carrying the original attempt's audit.
+        let before: ResultEnvelope = serde_json::from_str(foreign_id_fixture::FG14.before).unwrap();
+        let after: ResultEnvelope = serde_json::from_str(foreign_id_fixture::FG14.after).unwrap();
+        assert_eq!(before.outcome, Outcome::RevisionConflict, "X07 L-d4");
+        assert_eq!(
+            before.detail,
+            serde_json::json!({}),
+            "X07 L-d4: empty detail"
+        );
+        assert_eq!(
+            after.detail["commands_submitted"],
+            serde_json::json!([{"command": "start", "command_id": "c0ffee00000000000000000000000a03"}]),
+            "X07 L-d4: the original attempt's audit"
+        );
+    }
+
+    /// X05: each fixture, and both literals of every prerequisite pair,
+    /// decode into the frozen base field set; `detail` key sets are the
+    /// base's per row.
+    #[test]
+    fn fixtures_decode_under_the_frozen_base_field_set() {
+        for fixture in FIXTURES {
+            let frozen: FrozenEnvelope = serde_json::from_str(fixture.literal)
+                .unwrap_or_else(|error| panic!("X05 {}: {error}", fixture.row));
+            let keys: Vec<&str> = frozen.detail.keys().map(String::as_str).collect();
+            assert_eq!(
+                keys,
+                fixture.detail_keys.to_vec(),
+                "X05 {}: detail keys",
+                fixture.row
+            );
+        }
+        let pairs = [
+            &foreign_id_fixture::FG12,
+            &foreign_id_fixture::FG13,
+            &foreign_id_fixture::FG14,
+            &foreign_id_fixture::FG15,
+            &foreign_id_fixture::FG16,
+            &foreign_id_fixture::FG17,
+            &foreign_id_fixture::FG18,
+        ];
+        for pair in pairs {
+            for literal in [pair.before, pair.after] {
+                serde_json::from_str::<FrozenEnvelope>(literal)
+                    .unwrap_or_else(|error| panic!("X05 pair: {error}: {literal}"));
+            }
+        }
+    }
+}

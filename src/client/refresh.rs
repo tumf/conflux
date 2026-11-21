@@ -9,7 +9,7 @@
 
 use crate::client::control::{
     describe_block, not_command_capable, restarted_envelope, revision_conflict,
-    submit_and_settle_within, SubmitFailure, MAX_REVISION_ATTEMPTS,
+    submit_and_settle_within, SettlementBounds, SubmitFailure, MAX_REVISION_ATTEMPTS,
 };
 use crate::client::envelope::{Operation, Outcome, ResultEnvelope};
 use crate::client::session::{
@@ -21,7 +21,8 @@ use crate::web::remote_control_api::dto::{CommandSpec, CommandState, RefreshPrev
 ///
 /// Longer than an ordinary command because the one commit runs repository
 /// hooks; still finite, so a hung hook is a typed failure rather than a hang.
-const REFRESH_SETTLEMENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+pub(crate) const REFRESH_SETTLEMENT_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(30 * 60);
 
 /// Which form an invocation selected.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +45,24 @@ pub async fn run(
     source_ref: &str,
     form: Form,
 ) -> ResultEnvelope {
+    run_with_bounds(
+        connection,
+        change_id,
+        source_ref,
+        form,
+        SettlementBounds::PRODUCTION,
+    )
+    .await
+}
+
+/// [`run`] with explicit settlement bounds; an apply reads `bounds.refresh`.
+pub(crate) async fn run_with_bounds(
+    connection: &Connection,
+    change_id: &str,
+    source_ref: &str,
+    form: Form,
+    bounds: SettlementBounds,
+) -> ResultEnvelope {
     match form {
         Form::Preview => preview(connection, change_id, source_ref).await,
         Form::Apply {
@@ -56,6 +75,7 @@ pub async fn run(
                 source_ref,
                 &expected_source,
                 &expected_head,
+                bounds,
             )
             .await
         }
@@ -176,6 +196,7 @@ async fn apply(
     source_ref: &str,
     expected_source: &str,
     expected_head: &str,
+    bounds: SettlementBounds,
 ) -> ResultEnvelope {
     let operation = Operation::ControlRefreshProposal;
     let mut first_instance: Option<String> = None;
@@ -256,7 +277,7 @@ async fn apply(
             observation.state_revision,
             &observation.instance_id,
             &mut audit,
-            REFRESH_SETTLEMENT_TIMEOUT,
+            bounds.refresh,
         )
         .await;
         return match submitted {
@@ -397,5 +418,785 @@ mod client_foreign_id_guard {
                 "FG17: foreign ID not published"
             );
         }
+    }
+}
+
+/// Local baseline rows of the refresh caller on the dependency-integrated
+/// tree (acceptance-matrix sections 4, 4.1, 5.2; gates B and R).
+///
+/// Same discipline as `control::client_submit_base`: the real refresh apply
+/// against a row-owned scripted peer, the full default envelope, exact
+/// requests, and the common assertions. R-d1 holds the second fixed column.
+#[cfg(test)]
+mod client_submit_base {
+    use super::*;
+    use crate::client::control::certainty_harness::*;
+    use crate::client::control::foreign_id_fixture::{self as fx, GUARD_INSTALLED};
+    use crate::client::envelope::foreign_id_fixture as pairs;
+    use crate::web::remote_control_api::dto::{CommandState, ErrorCode};
+    use std::time::Duration;
+
+    pub(super) fn apply_form() -> Form {
+        Form::Apply {
+            expected_source: "a".repeat(40),
+            expected_head: "b".repeat(40),
+        }
+    }
+
+    pub(super) async fn drive(
+        owner: Owner,
+        bounds: SettlementBounds,
+    ) -> (ResultEnvelope, Vec<Captured>) {
+        let peer = Peer::start(owner.script());
+        let connection = peer.connection();
+        let envelope = guarded(run_with_bounds(
+            &connection,
+            "alpha",
+            "develop",
+            apply_form(),
+            bounds,
+        ))
+        .await;
+        let captured = peer.finish().await;
+        (envelope, captured)
+    }
+
+    /// R-d1: a foreign `refresh_refused` readback (FG17).
+    #[tokio::test]
+    async fn refresh_readback_foreign_id_refused() {
+        const T: &[&str] = &[
+            "OBSERVE",
+            "POST /api/v2/commands refresh_proposal alpha rev=1",
+            "GET /api/v2/commands/c0ffee00000000000000000000000a01",
+        ];
+        let expected = column(
+            "R-d1",
+            Expected {
+                envelope: pairs::FG17.after,
+                exit: 14,
+                trace: T,
+            },
+            Expected {
+                envelope: pairs::FG17.before,
+                exit: 28,
+                trace: T,
+            },
+        );
+        let peer = Peer::steps(fx::FG17[0]);
+        let connection = peer.connection();
+        let envelope = guarded(run_with_bounds(
+            &connection,
+            "alpha",
+            "develop",
+            apply_form(),
+            SettlementBounds {
+                ordinary: Duration::from_secs(2),
+                refresh: Duration::from_secs(2),
+            },
+        ))
+        .await;
+        let captured = peer.finish().await;
+        check_envelope("R-d1", &envelope, &captured, &expected);
+        if GUARD_INSTALLED {
+            let rendered = envelope.to_json_line();
+            assert!(
+                !rendered.contains(fx::FOREIGN_RESULT),
+                "R-d1: foreign result absent"
+            );
+            assert!(
+                !rendered.contains(fx::FOREIGN_ID),
+                "R-d1: foreign ID absent"
+            );
+        }
+    }
+
+    /// R-o1: the refresh apply POST decodes under a strict frozen copy of the
+    /// base request key set.
+    #[tokio::test]
+    async fn refresh_captured_post_decodes_under_the_frozen_base_request() {
+        let (envelope, captured) = drive(
+            Owner::new(
+                vec![Obs::refresh()],
+                vec![settled_ok(A, "refresh_proposal", 2)],
+            ),
+            short_bounds(),
+        )
+        .await;
+        assert!(envelope.ok, "R-o1: {envelope:?}");
+        let bodies: Vec<&Captured> = captured.iter().filter(|r| r.method == "POST").collect();
+        assert_eq!(bodies.len(), 1, "R-o1: one POST");
+        let value: serde_json::Value = serde_json::from_str(&bodies[0].body).unwrap();
+        let keys: std::collections::BTreeSet<&str> = value
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let expected: std::collections::BTreeSet<&str> = [
+            "type",
+            "change_id",
+            "source_ref",
+            "expected_source",
+            "expected_head",
+            "expected_revision",
+            "idempotency_key",
+            "correlation_id",
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(keys, expected, "R-o1: request key set");
+        serde_json::from_str::<crate::web::remote_control_api::dto::CommandRequest>(
+            &bodies[0].body,
+        )
+        .expect("a typed command request");
+        assert_common("R-o1", &envelope.to_json_line(), &captured);
+    }
+
+    /// R.a: `refresh_running_deadline`.
+    #[tokio::test]
+    async fn refresh_running_deadline() {
+        const ROW: &str = "R.a";
+        let (envelope, captured) = drive(
+            Owner::new(
+                vec![Obs::refresh()],
+                vec![running(A, I, "refresh_proposal")],
+            )
+            .get(A, vec![readback(running(A, I, "refresh_proposal"))])
+            .repeating(),
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(ROW, &envelope, "command_failed", Some(I), None, Some(&[A]));
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":false,"operation":"control_refresh_proposal","outcome":"command_failed","instance_id":"i-test","message":"command 'c0ffee00000000000000000000000c01' was still running after 60ms; its effect is unknown and no second command was submitted","detail":{"commands_submitted":[{"change_id":"alpha","command":"refresh_proposal","command_id":"c0ffee00000000000000000000000c01"}]}}"#,
+                exit: 14,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands refresh_proposal alpha rev=1",
+                    "GET /api/v2/commands/c0ffee00000000000000000000000c01 *",
+                ],
+            },
+        );
+    }
+
+    /// R.b: `refresh_readback_404`.
+    #[tokio::test]
+    async fn refresh_readback_404() {
+        const ROW: &str = "R.b";
+        let (envelope, captured) = drive(
+            Owner::new(
+                vec![Obs::refresh()],
+                vec![running(A, I, "refresh_proposal")],
+            )
+            .get(A, vec![refusal(404, ErrorCode::NotFound, None)]),
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(ROW, &envelope, "command_failed", Some(I), None, Some(&[A]));
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":false,"operation":"control_refresh_proposal","outcome":"command_failed","instance_id":"i-test","message":"scripted refusal (not_found)","detail":{"commands_submitted":[{"change_id":"alpha","command":"refresh_proposal","command_id":"c0ffee00000000000000000000000c01"}]}}"#,
+                exit: 14,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands refresh_proposal alpha rev=1",
+                    "GET /api/v2/commands/c0ffee00000000000000000000000c01",
+                ],
+            },
+        );
+    }
+
+    /// R.c: `refresh_readback_malformed`.
+    #[tokio::test]
+    async fn refresh_readback_malformed() {
+        const ROW: &str = "R.c";
+        let (envelope, captured) = drive(
+            Owner::new(
+                vec![Obs::refresh()],
+                vec![running(A, I, "refresh_proposal")],
+            )
+            .get(A, vec![Reply::Respond(200, "not json".to_string())]),
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(ROW, &envelope, "command_failed", Some(I), None, Some(&[A]));
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":false,"operation":"control_refresh_proposal","outcome":"command_failed","instance_id":"i-test","message":"the command record was not usable: the owner's response was not usable: response body is not the expected JSON: expected ident at line 1 column 2","detail":{"commands_submitted":[{"change_id":"alpha","command":"refresh_proposal","command_id":"c0ffee00000000000000000000000c01"}]}}"#,
+                exit: 14,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands refresh_proposal alpha rev=1",
+                    "GET /api/v2/commands/c0ffee00000000000000000000000c01",
+                ],
+            },
+        );
+    }
+
+    /// R.d: `refresh_readback_transport`.
+    #[tokio::test]
+    async fn refresh_readback_transport() {
+        const ROW: &str = "R.d";
+        let (envelope, captured) = drive(
+            Owner::new(
+                vec![Obs::refresh()],
+                vec![running(A, I, "refresh_proposal")],
+            )
+            .get(A, vec![Reply::Drop]),
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(ROW, &envelope, "transport_error", Some(I), None, Some(&[A]));
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":false,"operation":"control_refresh_proposal","outcome":"transport_error","instance_id":"i-test","message":"the owner's response was not usable: the owner closed the connection without answering","detail":{"commands_submitted":[{"change_id":"alpha","command":"refresh_proposal","command_id":"c0ffee00000000000000000000000c01"}]}}"#,
+                exit: 21,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands refresh_proposal alpha rev=1",
+                    "GET /api/v2/commands/c0ffee00000000000000000000000c01",
+                ],
+            },
+        );
+    }
+
+    /// R.e: `refresh_post_lost`.
+    #[tokio::test]
+    async fn refresh_post_lost() {
+        const ROW: &str = "R.e";
+        let (envelope, captured) = drive(
+            Owner::new(vec![Obs::refresh()], vec![Reply::Drop]),
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(ROW, &envelope, "transport_error", Some(I), None, Some(&[]));
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":false,"operation":"control_refresh_proposal","outcome":"transport_error","instance_id":"i-test","message":"the owner's response was not usable: the owner closed the connection without answering","detail":{"commands_submitted":[]}}"#,
+                exit: 21,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands refresh_proposal alpha rev=1",
+                ],
+            },
+        );
+    }
+
+    /// R.f: `refresh_post_unmapped_typed`.
+    #[tokio::test]
+    async fn refresh_post_unmapped_typed() {
+        const ROW: &str = "R.f";
+        let (envelope, captured) = drive(
+            Owner::new(
+                vec![Obs::refresh()],
+                vec![refusal(422, ErrorCode::ValidationFailed, None)],
+            ),
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(ROW, &envelope, "command_failed", Some(I), None, Some(&[]));
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":false,"operation":"control_refresh_proposal","outcome":"command_failed","instance_id":"i-test","message":"scripted refusal (validation_failed)","detail":{"commands_submitted":[]}}"#,
+                exit: 14,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands refresh_proposal alpha rev=1",
+                ],
+            },
+        );
+    }
+
+    /// R.g: `refresh_foreign_initial_record`.
+    #[tokio::test]
+    async fn refresh_foreign_initial_record() {
+        const ROW: &str = "R.g";
+        let (envelope, captured) = drive(
+            Owner::new(
+                vec![Obs::refresh()],
+                vec![running(A, O, "refresh_proposal")],
+            ),
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(ROW, &envelope, "owner_restarted", Some(I), None, Some(&[A]));
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":false,"operation":"control_refresh_proposal","outcome":"owner_restarted","instance_id":"i-test","message":"the command record belongs to owner incarnation 'i-replacement', so this socket began serving a different process","detail":{"commands_submitted":[{"change_id":"alpha","command":"refresh_proposal","command_id":"c0ffee00000000000000000000000c01"}]}}"#,
+                exit: 8,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands refresh_proposal alpha rev=1",
+                ],
+            },
+        );
+    }
+
+    /// R.h: `refresh_foreign_readback`.
+    #[tokio::test]
+    async fn refresh_foreign_readback() {
+        const ROW: &str = "R.h";
+        let (envelope, captured) = drive(
+            Owner::new(
+                vec![Obs::refresh()],
+                vec![running(A, I, "refresh_proposal")],
+            )
+            .get(A, vec![readback(running(A, O, "refresh_proposal"))]),
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(ROW, &envelope, "owner_restarted", Some(I), None, Some(&[A]));
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":false,"operation":"control_refresh_proposal","outcome":"owner_restarted","instance_id":"i-test","message":"the command record belongs to owner incarnation 'i-replacement', so this socket began serving a different process","detail":{"commands_submitted":[{"change_id":"alpha","command":"refresh_proposal","command_id":"c0ffee00000000000000000000000c01"}]}}"#,
+                exit: 8,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands refresh_proposal alpha rev=1",
+                    "GET /api/v2/commands/c0ffee00000000000000000000000c01",
+                ],
+            },
+        );
+    }
+
+    /// R.i: `refresh_pre_admission_refusal`.
+    #[tokio::test]
+    async fn refresh_pre_admission_refusal() {
+        const ROW: &str = "R.i";
+        let (envelope, captured) = drive(
+            Owner::new(
+                vec![Obs::refresh()],
+                vec![refusal(409, ErrorCode::TargetIneligible, None)],
+            ),
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(
+            ROW,
+            &envelope,
+            "target_ineligible",
+            Some(I),
+            None,
+            Some(&[]),
+        );
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":false,"operation":"control_refresh_proposal","outcome":"target_ineligible","instance_id":"i-test","message":"scripted refusal","detail":{"commands_submitted":[]}}"#,
+                exit: 10,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands refresh_proposal alpha rev=1",
+                ],
+            },
+        );
+    }
+
+    /// R.j: `refresh_admitted_typed_failure`.
+    #[tokio::test]
+    async fn refresh_admitted_typed_failure() {
+        const ROW: &str = "R.j";
+        let (envelope, captured) = drive(
+            Owner::new(
+                vec![Obs::refresh()],
+                vec![failed(A, "refresh_proposal", ErrorCode::TargetIneligible)],
+            ),
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(
+            ROW,
+            &envelope,
+            "target_ineligible",
+            Some(I),
+            None,
+            Some(&[A]),
+        );
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":false,"operation":"control_refresh_proposal","outcome":"target_ineligible","instance_id":"i-test","message":"scripted failure detail","detail":{"commands_submitted":[{"change_id":"alpha","command":"refresh_proposal","command_id":"c0ffee00000000000000000000000c01"}]}}"#,
+                exit: 10,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands refresh_proposal alpha rev=1",
+                ],
+            },
+        );
+    }
+
+    /// R.k: `refresh_pre_admission_stale_exhaustion`.
+    #[tokio::test]
+    async fn refresh_pre_admission_stale_exhaustion() {
+        const ROW: &str = "R.k";
+        let (envelope, captured) = drive(
+            Owner::new(
+                vec![Obs::refresh(), Obs::refresh(), Obs::refresh()],
+                vec![
+                    refusal(409, ErrorCode::StaleRevision, Some(1)),
+                    refusal(409, ErrorCode::StaleRevision, Some(1)),
+                    refusal(409, ErrorCode::StaleRevision, Some(1)),
+                ],
+            ),
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(ROW, &envelope, "revision_conflict", Some(I), None, None);
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":false,"operation":"control_refresh_proposal","outcome":"revision_conflict","instance_id":"i-test","message":"the owner's state advanced past every observation this client made; 3 bounded recomputations were exhausted without a settled command","detail":{}}"#,
+                exit: 12,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands refresh_proposal alpha rev=1",
+                    "OBSERVE",
+                    "POST /api/v2/commands refresh_proposal alpha rev=1",
+                    "OBSERVE",
+                    "POST /api/v2/commands refresh_proposal alpha rev=1",
+                ],
+            },
+        );
+    }
+
+    /// R.l: `refresh_admitted_stale_exhaustion`.
+    #[tokio::test]
+    async fn refresh_admitted_stale_exhaustion() {
+        const ROW: &str = "R.l";
+        let (envelope, captured) = drive(
+            Owner::new(
+                vec![Obs::refresh(), Obs::refresh(), Obs::refresh()],
+                vec![
+                    failed(A, "refresh_proposal", ErrorCode::StaleRevision),
+                    failed(A2, "refresh_proposal", ErrorCode::StaleRevision),
+                    failed(A3, "refresh_proposal", ErrorCode::StaleRevision),
+                ],
+            ),
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(ROW, &envelope, "revision_conflict", Some(I), None, None);
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":false,"operation":"control_refresh_proposal","outcome":"revision_conflict","instance_id":"i-test","message":"the owner's state advanced past every observation this client made; 3 bounded recomputations were exhausted without a settled command","detail":{}}"#,
+                exit: 12,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands refresh_proposal alpha rev=1",
+                    "OBSERVE",
+                    "POST /api/v2/commands refresh_proposal alpha rev=1",
+                    "OBSERVE",
+                    "POST /api/v2/commands refresh_proposal alpha rev=1",
+                ],
+            },
+        );
+    }
+
+    /// R.m: `refresh_admitted_stale_then_success`.
+    #[tokio::test]
+    async fn refresh_admitted_stale_then_success() {
+        const ROW: &str = "R.m";
+        let (envelope, captured) = drive(
+            Owner::new(
+                vec![Obs::refresh(), Obs::refresh()],
+                vec![
+                    failed(A, "refresh_proposal", ErrorCode::StaleRevision),
+                    settled_ok(A2, "refresh_proposal", 2),
+                ],
+            ),
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(ROW, &envelope, "refreshed", Some(I), None, Some(&[A2]));
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":true,"operation":"control_refresh_proposal","outcome":"refreshed","instance_id":"i-test","message":"","detail":{"command_state":"succeeded","commands_submitted":[{"change_id":"alpha","command":"refresh_proposal","command_id":"c0ffee00000000000000000000000c02"}],"result_revision":2}}"#,
+                exit: 0,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands refresh_proposal alpha rev=1",
+                    "OBSERVE",
+                    "POST /api/v2/commands refresh_proposal alpha rev=1",
+                ],
+            },
+        );
+    }
+
+    /// R-n1: `refresh_uses_the_refresh_bound`.
+    #[tokio::test]
+    async fn refresh_uses_the_refresh_bound() {
+        const ROW: &str = "R-n1";
+        let (envelope, captured) = drive(
+            Owner::new(
+                vec![Obs::refresh()],
+                vec![running(A, I, "refresh_proposal")],
+            )
+            .get(
+                A,
+                vec![
+                    readback(running(A, I, "refresh_proposal")),
+                    readback(running(A, I, "refresh_proposal")),
+                    readback(running(A, I, "refresh_proposal")),
+                    readback(running(A, I, "refresh_proposal")),
+                    settled_ok(A, "refresh_proposal", 2),
+                ],
+            ),
+            SettlementBounds {
+                ordinary: Duration::from_millis(50),
+                refresh: Duration::from_secs(30),
+            },
+        )
+        .await;
+        assert_meaning(ROW, &envelope, "refreshed", Some(I), None, Some(&[A]));
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":true,"operation":"control_refresh_proposal","outcome":"refreshed","instance_id":"i-test","message":"","detail":{"command_state":"succeeded","commands_submitted":[{"change_id":"alpha","command":"refresh_proposal","command_id":"c0ffee00000000000000000000000c01"}],"result_revision":2}}"#,
+                exit: 0,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands refresh_proposal alpha rev=1",
+                    "GET /api/v2/commands/c0ffee00000000000000000000000c01",
+                    "GET /api/v2/commands/c0ffee00000000000000000000000c01",
+                    "GET /api/v2/commands/c0ffee00000000000000000000000c01",
+                    "GET /api/v2/commands/c0ffee00000000000000000000000c01",
+                    "GET /api/v2/commands/c0ffee00000000000000000000000c01",
+                ],
+            },
+        );
+    }
+
+    /// R-n2: `refresh_refused_record`.
+    #[tokio::test]
+    async fn refresh_refused_record() {
+        const ROW: &str = "R-n2";
+        let (envelope, captured) = drive(
+            Owner::new(
+                vec![Obs::refresh()],
+                vec![Reply::Respond(
+                    409,
+                    record_with(
+                        A,
+                        I,
+                        "refresh_proposal",
+                        CommandState::Failed,
+                        Some(ErrorCode::RefreshRefused),
+                        None,
+                        Some(refresh_refusal_result()),
+                    ),
+                )],
+            ),
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(ROW, &envelope, "refresh_refused", Some(I), None, Some(&[A]));
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":false,"operation":"control_refresh_proposal","outcome":"refresh_refused","instance_id":"i-test","message":"scripted failure detail","detail":{"candidate_blob_before":null,"candidate_head_after":null,"candidate_head_before":null,"change_id":"alpha","command_state":"failed","commands_submitted":[{"change_id":"alpha","command":"refresh_proposal","command_id":"c0ffee00000000000000000000000c01"}],"detail":"scripted refusal result","effects":{"clean_after":true,"committed":false,"file_written":false,"staged":false},"hook_output_tail":null,"outcome":null,"path":"openspec/changes/alpha/proposal.md","reason":"candidate_dirty","result_revision":null,"source_blob":null,"source_commit":null,"source_ref":"develop"}}"#,
+                exit: 28,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands refresh_proposal alpha rev=1",
+                ],
+            },
+        );
+    }
+
+    /// R-n3: `refresh_success_control`.
+    #[tokio::test]
+    async fn refresh_success_control() {
+        const ROW: &str = "R-n3";
+        let (envelope, captured) = drive(
+            Owner::new(
+                vec![Obs::refresh()],
+                vec![settled_ok(A, "refresh_proposal", 2)],
+            ),
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(ROW, &envelope, "refreshed", Some(I), None, Some(&[A]));
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":true,"operation":"control_refresh_proposal","outcome":"refreshed","instance_id":"i-test","message":"","detail":{"command_state":"succeeded","commands_submitted":[{"change_id":"alpha","command":"refresh_proposal","command_id":"c0ffee00000000000000000000000c01"}],"result_revision":2}}"#,
+                exit: 0,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands refresh_proposal alpha rev=1",
+                ],
+            },
+        );
+    }
+
+    /// R-n4: `refresh_noop_control`.
+    #[tokio::test]
+    async fn refresh_noop_control() {
+        const ROW: &str = "R-n4";
+        let (envelope, captured) = drive(
+            Owner::new(vec![Obs::refresh()], vec![no_op(A, "refresh_proposal")]),
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(ROW, &envelope, "unchanged", Some(I), None, Some(&[A]));
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":true,"operation":"control_refresh_proposal","outcome":"unchanged","instance_id":"i-test","message":"","detail":{"command_state":"no_op","commands_submitted":[{"change_id":"alpha","command":"refresh_proposal","command_id":"c0ffee00000000000000000000000c01"}],"result_revision":1}}"#,
+                exit: 0,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands refresh_proposal alpha rev=1",
+                ],
+            },
+        );
+    }
+
+    /// R-r1: `refresh_restart_at_reobservation_after_admitted_stale`.
+    #[tokio::test]
+    async fn refresh_restart_at_reobservation_after_admitted_stale() {
+        const ROW: &str = "R-r1";
+        let (envelope, captured) = drive(
+            Owner::new(
+                vec![Obs::refresh(), Obs::refresh().on(O)],
+                vec![failed(A, "refresh_proposal", ErrorCode::StaleRevision)],
+            ),
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(ROW, &envelope, "owner_restarted", Some(O), None, None);
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":false,"operation":"control_refresh_proposal","outcome":"owner_restarted","instance_id":"i-replacement","message":"the socket began serving a different owner incarnation, which cannot prove whether a command submitted to the previous one settled","detail":{"expected_instance_id":"i-test","observed_instance_id":"i-replacement"}}"#,
+                exit: 8,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands refresh_proposal alpha rev=1",
+                    "OBSERVE",
+                ],
+            },
+        );
+    }
+}
+
+/// Added base pins of the refresh caller (acceptance-matrix section 10;
+/// gate BX).
+#[cfg(test)]
+mod client_evidence_base {
+    use super::client_submit_base::drive;
+    use crate::client::control::certainty_harness::*;
+    use crate::web::remote_control_api::dto::ErrorCode;
+
+    /// R-r2: `refresh_not_capable_at_reobservation_after_admitted_stale`.
+    #[tokio::test]
+    async fn refresh_not_capable_at_reobservation_after_admitted_stale() {
+        const ROW: &str = "R-r2";
+        let (envelope, captured) = drive(
+            Owner::new(
+                vec![Obs::refresh(), Obs::refresh().not_capable()],
+                vec![failed(A, "refresh_proposal", ErrorCode::StaleRevision)],
+            ),
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(
+            ROW,
+            &envelope,
+            "owner_not_command_capable",
+            Some(I),
+            None,
+            None,
+        );
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":false,"operation":"control_refresh_proposal","outcome":"owner_not_command_capable","instance_id":"i-test","message":"this owner serves reads but has no command executor bound, so it can run no control command. A headless `cflx run` is read-only for control purposes","detail":{}}"#,
+                exit: 7,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands refresh_proposal alpha rev=1",
+                    "OBSERVE",
+                ],
+            },
+        );
+    }
+
+    /// R-r3: `refresh_observe_error_at_reobservation_after_admitted_stale`.
+    #[tokio::test]
+    async fn refresh_observe_error_at_reobservation_after_admitted_stale() {
+        const ROW: &str = "R-r3";
+        let (envelope, captured) = drive(
+            Owner::new(
+                vec![Obs::refresh(), Obs::refresh().failing_state()],
+                vec![failed(A, "refresh_proposal", ErrorCode::StaleRevision)],
+            ),
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(ROW, &envelope, "transport_error", None, None, None);
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":false,"operation":"control_refresh_proposal","outcome":"transport_error","message":"'/api/v2/state' returned unexpected status 500","detail":{}}"#,
+                exit: 21,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands refresh_proposal alpha rev=1",
+                    "OBSERVE",
+                ],
+            },
+        );
     }
 }

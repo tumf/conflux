@@ -226,19 +226,50 @@ pub fn validate_request(action: Action, change_ids: &[String]) -> Result<(), Str
     Ok(())
 }
 
+/// The settlement bounds one invocation applies.
+///
+/// A seam, not a policy: production always passes [`Self::PRODUCTION`], built
+/// from the two existing constants. Tests pass short bounds so a caller-level
+/// deadline row runs in bounded time instead of the real 60 s / 30 min.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SettlementBounds {
+    /// Bound for `lifecycle`, `single_target_lifecycle`, and `marks`.
+    pub ordinary: std::time::Duration,
+    /// Bound for a proposal refresh apply.
+    pub refresh: std::time::Duration,
+}
+
+impl SettlementBounds {
+    /// The bounds every production invocation uses.
+    pub(crate) const PRODUCTION: Self = Self {
+        ordinary: SETTLEMENT_TIMEOUT,
+        refresh: crate::client::refresh::REFRESH_SETTLEMENT_TIMEOUT,
+    };
+}
+
 /// Run one control action against an existing owner.
 pub async fn run(connection: &Connection, action: Action, change_ids: &[String]) -> ResultEnvelope {
+    run_with_bounds(connection, action, change_ids, SettlementBounds::PRODUCTION).await
+}
+
+/// [`run`] with explicit settlement bounds.
+pub(crate) async fn run_with_bounds(
+    connection: &Connection,
+    action: Action,
+    change_ids: &[String],
+    bounds: SettlementBounds,
+) -> ResultEnvelope {
     let operation = action.operation();
     if let Err(message) = validate_request(action, change_ids) {
         return ResultEnvelope::new(operation, Outcome::UsageError).with_message(message);
     }
     if action.is_mark() {
-        return marks(connection, action, change_ids).await;
+        return marks(connection, action, change_ids, bounds).await;
     }
     if action.is_single_target_lifecycle() {
-        return single_target_lifecycle(connection, action, &change_ids[0]).await;
+        return single_target_lifecycle(connection, action, &change_ids[0], bounds).await;
     }
-    lifecycle(connection, action).await
+    lifecycle(connection, action, bounds).await
 }
 
 // ============================================================================
@@ -257,6 +288,7 @@ async fn single_target_lifecycle(
     connection: &Connection,
     action: Action,
     change_id: &str,
+    bounds: SettlementBounds,
 ) -> ResultEnvelope {
     let operation = action.operation();
     let mut first_instance: Option<String> = None;
@@ -307,7 +339,7 @@ async fn single_target_lifecycle(
         }
 
         let mut audit = Vec::new();
-        match submit_and_settle(
+        match submit_and_settle_within(
             connection,
             CommandSpec::ForceStopChange {
                 change_id: change_id.to_string(),
@@ -317,6 +349,7 @@ async fn single_target_lifecycle(
             observation.state_revision,
             &observation.instance_id,
             &mut audit,
+            bounds.ordinary,
         )
         .await
         {
@@ -363,7 +396,11 @@ async fn single_target_lifecycle(
 /// cancellation classification, and scheduler dispatch all belong to the shared
 /// transaction on the owner, and the client's whole job is to hand it the same
 /// intent a keypress hands it.
-async fn lifecycle(connection: &Connection, action: Action) -> ResultEnvelope {
+async fn lifecycle(
+    connection: &Connection,
+    action: Action,
+    bounds: SettlementBounds,
+) -> ResultEnvelope {
     let operation = action.operation();
     let command = action
         .lifecycle_command()
@@ -389,7 +426,7 @@ async fn lifecycle(connection: &Connection, action: Action) -> ResultEnvelope {
         }
 
         let mut audit = Vec::new();
-        match submit_and_settle(
+        match submit_and_settle_within(
             connection,
             command.clone(),
             action.as_str(),
@@ -397,6 +434,7 @@ async fn lifecycle(connection: &Connection, action: Action) -> ResultEnvelope {
             observation.state_revision,
             &observation.instance_id,
             &mut audit,
+            bounds.ordinary,
         )
         .await
         {
@@ -522,7 +560,12 @@ pub(crate) fn describe_block(reason: Option<ActionBlockedReason>) -> String {
 }
 
 /// Apply one desired mark state to every named target.
-async fn marks(connection: &Connection, action: Action, change_ids: &[String]) -> ResultEnvelope {
+async fn marks(
+    connection: &Connection,
+    action: Action,
+    change_ids: &[String],
+    bounds: SettlementBounds,
+) -> ResultEnvelope {
     let operation = action.operation();
     let desired = action
         .desired_mark()
@@ -603,7 +646,7 @@ async fn marks(connection: &Connection, action: Action, change_ids: &[String]) -
                 });
                 continue;
             }
-            match submit_and_settle(
+            match submit_and_settle_within(
                 connection,
                 CommandSpec::SetExecutionMark {
                     change_id: change_id.clone(),
@@ -614,6 +657,7 @@ async fn marks(connection: &Connection, action: Action, change_ids: &[String]) -
                 revision,
                 &observation.instance_id,
                 &mut audit,
+                bounds.ordinary,
             )
             .await
             {
@@ -888,40 +932,18 @@ impl From<TransportError> for SubmitFailure {
     }
 }
 
-/// Submit one typed command and poll its record to settlement.
+/// Submit one typed command and poll its record to settlement, within an
+/// explicit settlement bound.
 ///
 /// A fresh idempotency key per call is the correct choice, not a shortcut: the
 /// key is bound to the typed identity *including* `expected_revision`, so
 /// reusing one across a recomputed revision would be an `idempotency_mismatch`,
 /// and reusing one across an unchanged retry is unnecessary because this client
 /// never retries a submission it already sent.
-#[allow(clippy::too_many_arguments)]
-async fn submit_and_settle(
-    connection: &Connection,
-    command: CommandSpec,
-    name: &str,
-    change_id: Option<&str>,
-    expected_revision: u64,
-    expected_instance: &str,
-    audit: &mut Vec<serde_json::Value>,
-) -> Result<CommandRecord, SubmitFailure> {
-    submit_and_settle_within(
-        connection,
-        command,
-        name,
-        change_id,
-        expected_revision,
-        expected_instance,
-        audit,
-        SETTLEMENT_TIMEOUT,
-    )
-    .await
-}
-
-/// [`submit_and_settle`] with an explicit settlement bound.
 ///
-/// A proposal refresh runs repository hooks inside its one commit, and a hook
-/// can legitimately take longer than an ordinary command; it is still bounded.
+/// The bound comes from the caller's [`SettlementBounds`]. A proposal refresh
+/// runs repository hooks inside its one commit, and a hook can legitimately
+/// take longer than an ordinary command; it is still bounded.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn submit_and_settle_within(
     connection: &Connection,
@@ -3817,6 +3839,4122 @@ mod client_foreign_id_guard {
                 trace: &["OBSERVE", POST_START, GET_A],
             },
             Columns::Identical,
+        )
+        .await;
+    }
+}
+
+/// Row-owned scripted peer and owner model for the submit-certainty rows.
+///
+/// Test-only. The peer records every request it observes (method, path,
+/// request head, and body), answers through a per-row script, and is joined
+/// before its capture is read, so a late request is still counted. The owner
+/// model serves complete observations built from `observation_for_test` DTOs,
+/// one per observation pass, and scripted command POST and command GET
+/// answers. Nothing here is an owner: a pass is evidence about how the client
+/// handles the scripted bytes.
+#[cfg(test)]
+pub(crate) mod certainty_harness {
+    use super::foreign_id_fixture::ScriptStep;
+    use crate::client::envelope::ResultEnvelope;
+    use crate::client::session::{
+        connection_with_token_for_test, observation_for_test, Connection,
+    };
+    use crate::web::remote_control_api::dto::{
+        ActionBlockedReason, ActionEligibility, ApiError, AttentionState, ChangeResource,
+        ChangeTiming, CommandRecord, CommandRequest, CommandResult, CommandState, ErrorCode,
+        ParallelEligibility, QueueIntent,
+    };
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{UnixListener, UnixStream};
+
+    /// The incarnation every scripted observation publishes by default.
+    pub(crate) const I: &str = "i-test";
+    /// Another incarnation answering on the same socket.
+    pub(crate) const O: &str = "i-replacement";
+    /// The bearer token every row's connection presents. It may appear in
+    /// the `Authorization` header and nowhere else.
+    pub(crate) const TOKEN: &str = "cflx-sentinel-token-5f1e9d";
+    /// The original command ID a single-command row admits.
+    pub(crate) const A: &str = "c0ffee00000000000000000000000c01";
+    /// The second and third admitted IDs of multi-attempt rows.
+    pub(crate) const A2: &str = "c0ffee00000000000000000000000c02";
+    pub(crate) const A3: &str = "c0ffee00000000000000000000000c03";
+    /// Per-target IDs of multi-target mark rows.
+    pub(crate) const ALPHA_ID: &str = "c0ffee00000000000000000000000d01";
+    pub(crate) const BETA_ID: &str = "c0ffee00000000000000000000000d02";
+    pub(crate) const BETA_ID2: &str = "c0ffee00000000000000000000000d12";
+    pub(crate) const BETA_ID3: &str = "c0ffee00000000000000000000000d22";
+    pub(crate) const GAMMA_ID: &str = "c0ffee00000000000000000000000d03";
+    pub(crate) const COMMANDS: &str = "/api/v2/commands";
+    /// Generous hang guard; no assertion depends on it.
+    pub(crate) const HANG_GUARD: Duration = Duration::from_secs(30);
+    /// The short settlement bound of the deadline rows: a few poll gaps.
+    pub(crate) const SHORT: Duration = Duration::from_millis(60);
+
+    /// Short bounds for both settlement kinds.
+    pub(crate) fn short_bounds() -> super::SettlementBounds {
+        super::SettlementBounds {
+            ordinary: SHORT,
+            refresh: SHORT,
+        }
+    }
+
+    /// The five observation reads, in the order `observe` issues them.
+    pub(crate) const OBSERVATION: [&str; 5] = [
+        "/api/v2/capabilities",
+        "/api/v2/instance",
+        "/api/v2/execution-contract",
+        "/api/v2/execution-status",
+        "/api/v2/state",
+    ];
+
+    /// One request the peer observed.
+    #[derive(Debug, Clone)]
+    pub(crate) struct Captured {
+        pub method: String,
+        pub path: String,
+        /// The request line and headers, verbatim.
+        pub head: String,
+        pub body: String,
+    }
+
+    /// How the peer answers one request.
+    #[derive(Debug, Clone)]
+    pub(crate) enum Reply {
+        Respond(u16, String),
+        /// Read the complete request, then close without answering.
+        Drop,
+    }
+
+    /// What the peer had already seen when a request arrived.
+    pub(crate) struct Seen {
+        /// Earlier requests with the same method and path.
+        pub prior: usize,
+        /// Earlier `POST /api/v2/commands` requests.
+        pub posts: usize,
+        /// Earlier requests of any kind.
+        pub index: usize,
+    }
+
+    pub(crate) type Script = Arc<dyn Fn(&Captured, &Seen) -> Reply + Send + Sync>;
+
+    /// A bounded scripted peer that owns its listener task and socket root.
+    pub(crate) struct Peer {
+        root: Option<tempfile::TempDir>,
+        socket: PathBuf,
+        captured: Arc<Mutex<Vec<Captured>>>,
+        shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+        task: Option<tokio::task::JoinHandle<()>>,
+    }
+
+    impl Peer {
+        pub(crate) fn start(script: Script) -> Self {
+            let root = tempfile::Builder::new()
+                .prefix("cflx-sub-")
+                .tempdir()
+                .expect("a private socket root");
+            let socket = root.path().join("owner.sock");
+            let listener = UnixListener::bind(&socket).expect("bind the scripted socket");
+            let captured = Arc::new(Mutex::new(Vec::new()));
+            let log = Arc::clone(&captured);
+            let (shutdown, mut stop) = tokio::sync::oneshot::channel::<()>();
+            let task = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = &mut stop => break,
+                        accepted = listener.accept() => {
+                            let Ok((mut stream, _)) = accepted else { break };
+                            let Some(request) = read_request(&mut stream).await else {
+                                continue;
+                            };
+                            let seen = {
+                                let mut log = log.lock().unwrap();
+                                let seen = Seen {
+                                    prior: log
+                                        .iter()
+                                        .filter(|earlier: &&Captured| {
+                                            earlier.method == request.method
+                                                && earlier.path == request.path
+                                        })
+                                        .count(),
+                                    posts: log
+                                        .iter()
+                                        .filter(|earlier: &&Captured| {
+                                            earlier.method == "POST" && earlier.path == COMMANDS
+                                        })
+                                        .count(),
+                                    index: log.len(),
+                                };
+                                log.push(request.clone());
+                                seen
+                            };
+                            match script(&request, &seen) {
+                                Reply::Respond(status, body) => {
+                                    let raw = format!(
+                                        "HTTP/1.1 {status} Scripted\r\nContent-Type: \
+                                         application/json\r\nContent-Length: {}\r\n\
+                                         Connection: close\r\n\r\n{body}",
+                                        body.len()
+                                    );
+                                    let _ = stream.write_all(raw.as_bytes()).await;
+                                    let _ = stream.shutdown().await;
+                                }
+                                Reply::Drop => drop(stream),
+                            }
+                        }
+                    }
+                }
+            });
+            Self {
+                root: Some(root),
+                socket,
+                captured,
+                shutdown: Some(shutdown),
+                task: Some(task),
+            }
+        }
+
+        /// A peer answering the `n`-th request with the `n`-th step when
+        /// method and path match, and `500` otherwise, exactly as the
+        /// prerequisite's peer does for its imported arrangements.
+        pub(crate) fn steps(script: &'static [ScriptStep]) -> Self {
+            Self::start(Arc::new(move |request, seen| {
+                match script.get(seen.index) {
+                    // Status 0 is this harness's spelling of "read the
+                    // complete request, then close without answering".
+                    Some(step)
+                        if step.method == request.method
+                            && step.path == request.path
+                            && step.response_status == 0 =>
+                    {
+                        Reply::Drop
+                    }
+                    Some(step) if step.method == request.method && step.path == request.path => {
+                        Reply::Respond(step.response_status, step.response_json.to_string())
+                    }
+                    _ => {
+                        Reply::Respond(500, r#"{"scripted_peer":"unscripted request"}"#.to_string())
+                    }
+                }
+            }))
+        }
+
+        /// The row's connection: this socket and the sentinel token.
+        pub(crate) fn connection(&self) -> Connection {
+            connection_with_token_for_test(self.socket.clone(), TOKEN)
+        }
+
+        /// The socket path, for rows that must not leak it.
+        pub(crate) fn socket(&self) -> &std::path::Path {
+            &self.socket
+        }
+
+        /// Stop and join the listener task, remove the socket root, and
+        /// return every request the peer observed, in order.
+        pub(crate) async fn finish(mut self) -> Vec<Captured> {
+            if let Some(shutdown) = self.shutdown.take() {
+                let _ = shutdown.send(());
+            }
+            if let Some(task) = self.task.take() {
+                task.await.expect("the scripted peer task joins cleanly");
+            }
+            let root = self.root.take().expect("the root is owned until finish");
+            let path = root.path().to_path_buf();
+            drop(root);
+            assert!(!path.exists(), "the socket root must be removed");
+            self.captured.lock().unwrap().clone()
+        }
+    }
+
+    impl Drop for Peer {
+        /// A panicking row still retires its listener.
+        fn drop(&mut self) {
+            if let Some(task) = self.task.take() {
+                task.abort();
+            }
+        }
+    }
+
+    async fn read_request(stream: &mut UnixStream) -> Option<Captured> {
+        const LIMIT: usize = 1024 * 1024;
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let head_end = loop {
+            if let Some(at) = raw.windows(4).position(|w: &[u8]| w == b"\r\n\r\n") {
+                break at;
+            }
+            let read = stream.read(&mut chunk).await.ok()?;
+            if read == 0 || raw.len() + read > LIMIT {
+                return None;
+            }
+            raw.extend_from_slice(&chunk[..read]);
+        };
+        let head = String::from_utf8(raw[..head_end].to_vec()).ok()?;
+        let mut lines = head.split("\r\n");
+        let mut request_line = lines.next()?.split(' ');
+        let method = request_line.next()?.to_string();
+        let path = request_line.next()?.to_string();
+        let length = lines
+            .filter_map(|line| line.split_once(':'))
+            .find(|(name, _)| name.trim().eq_ignore_ascii_case("content-length"))
+            .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        let mut body = raw[head_end + 4..].to_vec();
+        while body.len() < length {
+            let read = stream.read(&mut chunk).await.ok()?;
+            if read == 0 || body.len() + read > LIMIT {
+                return None;
+            }
+            body.extend_from_slice(&chunk[..read]);
+        }
+        Some(Captured {
+            method,
+            path,
+            head,
+            body: String::from_utf8(body).ok()?,
+        })
+    }
+
+    /// Run one client call under the hang guard.
+    pub(crate) async fn guarded<T>(future: impl std::future::Future<Output = T>) -> T {
+        tokio::time::timeout(HANG_GUARD, future)
+            .await
+            .expect("a submit-certainty row must not hang")
+    }
+
+    // ── Owner model ─────────────────────────────────────────────────────────
+
+    /// One change row, markable and unmarked unless a row says otherwise.
+    pub(crate) fn change(id: &str, display_status: &str, marked: bool) -> ChangeResource {
+        ChangeResource {
+            id: id.to_string(),
+            display_status: display_status.to_string(),
+            progress_status: "pending".to_string(),
+            completed_tasks: 0,
+            total_tasks: 3,
+            progress_percent: 0.0,
+            dependencies: Vec::new(),
+            iteration_number: None,
+            execution_marked: marked,
+            queue_intent: QueueIntent::NotQueued,
+            attention: AttentionState::None,
+            blocker: None,
+            error_detail: None,
+            actions: crate::web::remote_control_api::projection::change_actions_for_test(
+                "select",
+                display_status,
+                None,
+            ),
+            parallel: ParallelEligibility::default(),
+            timing: ChangeTiming::default(),
+            latest_activity: None,
+            worktree: None,
+            acceptance_provenance: None,
+            archive_complete: None,
+            net_active: None,
+        }
+    }
+
+    /// One observation pass the owner model serves.
+    #[derive(Clone)]
+    pub(crate) struct Obs {
+        pub instance: String,
+        pub revision: u64,
+        pub command_capable: bool,
+        pub refresh_surface: bool,
+        pub changes: Vec<ChangeResource>,
+        /// Replace the `/api/v2/state` answer of this pass.
+        pub state_reply: Option<Reply>,
+    }
+
+    impl Obs {
+        /// No tracked change: the lifecycle rows.
+        pub(crate) fn lifecycle() -> Self {
+            Self {
+                instance: I.to_string(),
+                revision: 1,
+                command_capable: true,
+                refresh_surface: false,
+                changes: Vec::new(),
+                state_reply: None,
+            }
+        }
+
+        /// `alpha` applying with force-stop-change eligibility.
+        pub(crate) fn single() -> Self {
+            let mut alpha = change("alpha", "applying", true);
+            alpha.actions.force_stop_change = ActionEligibility {
+                allowed: true,
+                blocked_reason: None,
+            };
+            Self {
+                changes: vec![alpha],
+                ..Self::lifecycle()
+            }
+        }
+
+        /// The named targets, unmarked and markable.
+        pub(crate) fn marks(ids: &[&str]) -> Self {
+            Self {
+                changes: ids
+                    .iter()
+                    .map(|id| change(id, "not queued", false))
+                    .collect(),
+                ..Self::lifecycle()
+            }
+        }
+
+        /// `alpha` in `error` with refresh eligibility, on an owner that
+        /// advertises the refresh command.
+        pub(crate) fn refresh() -> Self {
+            let mut alpha = change("alpha", "error", false);
+            alpha.actions.refresh_proposal = Some(ActionEligibility {
+                allowed: true,
+                blocked_reason: None,
+            });
+            Self {
+                refresh_surface: true,
+                changes: vec![alpha],
+                ..Self::lifecycle()
+            }
+        }
+
+        pub(crate) fn at(mut self, revision: u64) -> Self {
+            self.revision = revision;
+            self
+        }
+
+        pub(crate) fn on(mut self, instance: &str) -> Self {
+            self.instance = instance.to_string();
+            self
+        }
+
+        pub(crate) fn not_capable(mut self) -> Self {
+            self.command_capable = false;
+            self
+        }
+
+        /// This pass's `/api/v2/state` read fails with a status the base
+        /// classifies as a non-transient observation error.
+        pub(crate) fn failing_state(mut self) -> Self {
+            self.state_reply = Some(Reply::Respond(
+                500,
+                api_error(ErrorCode::InternalError, None),
+            ));
+            self
+        }
+
+        /// Mark `id` as already marked in this pass.
+        pub(crate) fn marked(mut self, id: &str) -> Self {
+            for change in &mut self.changes {
+                if change.id == id {
+                    change.execution_marked = true;
+                }
+            }
+            self
+        }
+
+        /// The client's own classification refuses execution-mark mutation
+        /// for every target in this pass.
+        pub(crate) fn mark_refused(mut self) -> Self {
+            for change in &mut self.changes {
+                change.actions.set_execution_mark = ActionEligibility {
+                    allowed: false,
+                    blocked_reason: Some(ActionBlockedReason::StopPending),
+                };
+            }
+            self
+        }
+
+        /// This pass's `/api/v2/state` body.
+        pub(crate) fn state_json(&self) -> String {
+            self.resources()
+                .into_iter()
+                .find(|(path, _)| *path == OBSERVATION[4])
+                .map(|(_, body)| body)
+                .expect("an observation serves state")
+        }
+
+        fn resources(&self) -> Vec<(&'static str, String)> {
+            let mut observation = observation_for_test(self.changes.clone());
+            observation.capabilities.instance_id = self.instance.clone();
+            observation.capabilities.command_execution.available = self.command_capable;
+            if self.refresh_surface {
+                observation.capabilities.proposal_refresh.preview_available = true;
+                observation.capabilities.proposal_refresh.command = "refresh_proposal".to_string();
+                observation
+                    .capabilities
+                    .commands
+                    .push("refresh_proposal".to_string());
+            }
+            observation.instance.instance_id = self.instance.clone();
+            observation.contract.instance_id = self.instance.clone();
+            observation.contract.state_revision = self.revision;
+            observation.execution.instance_id = self.instance.clone();
+            observation.execution.state_revision = self.revision;
+            observation.state.instance_id = self.instance.clone();
+            observation.state.state_revision = self.revision;
+            vec![
+                (
+                    OBSERVATION[0],
+                    serde_json::to_string(&observation.capabilities).unwrap(),
+                ),
+                (
+                    OBSERVATION[1],
+                    serde_json::to_string(&observation.instance).unwrap(),
+                ),
+                (
+                    OBSERVATION[2],
+                    serde_json::to_string(&observation.contract).unwrap(),
+                ),
+                (
+                    OBSERVATION[3],
+                    serde_json::to_string(&observation.execution).unwrap(),
+                ),
+                (
+                    OBSERVATION[4],
+                    serde_json::to_string(&observation.state).unwrap(),
+                ),
+            ]
+        }
+    }
+
+    /// One scripted owner: observation passes, POST answers by POST index,
+    /// and command GET answers by command ID and per-ID GET index.
+    #[derive(Clone, Default)]
+    pub(crate) struct Owner {
+        pub passes: Vec<Obs>,
+        pub posts: Vec<Reply>,
+        pub gets: Vec<(String, Vec<Reply>)>,
+        /// Answer every GET past the scripted list with the last answer.
+        pub repeat_last_get: bool,
+    }
+
+    impl Owner {
+        pub(crate) fn new(passes: Vec<Obs>, posts: Vec<Reply>) -> Self {
+            Self {
+                passes,
+                posts,
+                ..Self::default()
+            }
+        }
+
+        pub(crate) fn get(mut self, command_id: &str, replies: Vec<Reply>) -> Self {
+            self.gets.push((command_id.to_string(), replies));
+            self
+        }
+
+        pub(crate) fn repeating(mut self) -> Self {
+            self.repeat_last_get = true;
+            self
+        }
+
+        pub(crate) fn script(self) -> Script {
+            let passes: Vec<Vec<(&'static str, String)>> =
+                self.passes.iter().map(Obs::resources).collect();
+            let state_replies: Vec<Option<Reply>> = self
+                .passes
+                .iter()
+                .map(|pass| pass.state_reply.clone())
+                .collect();
+            let unscripted =
+                || Reply::Respond(500, r#"{"scripted_peer":"unscripted request"}"#.to_string());
+            Arc::new(move |request, seen| {
+                if request.method == "POST" && request.path == COMMANDS {
+                    return self
+                        .posts
+                        .get(seen.posts)
+                        .cloned()
+                        .unwrap_or_else(unscripted);
+                }
+                if request.method != "GET" {
+                    return unscripted();
+                }
+                if let Some(id) = request.path.strip_prefix("/api/v2/commands/") {
+                    return match self.gets.iter().find(|(known, _)| known == id) {
+                        Some((_, replies)) => match replies.get(seen.prior) {
+                            Some(reply) => reply.clone(),
+                            None if self.repeat_last_get => {
+                                replies.last().cloned().unwrap_or_else(unscripted)
+                            }
+                            None => unscripted(),
+                        },
+                        None => unscripted(),
+                    };
+                }
+                // Each pass reads each observation resource exactly once, so
+                // the per-path index is the pass index.
+                if request.path == OBSERVATION[4] {
+                    if let Some(Some(reply)) = state_replies.get(seen.prior) {
+                        return reply.clone();
+                    }
+                }
+                match passes.get(seen.prior).and_then(|pass| {
+                    pass.iter()
+                        .find(|(path, _)| *path == request.path)
+                        .map(|(_, body)| body.clone())
+                }) {
+                    Some(body) => Reply::Respond(200, body),
+                    None => unscripted(),
+                }
+            })
+        }
+    }
+
+    // ── Records and errors ──────────────────────────────────────────────────
+
+    /// One serialized command record.
+    pub(crate) fn record_with(
+        command_id: &str,
+        instance: &str,
+        command_type: &str,
+        state: CommandState,
+        error_code: Option<ErrorCode>,
+        result_revision: Option<u64>,
+        result: Option<CommandResult>,
+    ) -> String {
+        serde_json::to_string(&CommandRecord {
+            command_id: command_id.to_string(),
+            instance_id: instance.to_string(),
+            command_type: command_type.to_string(),
+            state,
+            expected_revision: 1,
+            result_revision,
+            correlation_id: "corr-scripted".to_string(),
+            idempotency_key: "key-scripted".to_string(),
+            created_at: "2026-11-21T00:00:00Z".to_string(),
+            completed_at: None,
+            detail: match state {
+                CommandState::Failed => Some("scripted failure detail".to_string()),
+                _ => None,
+            },
+            error_code,
+            result,
+        })
+        .unwrap()
+    }
+
+    /// The same record answered on a command GET, which always answers 200.
+    pub(crate) fn readback(reply: Reply) -> Reply {
+        match reply {
+            Reply::Respond(_, body) => Reply::Respond(200, body),
+            Reply::Drop => Reply::Drop,
+        }
+    }
+
+    pub(crate) fn running(command_id: &str, instance: &str, command_type: &str) -> Reply {
+        Reply::Respond(
+            202,
+            record_with(
+                command_id,
+                instance,
+                command_type,
+                CommandState::Running,
+                None,
+                None,
+                None,
+            ),
+        )
+    }
+
+    pub(crate) fn settled_ok(command_id: &str, command_type: &str, result_revision: u64) -> Reply {
+        Reply::Respond(
+            200,
+            record_with(
+                command_id,
+                I,
+                command_type,
+                CommandState::Succeeded,
+                None,
+                Some(result_revision),
+                None,
+            ),
+        )
+    }
+
+    pub(crate) fn no_op(command_id: &str, command_type: &str) -> Reply {
+        Reply::Respond(
+            200,
+            record_with(
+                command_id,
+                I,
+                command_type,
+                CommandState::NoOp,
+                None,
+                Some(1),
+                None,
+            ),
+        )
+    }
+
+    pub(crate) fn failed(command_id: &str, command_type: &str, code: ErrorCode) -> Reply {
+        Reply::Respond(
+            409,
+            record_with(
+                command_id,
+                I,
+                command_type,
+                CommandState::Failed,
+                Some(code),
+                None,
+                None,
+            ),
+        )
+    }
+
+    pub(crate) fn api_error(code: ErrorCode, revision: Option<u64>) -> String {
+        let mut error = ApiError::new(code, "scripted refusal", "corr-scripted");
+        error.current_revision = revision;
+        serde_json::to_string(&error).unwrap()
+    }
+
+    pub(crate) fn refusal(status: u16, code: ErrorCode, revision: Option<u64>) -> Reply {
+        Reply::Respond(status, api_error(code, revision))
+    }
+
+    /// The typed result a refresh refusal record carries.
+    pub(crate) fn refresh_refusal_result() -> CommandResult {
+        serde_json::from_str(
+            r#"{"kind":"refresh_proposal","change_id":"alpha","outcome":null,"reason":"candidate_dirty","source_ref":"develop","source_commit":null,"source_blob":null,"candidate_head_before":null,"candidate_head_after":null,"candidate_blob_before":null,"path":"openspec/changes/alpha/proposal.md","effects":{"file_written":false,"staged":false,"committed":false,"clean_after":true},"hook_output_tail":null,"detail":"scripted refusal result"}"#,
+        )
+        .expect("a refresh refusal result")
+    }
+
+    // ── Assertions ──────────────────────────────────────────────────────────
+
+    /// Render a capture as a comparable trace.
+    ///
+    /// Five consecutive observation reads in `observe` order become
+    /// `OBSERVE`; a POST names its command type, target, and expected
+    /// revision; every other request is `METHOD path`. Identical to the
+    /// prerequisite's rendering, so imported traces compare unedited.
+    pub(crate) fn trace(captured: &[Captured]) -> Vec<String> {
+        let mut rendered = Vec::new();
+        let mut at = 0;
+        while at < captured.len() {
+            if let Some(window) = captured.get(at..at + OBSERVATION.len()) {
+                if window
+                    .iter()
+                    .zip(OBSERVATION)
+                    .all(|(request, path)| request.method == "GET" && request.path == path)
+                {
+                    rendered.push("OBSERVE".to_string());
+                    at += OBSERVATION.len();
+                    continue;
+                }
+            }
+            let request = &captured[at];
+            if request.method == "POST" {
+                let body: serde_json::Value =
+                    serde_json::from_str(&request.body).unwrap_or(serde_json::Value::Null);
+                let target = body["change_id"]
+                    .as_str()
+                    .map(|id| format!(" {id}"))
+                    .unwrap_or_default();
+                rendered.push(format!(
+                    "POST {} {}{target} rev={}",
+                    request.path,
+                    body["type"].as_str().unwrap_or("?"),
+                    body["expected_revision"]
+                ));
+            } else {
+                rendered.push(format!("{} {}", request.method, request.path));
+            }
+            at += 1;
+        }
+        rendered
+    }
+
+    /// Compare a trace with an expectation in which an entry ending in `" *"`
+    /// stands for one or more consecutive repetitions of that entry.
+    pub(crate) fn assert_trace(row: &str, captured: &[Captured], expected: &[&str]) {
+        let actual = trace(captured);
+        let mut at = 0;
+        for entry in expected {
+            match entry.strip_suffix(" *") {
+                Some(repeated) => {
+                    let start = at;
+                    while actual.get(at).map(String::as_str) == Some(repeated) {
+                        at += 1;
+                    }
+                    assert!(
+                        at > start,
+                        "{row}: expected one or more '{repeated}' at {start}: {actual:#?}"
+                    );
+                }
+                None => {
+                    assert_eq!(
+                        actual.get(at).map(String::as_str),
+                        Some(*entry),
+                        "{row}: request {at}: {actual:#?}"
+                    );
+                    at += 1;
+                }
+            }
+        }
+        assert_eq!(
+            at,
+            actual.len(),
+            "{row}: requests after the stop position: {actual:#?}"
+        );
+    }
+
+    /// Every captured command POST, decoded.
+    pub(crate) fn posts(captured: &[Captured]) -> Vec<CommandRequest> {
+        captured
+            .iter()
+            .filter(|request| request.method == "POST")
+            .map(|request| {
+                assert_eq!(request.path, COMMANDS);
+                serde_json::from_str(&request.body).expect("a typed command request")
+            })
+            .collect()
+    }
+
+    /// The assertions common to every base row (acceptance-matrix section 3):
+    /// distinct client-generated keys and correlation IDs, and the token only
+    /// in the `Authorization` header, never in a body, path, or output.
+    pub(crate) fn assert_common(row: &str, rendered: &str, captured: &[Captured]) {
+        let posts = posts(captured);
+        let keys: std::collections::BTreeSet<&str> = posts
+            .iter()
+            .map(|post| post.idempotency_key.as_str())
+            .collect();
+        assert_eq!(keys.len(), posts.len(), "{row}: distinct idempotency keys");
+        assert!(
+            posts
+                .iter()
+                .all(|post| post.idempotency_key.starts_with("cflx-client-")),
+            "{row}: client-generated keys"
+        );
+        let correlations: std::collections::BTreeSet<Option<&str>> = posts
+            .iter()
+            .map(|post| post.correlation_id.as_deref())
+            .collect();
+        assert_eq!(
+            correlations.len(),
+            posts.len(),
+            "{row}: distinct correlation IDs"
+        );
+        for request in captured {
+            assert!(!request.body.contains(TOKEN), "{row}: token in a body");
+            assert!(!request.path.contains(TOKEN), "{row}: token in a path");
+            for line in request.head.split("\r\n").skip(1) {
+                let is_authorization = line
+                    .split_once(':')
+                    .is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("authorization"));
+                if is_authorization {
+                    assert_eq!(
+                        line.split_once(':').unwrap().1.trim(),
+                        format!("Bearer {TOKEN}"),
+                        "{row}: the token is presented as a bearer credential"
+                    );
+                } else {
+                    assert!(!line.contains(TOKEN), "{row}: token outside Authorization");
+                }
+            }
+        }
+        assert!(!rendered.contains(TOKEN), "{row}: token in the envelope");
+        assert!(
+            !rendered.contains("Bearer"),
+            "{row}: credential in the envelope"
+        );
+    }
+
+    /// One base row's fixed expectation: the full default envelope, its exit
+    /// status, and the exact request sequence.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) struct Expected {
+        pub envelope: &'static str,
+        pub exit: i32,
+        pub trace: &'static [&'static str],
+    }
+
+    /// Assert one base row's envelope, exit, requests, and common facts.
+    pub(crate) fn check_envelope(
+        row: &str,
+        envelope: &ResultEnvelope,
+        captured: &[Captured],
+        expected: &Expected,
+    ) {
+        let rendered = envelope.to_json_line();
+        assert_eq!(rendered, expected.envelope, "{row}: envelope");
+        assert_eq!(envelope.exit_code(), expected.exit, "{row}: exit");
+        assert_trace(row, captured, expected.trace);
+        assert_common(row, &rendered, captured);
+    }
+
+    /// The meaning a base row pins independently of its byte literal: the
+    /// outcome token, the incarnation, the addressed change, and the command
+    /// IDs of `commands_submitted` in order (`None`: the key is absent).
+    pub(crate) fn assert_meaning(
+        row: &str,
+        envelope: &ResultEnvelope,
+        outcome: &str,
+        instance: Option<&str>,
+        change: Option<&str>,
+        audit: Option<&[&str]>,
+    ) {
+        assert_eq!(envelope.outcome.as_str(), outcome, "{row}: outcome");
+        assert_eq!(envelope.instance_id.as_deref(), instance, "{row}: instance");
+        assert_eq!(envelope.change_id.as_deref(), change, "{row}: change");
+        let submitted = envelope.detail.get("commands_submitted").map(|list| {
+            list.as_array()
+                .expect("commands_submitted is a list")
+                .iter()
+                .map(|entry| entry["command_id"].as_str().unwrap_or("?").to_string())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            submitted,
+            audit.map(|ids| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>()),
+            "{row}: commands_submitted"
+        );
+    }
+
+    /// Select between a row's two fixed columns by the prerequisite's
+    /// test-only constant, after asserting that the columns differ.
+    pub(crate) fn column<T: PartialEq + std::fmt::Debug + Copy>(
+        row: &str,
+        guarded: T,
+        withdrawn: T,
+    ) -> T {
+        assert_ne!(
+            guarded, withdrawn,
+            "{row}: the two columns are declared different"
+        );
+        if super::foreign_id_fixture::GUARD_INSTALLED {
+            guarded
+        } else {
+            withdrawn
+        }
+    }
+}
+
+/// Local baseline rows on the dependency-integrated tree (acceptance-matrix
+/// sections 4, 4.1, 5.1, 5.2; gate B).
+///
+/// Written before any typed symbol exists and referencing none. Each row
+/// drives the real caller (or the real submit helper) against its own
+/// scripted peer and pins the full default envelope, the exit status, the
+/// exact request sequence and stop position, distinct client-generated keys,
+/// the token staying inside `Authorization`, and teardown. The fourteen
+/// guard-sensitive rows hold a second fixed column, selected by the
+/// prerequisite's `GUARD_INSTALLED`, and assert that the two columns differ.
+#[cfg(test)]
+mod client_submit_base {
+    use super::certainty_harness::*;
+    use super::foreign_id_fixture::{self as fx, ScriptStep, GUARD_INSTALLED};
+    use super::*;
+    use crate::client::envelope::foreign_id_fixture as pairs;
+    use crate::web::remote_control_api::dto::{
+        ApplyCommitEvidence, CommandResult, CommandState, ErrorCode, ExecutionPhase,
+    };
+    use std::time::Duration;
+
+    /// Bound for the imported foreign-ID arrangements, as the prerequisite's.
+    const FX_BOUNDS: SettlementBounds = SettlementBounds {
+        ordinary: Duration::from_secs(2),
+        refresh: Duration::from_secs(2),
+    };
+    const FX_POST_START: &str = "POST /api/v2/commands start rev=1";
+    const FX_GET_A: &str = "GET /api/v2/commands/c0ffee00000000000000000000000a01";
+    const FX_GET_B: &str = "GET /api/v2/commands/badd0000000000000000000000000b01";
+    /// The guard's exact diagnostic for the original ID, rendered.
+    const MISMATCH: &str = "failed: command 'c0ffee00000000000000000000000a01' readback named a \
+                            different command; its effect is unknown and no second command was \
+                            submitted";
+
+    pub(super) async fn drive(
+        owner: Owner,
+        action: Action,
+        targets: &[&str],
+        bounds: SettlementBounds,
+    ) -> (ResultEnvelope, Vec<Captured>) {
+        let peer = Peer::start(owner.script());
+        let connection = peer.connection();
+        let targets: Vec<String> = targets.iter().map(|id| id.to_string()).collect();
+        let envelope = guarded(run_with_bounds(&connection, action, &targets, bounds)).await;
+        let captured = peer.finish().await;
+        (envelope, captured)
+    }
+
+    /// The typed result a settled `force_stop_change` record carries.
+    fn force_stop_result() -> CommandResult {
+        CommandResult::ForceStopChange {
+            change_id: "alpha".to_string(),
+            execution_id: Some("exec-scripted".to_string()),
+            cancelled_phase: ExecutionPhase::Apply,
+            last_completed_phase: None,
+            terminated: true,
+            apply_commit: ApplyCommitEvidence {
+                present: Some(false),
+                oid: None,
+            },
+            effects_rolled_back: false,
+        }
+    }
+
+    /// No captured POST names a target after the stopping target or returns
+    /// to a target already settled: the POST targets never move backwards in
+    /// request order.
+    fn assert_marks_order(row: &str, captured: &[Captured], targets: &[&str]) {
+        let order: Vec<usize> = posts(captured)
+            .iter()
+            .map(|post| match &post.command {
+                CommandSpec::SetExecutionMark { change_id, .. } => targets
+                    .iter()
+                    .position(|target| target == change_id)
+                    .expect("every POST names a requested target"),
+                other => panic!("{row}: unexpected command {other:?}"),
+            })
+            .collect();
+        assert!(
+            order.windows(2).all(|pair| pair[0] <= pair[1]),
+            "{row}: POST targets moved backwards: {order:?}"
+        );
+    }
+
+    /// A comparable rendering of the helper's full return value, identical
+    /// to the prerequisite's.
+    fn render(result: &Result<CommandRecord, SubmitFailure>) -> String {
+        match result {
+            Ok(record) => format!(
+                "ok {} {} {}",
+                serde_json::to_value(record.state)
+                    .unwrap()
+                    .as_str()
+                    .unwrap(),
+                record.command_id,
+                record.instance_id
+            ),
+            Err(SubmitFailure::Stale { current }) => format!("stale {current:?}"),
+            Err(SubmitFailure::ExecutorUnbound(message)) => format!("executor_unbound: {message}"),
+            Err(SubmitFailure::Ineligible(message)) => format!("ineligible: {message}"),
+            Err(SubmitFailure::Failed(message)) => format!("failed: {message}"),
+            Err(SubmitFailure::Restarted(observed)) => format!("restarted: {observed}"),
+            Err(SubmitFailure::Unauthenticated(message)) => format!("unauthenticated: {message}"),
+            Err(SubmitFailure::Transport(message)) => format!("transport: {message}"),
+            Err(SubmitFailure::Refused(record)) => {
+                let result_detail = match &record.result {
+                    Some(CommandResult::RefreshProposal(result)) => {
+                        result.detail.clone().unwrap_or_default()
+                    }
+                    _ => String::new(),
+                };
+                format!(
+                    "refused: {} detail={} result={result_detail}",
+                    record.command_id,
+                    record.detail.clone().unwrap_or_default()
+                )
+            }
+        }
+    }
+
+    /// One column of a core row: the rendered return value and the requests.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct Core {
+        result: &'static str,
+        trace: &'static [&'static str],
+    }
+
+    /// Drive `start` through the real `submit_and_settle_within` against one
+    /// imported arrangement and assert the selected column.
+    async fn core_row(row: &str, script: &'static [ScriptStep], expected: Core) {
+        let peer = Peer::steps(script);
+        let connection = peer.connection();
+        let mut audit = Vec::new();
+        let result = guarded(submit_and_settle_within(
+            &connection,
+            CommandSpec::Start,
+            "start",
+            None,
+            1,
+            fx::INSTANCE,
+            &mut audit,
+            FX_BOUNDS.ordinary,
+        ))
+        .await;
+        let captured = peer.finish().await;
+        let rendered = render(&result);
+        assert_eq!(rendered, expected.result, "{row}: result");
+        assert_trace(row, &captured, expected.trace);
+        assert_eq!(
+            audit,
+            vec![serde_json::json!({"command": "start", "command_id": fx::ORIGINAL_ID})],
+            "{row}: audit"
+        );
+        assert_eq!(posts(&captured).len(), 1, "{row}: one POST");
+        assert_common(row, &rendered, &captured);
+        if GUARD_INSTALLED {
+            assert!(
+                !rendered.contains(fx::FOREIGN_ID),
+                "{row}: foreign ID not published"
+            );
+        }
+    }
+
+    /// Drive a caller against one imported caller arrangement and assert the
+    /// selected column.
+    async fn d3_row(
+        row: &str,
+        script: &'static [&'static [ScriptStep]],
+        action: Action,
+        targets: &[&str],
+        expected: Expected,
+    ) {
+        assert_eq!(script.len(), 1, "{row}: one arrangement");
+        let peer = Peer::steps(script[0]);
+        let connection = peer.connection();
+        let targets: Vec<String> = targets.iter().map(|id| id.to_string()).collect();
+        let envelope = guarded(run_with_bounds(&connection, action, &targets, FX_BOUNDS)).await;
+        let captured = peer.finish().await;
+        check_envelope(row, &envelope, &captured, &expected);
+        if GUARD_INSTALLED && row != "L-d3" {
+            assert!(
+                !envelope.to_json_line().contains(fx::FOREIGN_ID),
+                "{row}: foreign ID not published"
+            );
+        }
+    }
+
+    // ── Core rows BC24–BC32 (FG01–FG09) ─────────────────────────────────────
+
+    #[tokio::test]
+    async fn core_readback_foreign_id_running() {
+        let expected = column(
+            "BC24",
+            Core {
+                result: MISMATCH,
+                trace: &[FX_POST_START, FX_GET_A],
+            },
+            Core {
+                result: "ok succeeded badd0000000000000000000000000b01 i-test",
+                trace: &[FX_POST_START, FX_GET_A, FX_GET_B],
+            },
+        );
+        core_row("BC24", fx::FG01[0], expected).await;
+    }
+
+    #[tokio::test]
+    async fn core_readback_foreign_id_succeeded() {
+        let expected = column(
+            "BC25",
+            Core {
+                result: MISMATCH,
+                trace: &[FX_POST_START, FX_GET_A],
+            },
+            Core {
+                result: "ok succeeded badd0000000000000000000000000b01 i-test",
+                trace: &[FX_POST_START, FX_GET_A],
+            },
+        );
+        core_row("BC25", fx::FG02[0], expected).await;
+    }
+
+    #[tokio::test]
+    async fn core_readback_foreign_id_no_op() {
+        let expected = column(
+            "BC26",
+            Core {
+                result: MISMATCH,
+                trace: &[FX_POST_START, FX_GET_A],
+            },
+            Core {
+                result: "ok no_op badd0000000000000000000000000b01 i-test",
+                trace: &[FX_POST_START, FX_GET_A],
+            },
+        );
+        core_row("BC26", fx::FG03[0], expected).await;
+    }
+
+    #[tokio::test]
+    async fn core_readback_foreign_id_stale() {
+        let expected = column(
+            "BC27",
+            Core {
+                result: MISMATCH,
+                trace: &[FX_POST_START, FX_GET_A],
+            },
+            Core {
+                result: "stale None",
+                trace: &[FX_POST_START, FX_GET_A],
+            },
+        );
+        core_row("BC27", fx::FG04[0], expected).await;
+    }
+
+    #[tokio::test]
+    async fn core_readback_foreign_id_refresh_refused() {
+        let expected = column(
+            "BC28",
+            Core {
+                result: MISMATCH,
+                trace: &[FX_POST_START, FX_GET_A],
+            },
+            Core {
+                result: "refused: badd0000000000000000000000000b01 \
+                         detail=FOREIGN-DETAIL-SENTINEL result=FOREIGN-RESULT-SENTINEL",
+                trace: &[FX_POST_START, FX_GET_A],
+            },
+        );
+        core_row("BC28", fx::FG05[0], expected).await;
+    }
+
+    #[tokio::test]
+    async fn core_readback_foreign_id_target_ineligible() {
+        let expected = column(
+            "BC29",
+            Core {
+                result: MISMATCH,
+                trace: &[FX_POST_START, FX_GET_A],
+            },
+            Core {
+                result: "ineligible: foreign eligibility detail",
+                trace: &[FX_POST_START, FX_GET_A],
+            },
+        );
+        core_row("BC29", fx::FG06[0], expected).await;
+    }
+
+    #[tokio::test]
+    async fn core_readback_foreign_id_executor_unbound() {
+        let expected = column(
+            "BC30",
+            Core {
+                result: MISMATCH,
+                trace: &[FX_POST_START, FX_GET_A],
+            },
+            Core {
+                result: "executor_unbound: foreign executor detail",
+                trace: &[FX_POST_START, FX_GET_A],
+            },
+        );
+        core_row("BC30", fx::FG07[0], expected).await;
+    }
+
+    #[tokio::test]
+    async fn core_readback_foreign_id_internal_error() {
+        let expected = column(
+            "BC31",
+            Core {
+                result: MISMATCH,
+                trace: &[FX_POST_START, FX_GET_A],
+            },
+            Core {
+                result: "failed: FOREIGN-FREE-TEXT (internal_error)",
+                trace: &[FX_POST_START, FX_GET_A],
+            },
+        );
+        core_row("BC31", fx::FG08[0], expected).await;
+    }
+
+    /// BC32: incarnation precedence; one column in every configuration.
+    #[tokio::test]
+    async fn core_readback_foreign_incarnation_and_id() {
+        core_row(
+            "BC32",
+            fx::FG09[1],
+            Core {
+                result: "restarted: i-replacement",
+                trace: &[FX_POST_START, FX_GET_A],
+            },
+        )
+        .await;
+    }
+
+    /// BC33: every captured command POST decodes under a strict frozen copy
+    /// of the base request key set.
+    #[tokio::test]
+    async fn captured_posts_decode_under_the_frozen_base_request() {
+        const BASE: [&str; 3] = ["expected_revision", "idempotency_key", "correlation_id"];
+        let cases: [(Owner, Action, &[&str], &[&str]); 3] = [
+            (
+                Owner::new(vec![Obs::lifecycle()], vec![settled_ok(A, "start", 2)]),
+                Action::Start,
+                &[],
+                &["type"],
+            ),
+            (
+                Owner::new(
+                    vec![Obs::single()],
+                    vec![settled_ok(A, "force_stop_change", 2)],
+                ),
+                Action::ForceStopChange,
+                &["alpha"],
+                &["type", "change_id"],
+            ),
+            (
+                Owner::new(
+                    vec![Obs::marks(&["alpha"])],
+                    vec![settled_ok(A, "set_execution_mark", 2)],
+                ),
+                Action::Mark,
+                &["alpha"],
+                &["type", "change_id", "marked"],
+            ),
+        ];
+        for (owner, action, targets, own) in cases {
+            let row = format!("BC33 {}", action.as_str());
+            let (envelope, captured) = drive(owner, action, targets, short_bounds()).await;
+            assert!(envelope.ok, "{row}: {envelope:?}");
+            let bodies: Vec<&Captured> = captured.iter().filter(|r| r.method == "POST").collect();
+            assert_eq!(bodies.len(), 1, "{row}: one POST");
+            frozen_base_request(&row, &bodies[0].body, own, &BASE);
+            assert_common(&row, &envelope.to_json_line(), &captured);
+        }
+    }
+
+    /// The hand-written strict decode: exactly the base key set, nothing
+    /// else, and the body also decodes as the real `CommandRequest`.
+    pub(super) fn frozen_base_request(row: &str, body: &str, own: &[&str], base: &[&str]) {
+        let value: serde_json::Value = serde_json::from_str(body).expect("a JSON body");
+        let keys: std::collections::BTreeSet<&str> = value
+            .as_object()
+            .expect("a JSON object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let expected: std::collections::BTreeSet<&str> =
+            own.iter().chain(base.iter()).copied().collect();
+        assert_eq!(keys, expected, "{row}: request key set");
+        serde_json::from_str::<CommandRequest>(body).expect("a typed command request");
+    }
+
+    // ── D3 caller rows (FG12–FG16, FG18) ────────────────────────────────────
+
+    #[tokio::test]
+    async fn lifecycle_readback_foreign_id_succeeded() {
+        const T: &[&str] = &["OBSERVE", FX_POST_START, FX_GET_A];
+        let expected = column(
+            "L-d1",
+            Expected {
+                envelope: pairs::FG12.after,
+                exit: 14,
+                trace: T,
+            },
+            Expected {
+                envelope: pairs::FG12.before,
+                exit: 0,
+                trace: T,
+            },
+        );
+        d3_row("L-d1", fx::FG12, Action::Start, &[], expected).await;
+    }
+
+    #[tokio::test]
+    async fn lifecycle_readback_foreign_id_stale() {
+        let expected = column(
+            "L-d2",
+            Expected {
+                envelope: pairs::FG13.after,
+                exit: 14,
+                trace: &["OBSERVE", FX_POST_START, FX_GET_A],
+            },
+            Expected {
+                envelope: pairs::FG13.before,
+                exit: 0,
+                trace: &["OBSERVE", FX_POST_START, FX_GET_A, "OBSERVE", FX_POST_START],
+            },
+        );
+        d3_row("L-d2", fx::FG13, Action::Start, &[], expected).await;
+    }
+
+    /// L-d3: incarnation precedence; one column in every configuration.
+    #[tokio::test]
+    async fn lifecycle_readback_foreign_incarnation_and_id() {
+        assert_eq!(pairs::FG18.before, pairs::FG18.after, "L-d3: one column");
+        d3_row(
+            "L-d3",
+            fx::FG18,
+            Action::Start,
+            &[],
+            Expected {
+                envelope: pairs::FG18.after,
+                exit: 8,
+                trace: &["OBSERVE", FX_POST_START, FX_GET_A],
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn lifecycle_final_attempt_foreign_id_stale() {
+        const T: &[&str] = &[
+            "OBSERVE",
+            FX_POST_START,
+            "OBSERVE",
+            FX_POST_START,
+            "OBSERVE",
+            FX_POST_START,
+            "GET /api/v2/commands/c0ffee00000000000000000000000a03",
+        ];
+        let expected = column(
+            "L-d4",
+            Expected {
+                envelope: pairs::FG14.after,
+                exit: 14,
+                trace: T,
+            },
+            Expected {
+                envelope: pairs::FG14.before,
+                exit: 12,
+                trace: T,
+            },
+        );
+        d3_row("L-d4", fx::FG14, Action::Start, &[], expected).await;
+    }
+
+    #[tokio::test]
+    async fn single_readback_foreign_id_succeeded() {
+        const T: &[&str] = &[
+            "OBSERVE",
+            "POST /api/v2/commands force_stop_change alpha rev=1",
+            FX_GET_A,
+        ];
+        let expected = column(
+            "S-d1",
+            Expected {
+                envelope: pairs::FG15.after,
+                exit: 14,
+                trace: T,
+            },
+            Expected {
+                envelope: pairs::FG15.before,
+                exit: 0,
+                trace: T,
+            },
+        );
+        d3_row(
+            "S-d1",
+            fx::FG15,
+            Action::ForceStopChange,
+            &["alpha"],
+            expected,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn marks_readback_foreign_id_succeeded() {
+        let expected = column(
+            "M-d1",
+            Expected {
+                envelope: pairs::FG16.after,
+                exit: 15,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands set_execution_mark alpha rev=1",
+                    "POST /api/v2/commands set_execution_mark beta rev=2",
+                    "GET /api/v2/commands/c0ffee00000000000000000000000a12",
+                ],
+            },
+            Expected {
+                envelope: pairs::FG16.before,
+                exit: 0,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands set_execution_mark alpha rev=1",
+                    "POST /api/v2/commands set_execution_mark beta rev=2",
+                    "GET /api/v2/commands/c0ffee00000000000000000000000a12",
+                    "POST /api/v2/commands set_execution_mark gamma rev=2",
+                ],
+            },
+        );
+        d3_row(
+            "M-d1",
+            fx::FG16,
+            Action::Mark,
+            &["alpha", "beta", "gamma"],
+            expected,
+        )
+        .await;
+    }
+
+    // ── Caller case rows (sections 4 and 4.1 caller-specific) ───────────────
+
+    /// L.a: `lifecycle_running_deadline`.
+    #[tokio::test]
+    async fn lifecycle_running_deadline() {
+        const ROW: &str = "L.a";
+        let (envelope, captured) = drive(
+            Owner::new(vec![Obs::lifecycle()], vec![running(A, I, "start")])
+                .get(A, vec![readback(running(A, I, "start"))])
+                .repeating(),
+            Action::Start,
+            &[],
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(ROW, &envelope, "command_failed", Some(I), None, Some(&[A]));
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":false,"operation":"control_start","outcome":"command_failed","instance_id":"i-test","message":"command 'c0ffee00000000000000000000000c01' was still running after 60ms; its effect is unknown and no second command was submitted","detail":{"action":"start","commands_submitted":[{"command":"start","command_id":"c0ffee00000000000000000000000c01"}]}}"#,
+                exit: 14,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands start rev=1",
+                    "GET /api/v2/commands/c0ffee00000000000000000000000c01 *",
+                ],
+            },
+        );
+    }
+
+    /// L.b: `lifecycle_readback_404`.
+    #[tokio::test]
+    async fn lifecycle_readback_404() {
+        const ROW: &str = "L.b";
+        let (envelope, captured) = drive(
+            Owner::new(vec![Obs::lifecycle()], vec![running(A, I, "start")])
+                .get(A, vec![refusal(404, ErrorCode::NotFound, None)]),
+            Action::Start,
+            &[],
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(ROW, &envelope, "command_failed", Some(I), None, Some(&[A]));
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":false,"operation":"control_start","outcome":"command_failed","instance_id":"i-test","message":"scripted refusal (not_found)","detail":{"action":"start","commands_submitted":[{"command":"start","command_id":"c0ffee00000000000000000000000c01"}]}}"#,
+                exit: 14,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands start rev=1",
+                    "GET /api/v2/commands/c0ffee00000000000000000000000c01",
+                ],
+            },
+        );
+    }
+
+    /// L.c: `lifecycle_readback_malformed`.
+    #[tokio::test]
+    async fn lifecycle_readback_malformed() {
+        const ROW: &str = "L.c";
+        let (envelope, captured) = drive(
+            Owner::new(vec![Obs::lifecycle()], vec![running(A, I, "start")])
+                .get(A, vec![Reply::Respond(200, "not json".to_string())]),
+            Action::Start,
+            &[],
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(ROW, &envelope, "command_failed", Some(I), None, Some(&[A]));
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":false,"operation":"control_start","outcome":"command_failed","instance_id":"i-test","message":"the command record was not usable: the owner's response was not usable: response body is not the expected JSON: expected ident at line 1 column 2","detail":{"action":"start","commands_submitted":[{"command":"start","command_id":"c0ffee00000000000000000000000c01"}]}}"#,
+                exit: 14,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands start rev=1",
+                    "GET /api/v2/commands/c0ffee00000000000000000000000c01",
+                ],
+            },
+        );
+    }
+
+    /// L.d: `lifecycle_readback_transport`.
+    #[tokio::test]
+    async fn lifecycle_readback_transport() {
+        const ROW: &str = "L.d";
+        let (envelope, captured) = drive(
+            Owner::new(vec![Obs::lifecycle()], vec![running(A, I, "start")])
+                .get(A, vec![Reply::Drop]),
+            Action::Start,
+            &[],
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(ROW, &envelope, "transport_error", Some(I), None, Some(&[A]));
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":false,"operation":"control_start","outcome":"transport_error","instance_id":"i-test","message":"the owner's response was not usable: the owner closed the connection without answering","detail":{"action":"start","commands_submitted":[{"command":"start","command_id":"c0ffee00000000000000000000000c01"}]}}"#,
+                exit: 21,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands start rev=1",
+                    "GET /api/v2/commands/c0ffee00000000000000000000000c01",
+                ],
+            },
+        );
+    }
+
+    /// L.e: `lifecycle_post_lost`.
+    #[tokio::test]
+    async fn lifecycle_post_lost() {
+        const ROW: &str = "L.e";
+        let (envelope, captured) = drive(
+            Owner::new(vec![Obs::lifecycle()], vec![Reply::Drop]),
+            Action::Start,
+            &[],
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(ROW, &envelope, "transport_error", Some(I), None, Some(&[]));
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":false,"operation":"control_start","outcome":"transport_error","instance_id":"i-test","message":"the owner's response was not usable: the owner closed the connection without answering","detail":{"action":"start","commands_submitted":[]}}"#,
+                exit: 21,
+                trace: &["OBSERVE", "POST /api/v2/commands start rev=1"],
+            },
+        );
+    }
+
+    /// L.f: `lifecycle_post_unmapped_typed`.
+    #[tokio::test]
+    async fn lifecycle_post_unmapped_typed() {
+        const ROW: &str = "L.f";
+        let (envelope, captured) = drive(
+            Owner::new(
+                vec![Obs::lifecycle()],
+                vec![refusal(422, ErrorCode::ValidationFailed, None)],
+            ),
+            Action::Start,
+            &[],
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(ROW, &envelope, "command_failed", Some(I), None, Some(&[]));
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":false,"operation":"control_start","outcome":"command_failed","instance_id":"i-test","message":"scripted refusal (validation_failed)","detail":{"action":"start","commands_submitted":[]}}"#,
+                exit: 14,
+                trace: &["OBSERVE", "POST /api/v2/commands start rev=1"],
+            },
+        );
+    }
+
+    /// L.h: `lifecycle_foreign_readback`.
+    #[tokio::test]
+    async fn lifecycle_foreign_readback() {
+        const ROW: &str = "L.h";
+        let (envelope, captured) = drive(
+            Owner::new(vec![Obs::lifecycle()], vec![running(A, I, "start")])
+                .get(A, vec![readback(running(A, O, "start"))]),
+            Action::Start,
+            &[],
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(ROW, &envelope, "owner_restarted", Some(I), None, Some(&[A]));
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":false,"operation":"control_start","outcome":"owner_restarted","instance_id":"i-test","message":"the command record belongs to owner incarnation 'i-replacement', so this socket began serving a different process","detail":{"action":"start","commands_submitted":[{"command":"start","command_id":"c0ffee00000000000000000000000c01"}]}}"#,
+                exit: 8,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands start rev=1",
+                    "GET /api/v2/commands/c0ffee00000000000000000000000c01",
+                ],
+            },
+        );
+    }
+
+    /// L.i: `lifecycle_pre_admission_refusal`.
+    #[tokio::test]
+    async fn lifecycle_pre_admission_refusal() {
+        const ROW: &str = "L.i";
+        let (envelope, captured) = drive(
+            Owner::new(
+                vec![Obs::lifecycle()],
+                vec![refusal(409, ErrorCode::TargetIneligible, None)],
+            ),
+            Action::Start,
+            &[],
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(
+            ROW,
+            &envelope,
+            "target_ineligible",
+            Some(I),
+            None,
+            Some(&[]),
+        );
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":false,"operation":"control_start","outcome":"target_ineligible","instance_id":"i-test","message":"scripted refusal","detail":{"action":"start","commands_submitted":[]}}"#,
+                exit: 10,
+                trace: &["OBSERVE", "POST /api/v2/commands start rev=1"],
+            },
+        );
+    }
+
+    /// L.j: `lifecycle_admitted_typed_failure`.
+    #[tokio::test]
+    async fn lifecycle_admitted_typed_failure() {
+        const ROW: &str = "L.j";
+        let (envelope, captured) = drive(
+            Owner::new(
+                vec![Obs::lifecycle()],
+                vec![failed(A, "start", ErrorCode::TargetIneligible)],
+            ),
+            Action::Start,
+            &[],
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(
+            ROW,
+            &envelope,
+            "target_ineligible",
+            Some(I),
+            None,
+            Some(&[A]),
+        );
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":false,"operation":"control_start","outcome":"target_ineligible","instance_id":"i-test","message":"scripted failure detail","detail":{"action":"start","commands_submitted":[{"command":"start","command_id":"c0ffee00000000000000000000000c01"}]}}"#,
+                exit: 10,
+                trace: &["OBSERVE", "POST /api/v2/commands start rev=1"],
+            },
+        );
+    }
+
+    /// L.m: `lifecycle_admitted_stale_then_success`.
+    #[tokio::test]
+    async fn lifecycle_admitted_stale_then_success() {
+        const ROW: &str = "L.m";
+        let (envelope, captured) = drive(
+            Owner::new(
+                vec![Obs::lifecycle(), Obs::lifecycle()],
+                vec![
+                    failed(A, "start", ErrorCode::StaleRevision),
+                    settled_ok(A2, "start", 2),
+                ],
+            ),
+            Action::Start,
+            &[],
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(ROW, &envelope, "accepted", Some(I), None, Some(&[A2]));
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":true,"operation":"control_start","outcome":"accepted","instance_id":"i-test","message":"the owner accepted the shared 'start' intent","detail":{"action":"start","command_state":"succeeded","commands_submitted":[{"command":"start","command_id":"c0ffee00000000000000000000000c02"}],"detail":null,"result_revision":2}}"#,
+                exit: 0,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands start rev=1",
+                    "OBSERVE",
+                    "POST /api/v2/commands start rev=1",
+                ],
+            },
+        );
+    }
+
+    /// L-n1: `lifecycle_success_control`.
+    #[tokio::test]
+    async fn lifecycle_success_control() {
+        const ROW: &str = "L-n1";
+        let (envelope, captured) = drive(
+            Owner::new(vec![Obs::lifecycle()], vec![settled_ok(A, "start", 2)]),
+            Action::Start,
+            &[],
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(ROW, &envelope, "accepted", Some(I), None, Some(&[A]));
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":true,"operation":"control_start","outcome":"accepted","instance_id":"i-test","message":"the owner accepted the shared 'start' intent","detail":{"action":"start","command_state":"succeeded","commands_submitted":[{"command":"start","command_id":"c0ffee00000000000000000000000c01"}],"detail":null,"result_revision":2}}"#,
+                exit: 0,
+                trace: &["OBSERVE", "POST /api/v2/commands start rev=1"],
+            },
+        );
+    }
+
+    /// L-r1: `lifecycle_restart_at_reobservation_after_admitted_stale`.
+    #[tokio::test]
+    async fn lifecycle_restart_at_reobservation_after_admitted_stale() {
+        const ROW: &str = "L-r1";
+        let (envelope, captured) = drive(
+            Owner::new(
+                vec![Obs::lifecycle(), Obs::lifecycle().on(O)],
+                vec![failed(A, "start", ErrorCode::StaleRevision)],
+            ),
+            Action::Start,
+            &[],
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(ROW, &envelope, "owner_restarted", Some(O), None, None);
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":false,"operation":"control_start","outcome":"owner_restarted","instance_id":"i-replacement","message":"the socket began serving a different owner incarnation, which cannot prove whether a command submitted to the previous one settled","detail":{"expected_instance_id":"i-test","observed_instance_id":"i-replacement"}}"#,
+                exit: 8,
+                trace: &["OBSERVE", "POST /api/v2/commands start rev=1", "OBSERVE"],
+            },
+        );
+    }
+
+    /// S.a: `single_running_deadline`.
+    #[tokio::test]
+    async fn single_running_deadline() {
+        const ROW: &str = "S.a";
+        let (envelope, captured) = drive(
+            Owner::new(
+                vec![Obs::single()],
+                vec![running(A, I, "force_stop_change")],
+            )
+            .get(A, vec![readback(running(A, I, "force_stop_change"))])
+            .repeating(),
+            Action::ForceStopChange,
+            &["alpha"],
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(
+            ROW,
+            &envelope,
+            "command_failed",
+            Some(I),
+            Some("alpha"),
+            Some(&[A]),
+        );
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":false,"operation":"control_force_stop_change","outcome":"command_failed","instance_id":"i-test","change_id":"alpha","message":"command 'c0ffee00000000000000000000000c01' was still running after 60ms; its effect is unknown and no second command was submitted","detail":{"action":"force_stop_change","commands_submitted":[{"change_id":"alpha","command":"force_stop_change","command_id":"c0ffee00000000000000000000000c01"}]}}"#,
+                exit: 14,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands force_stop_change alpha rev=1",
+                    "GET /api/v2/commands/c0ffee00000000000000000000000c01 *",
+                ],
+            },
+        );
+    }
+
+    /// S.b: `single_readback_404`.
+    #[tokio::test]
+    async fn single_readback_404() {
+        const ROW: &str = "S.b";
+        let (envelope, captured) = drive(
+            Owner::new(
+                vec![Obs::single()],
+                vec![running(A, I, "force_stop_change")],
+            )
+            .get(A, vec![refusal(404, ErrorCode::NotFound, None)]),
+            Action::ForceStopChange,
+            &["alpha"],
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(
+            ROW,
+            &envelope,
+            "command_failed",
+            Some(I),
+            Some("alpha"),
+            Some(&[A]),
+        );
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":false,"operation":"control_force_stop_change","outcome":"command_failed","instance_id":"i-test","change_id":"alpha","message":"scripted refusal (not_found)","detail":{"action":"force_stop_change","commands_submitted":[{"change_id":"alpha","command":"force_stop_change","command_id":"c0ffee00000000000000000000000c01"}]}}"#,
+                exit: 14,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands force_stop_change alpha rev=1",
+                    "GET /api/v2/commands/c0ffee00000000000000000000000c01",
+                ],
+            },
+        );
+    }
+
+    /// S.c: `single_readback_malformed`.
+    #[tokio::test]
+    async fn single_readback_malformed() {
+        const ROW: &str = "S.c";
+        let (envelope, captured) = drive(
+            Owner::new(
+                vec![Obs::single()],
+                vec![running(A, I, "force_stop_change")],
+            )
+            .get(A, vec![Reply::Respond(200, "not json".to_string())]),
+            Action::ForceStopChange,
+            &["alpha"],
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(
+            ROW,
+            &envelope,
+            "command_failed",
+            Some(I),
+            Some("alpha"),
+            Some(&[A]),
+        );
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":false,"operation":"control_force_stop_change","outcome":"command_failed","instance_id":"i-test","change_id":"alpha","message":"the command record was not usable: the owner's response was not usable: response body is not the expected JSON: expected ident at line 1 column 2","detail":{"action":"force_stop_change","commands_submitted":[{"change_id":"alpha","command":"force_stop_change","command_id":"c0ffee00000000000000000000000c01"}]}}"#,
+                exit: 14,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands force_stop_change alpha rev=1",
+                    "GET /api/v2/commands/c0ffee00000000000000000000000c01",
+                ],
+            },
+        );
+    }
+
+    /// S.d: `single_readback_transport`.
+    #[tokio::test]
+    async fn single_readback_transport() {
+        const ROW: &str = "S.d";
+        let (envelope, captured) = drive(
+            Owner::new(
+                vec![Obs::single()],
+                vec![running(A, I, "force_stop_change")],
+            )
+            .get(A, vec![Reply::Drop]),
+            Action::ForceStopChange,
+            &["alpha"],
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(
+            ROW,
+            &envelope,
+            "transport_error",
+            Some(I),
+            Some("alpha"),
+            Some(&[A]),
+        );
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":false,"operation":"control_force_stop_change","outcome":"transport_error","instance_id":"i-test","change_id":"alpha","message":"the owner's response was not usable: the owner closed the connection without answering","detail":{"action":"force_stop_change","commands_submitted":[{"change_id":"alpha","command":"force_stop_change","command_id":"c0ffee00000000000000000000000c01"}]}}"#,
+                exit: 21,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands force_stop_change alpha rev=1",
+                    "GET /api/v2/commands/c0ffee00000000000000000000000c01",
+                ],
+            },
+        );
+    }
+
+    /// S.e: `single_post_lost`.
+    #[tokio::test]
+    async fn single_post_lost() {
+        const ROW: &str = "S.e";
+        let (envelope, captured) = drive(
+            Owner::new(vec![Obs::single()], vec![Reply::Drop]),
+            Action::ForceStopChange,
+            &["alpha"],
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(
+            ROW,
+            &envelope,
+            "transport_error",
+            Some(I),
+            Some("alpha"),
+            Some(&[]),
+        );
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":false,"operation":"control_force_stop_change","outcome":"transport_error","instance_id":"i-test","change_id":"alpha","message":"the owner's response was not usable: the owner closed the connection without answering","detail":{"action":"force_stop_change","commands_submitted":[]}}"#,
+                exit: 21,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands force_stop_change alpha rev=1",
+                ],
+            },
+        );
+    }
+
+    /// S.f: `single_post_unmapped_typed`.
+    #[tokio::test]
+    async fn single_post_unmapped_typed() {
+        const ROW: &str = "S.f";
+        let (envelope, captured) = drive(
+            Owner::new(
+                vec![Obs::single()],
+                vec![refusal(422, ErrorCode::ValidationFailed, None)],
+            ),
+            Action::ForceStopChange,
+            &["alpha"],
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(
+            ROW,
+            &envelope,
+            "command_failed",
+            Some(I),
+            Some("alpha"),
+            Some(&[]),
+        );
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":false,"operation":"control_force_stop_change","outcome":"command_failed","instance_id":"i-test","change_id":"alpha","message":"scripted refusal (validation_failed)","detail":{"action":"force_stop_change","commands_submitted":[]}}"#,
+                exit: 14,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands force_stop_change alpha rev=1",
+                ],
+            },
+        );
+    }
+
+    /// S.g: `single_foreign_initial_record`.
+    #[tokio::test]
+    async fn single_foreign_initial_record() {
+        const ROW: &str = "S.g";
+        let (envelope, captured) = drive(
+            Owner::new(
+                vec![Obs::single()],
+                vec![running(A, O, "force_stop_change")],
+            ),
+            Action::ForceStopChange,
+            &["alpha"],
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(
+            ROW,
+            &envelope,
+            "owner_restarted",
+            Some(I),
+            Some("alpha"),
+            Some(&[A]),
+        );
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":false,"operation":"control_force_stop_change","outcome":"owner_restarted","instance_id":"i-test","change_id":"alpha","message":"the command record belongs to owner incarnation 'i-replacement', so this socket began serving a different process","detail":{"action":"force_stop_change","commands_submitted":[{"change_id":"alpha","command":"force_stop_change","command_id":"c0ffee00000000000000000000000c01"}]}}"#,
+                exit: 8,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands force_stop_change alpha rev=1",
+                ],
+            },
+        );
+    }
+
+    /// S.h: `single_foreign_readback`.
+    #[tokio::test]
+    async fn single_foreign_readback() {
+        const ROW: &str = "S.h";
+        let (envelope, captured) = drive(
+            Owner::new(
+                vec![Obs::single()],
+                vec![running(A, I, "force_stop_change")],
+            )
+            .get(A, vec![readback(running(A, O, "force_stop_change"))]),
+            Action::ForceStopChange,
+            &["alpha"],
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(
+            ROW,
+            &envelope,
+            "owner_restarted",
+            Some(I),
+            Some("alpha"),
+            Some(&[A]),
+        );
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":false,"operation":"control_force_stop_change","outcome":"owner_restarted","instance_id":"i-test","change_id":"alpha","message":"the command record belongs to owner incarnation 'i-replacement', so this socket began serving a different process","detail":{"action":"force_stop_change","commands_submitted":[{"change_id":"alpha","command":"force_stop_change","command_id":"c0ffee00000000000000000000000c01"}]}}"#,
+                exit: 8,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands force_stop_change alpha rev=1",
+                    "GET /api/v2/commands/c0ffee00000000000000000000000c01",
+                ],
+            },
+        );
+    }
+
+    /// S.i: `single_pre_admission_refusal`.
+    #[tokio::test]
+    async fn single_pre_admission_refusal() {
+        const ROW: &str = "S.i";
+        let (envelope, captured) = drive(
+            Owner::new(
+                vec![Obs::single()],
+                vec![refusal(409, ErrorCode::TargetIneligible, None)],
+            ),
+            Action::ForceStopChange,
+            &["alpha"],
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(
+            ROW,
+            &envelope,
+            "target_ineligible",
+            Some(I),
+            Some("alpha"),
+            Some(&[]),
+        );
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":false,"operation":"control_force_stop_change","outcome":"target_ineligible","instance_id":"i-test","change_id":"alpha","message":"scripted refusal","detail":{"action":"force_stop_change","commands_submitted":[]}}"#,
+                exit: 10,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands force_stop_change alpha rev=1",
+                ],
+            },
+        );
+    }
+
+    /// S.j: `single_admitted_typed_failure`.
+    #[tokio::test]
+    async fn single_admitted_typed_failure() {
+        const ROW: &str = "S.j";
+        let (envelope, captured) = drive(
+            Owner::new(
+                vec![Obs::single()],
+                vec![failed(A, "force_stop_change", ErrorCode::TargetIneligible)],
+            ),
+            Action::ForceStopChange,
+            &["alpha"],
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(
+            ROW,
+            &envelope,
+            "target_ineligible",
+            Some(I),
+            Some("alpha"),
+            Some(&[A]),
+        );
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":false,"operation":"control_force_stop_change","outcome":"target_ineligible","instance_id":"i-test","change_id":"alpha","message":"scripted failure detail","detail":{"action":"force_stop_change","commands_submitted":[{"change_id":"alpha","command":"force_stop_change","command_id":"c0ffee00000000000000000000000c01"}]}}"#,
+                exit: 10,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands force_stop_change alpha rev=1",
+                ],
+            },
+        );
+    }
+
+    /// S.k: `single_pre_admission_stale_exhaustion`.
+    #[tokio::test]
+    async fn single_pre_admission_stale_exhaustion() {
+        const ROW: &str = "S.k";
+        let (envelope, captured) = drive(
+            Owner::new(
+                vec![Obs::single(), Obs::single(), Obs::single()],
+                vec![
+                    refusal(409, ErrorCode::StaleRevision, Some(1)),
+                    refusal(409, ErrorCode::StaleRevision, Some(1)),
+                    refusal(409, ErrorCode::StaleRevision, Some(1)),
+                ],
+            ),
+            Action::ForceStopChange,
+            &["alpha"],
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(ROW, &envelope, "revision_conflict", Some(I), None, None);
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":false,"operation":"control_force_stop_change","outcome":"revision_conflict","instance_id":"i-test","message":"the owner's state advanced past every observation this client made; 3 bounded recomputations were exhausted without a settled command","detail":{}}"#,
+                exit: 12,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands force_stop_change alpha rev=1",
+                    "OBSERVE",
+                    "POST /api/v2/commands force_stop_change alpha rev=1",
+                    "OBSERVE",
+                    "POST /api/v2/commands force_stop_change alpha rev=1",
+                ],
+            },
+        );
+    }
+
+    /// S.l: `single_admitted_stale_exhaustion`.
+    #[tokio::test]
+    async fn single_admitted_stale_exhaustion() {
+        const ROW: &str = "S.l";
+        let (envelope, captured) = drive(
+            Owner::new(
+                vec![Obs::single(), Obs::single(), Obs::single()],
+                vec![
+                    failed(A, "force_stop_change", ErrorCode::StaleRevision),
+                    failed(A2, "force_stop_change", ErrorCode::StaleRevision),
+                    failed(A3, "force_stop_change", ErrorCode::StaleRevision),
+                ],
+            ),
+            Action::ForceStopChange,
+            &["alpha"],
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(ROW, &envelope, "revision_conflict", Some(I), None, None);
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":false,"operation":"control_force_stop_change","outcome":"revision_conflict","instance_id":"i-test","message":"the owner's state advanced past every observation this client made; 3 bounded recomputations were exhausted without a settled command","detail":{}}"#,
+                exit: 12,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands force_stop_change alpha rev=1",
+                    "OBSERVE",
+                    "POST /api/v2/commands force_stop_change alpha rev=1",
+                    "OBSERVE",
+                    "POST /api/v2/commands force_stop_change alpha rev=1",
+                ],
+            },
+        );
+    }
+
+    /// S.m: `single_admitted_stale_then_success`.
+    #[tokio::test]
+    async fn single_admitted_stale_then_success() {
+        const ROW: &str = "S.m";
+        let (envelope, captured) = drive(
+            Owner::new(
+                vec![Obs::single(), Obs::single()],
+                vec![
+                    failed(A, "force_stop_change", ErrorCode::StaleRevision),
+                    settled_ok(A2, "force_stop_change", 2),
+                ],
+            ),
+            Action::ForceStopChange,
+            &["alpha"],
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(
+            ROW,
+            &envelope,
+            "stopped",
+            Some(I),
+            Some("alpha"),
+            Some(&[A2]),
+        );
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":true,"operation":"control_force_stop_change","outcome":"stopped","instance_id":"i-test","change_id":"alpha","message":"'alpha' was force-stopped and dequeued; completed worktree effects were not rolled back","detail":{"action":"force_stop_change","command_state":"succeeded","commands_submitted":[{"change_id":"alpha","command":"force_stop_change","command_id":"c0ffee00000000000000000000000c02"}],"detail":null,"result":null,"result_revision":2}}"#,
+                exit: 0,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands force_stop_change alpha rev=1",
+                    "OBSERVE",
+                    "POST /api/v2/commands force_stop_change alpha rev=1",
+                ],
+            },
+        );
+    }
+
+    /// S-n1: `single_success_control`.
+    #[tokio::test]
+    async fn single_success_control() {
+        const ROW: &str = "S-n1";
+        let (envelope, captured) = drive(
+            Owner::new(
+                vec![Obs::single()],
+                vec![Reply::Respond(
+                    200,
+                    record_with(
+                        A,
+                        I,
+                        "force_stop_change",
+                        CommandState::Succeeded,
+                        None,
+                        Some(2),
+                        Some(force_stop_result()),
+                    ),
+                )],
+            ),
+            Action::ForceStopChange,
+            &["alpha"],
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(
+            ROW,
+            &envelope,
+            "stopped",
+            Some(I),
+            Some("alpha"),
+            Some(&[A]),
+        );
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":true,"operation":"control_force_stop_change","outcome":"stopped","instance_id":"i-test","change_id":"alpha","message":"'alpha' was force-stopped and dequeued; completed worktree effects were not rolled back","detail":{"action":"force_stop_change","command_state":"succeeded","commands_submitted":[{"change_id":"alpha","command":"force_stop_change","command_id":"c0ffee00000000000000000000000c01"}],"detail":null,"result":{"apply_commit":{"oid":null,"present":false},"cancelled_phase":"apply","change_id":"alpha","effects_rolled_back":false,"execution_id":"exec-scripted","kind":"force_stop_change","last_completed_phase":null,"terminated":true},"result_revision":2}}"#,
+                exit: 0,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands force_stop_change alpha rev=1",
+                ],
+            },
+        );
+    }
+
+    /// S-r1: `single_restart_at_reobservation_after_admitted_stale`.
+    #[tokio::test]
+    async fn single_restart_at_reobservation_after_admitted_stale() {
+        const ROW: &str = "S-r1";
+        let (envelope, captured) = drive(
+            Owner::new(
+                vec![Obs::single(), Obs::single().on(O)],
+                vec![failed(A, "force_stop_change", ErrorCode::StaleRevision)],
+            ),
+            Action::ForceStopChange,
+            &["alpha"],
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(ROW, &envelope, "owner_restarted", Some(O), None, None);
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":false,"operation":"control_force_stop_change","outcome":"owner_restarted","instance_id":"i-replacement","message":"the socket began serving a different owner incarnation, which cannot prove whether a command submitted to the previous one settled","detail":{"expected_instance_id":"i-test","observed_instance_id":"i-replacement"}}"#,
+                exit: 8,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands force_stop_change alpha rev=1",
+                    "OBSERVE",
+                ],
+            },
+        );
+    }
+
+    /// M.a: `marks_running_deadline`.
+    #[tokio::test]
+    async fn marks_running_deadline() {
+        const ROW: &str = "M.a";
+        let (envelope, captured) = drive(
+            Owner::new(
+                vec![Obs::marks(&["alpha"])],
+                vec![running(A, I, "set_execution_mark")],
+            )
+            .get(A, vec![readback(running(A, I, "set_execution_mark"))])
+            .repeating(),
+            Action::Mark,
+            &["alpha"],
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(
+            ROW,
+            &envelope,
+            "command_failed",
+            Some(I),
+            Some("alpha"),
+            Some(&[A]),
+        );
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"command_failed","instance_id":"i-test","change_id":"alpha","message":"command 'c0ffee00000000000000000000000c01' was still running after 60ms; its effect is unknown and no second command was submitted","detail":{"action":"mark","commands_submitted":[{"change_id":"alpha","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000c01"}],"targets":[]}}"#,
+                exit: 14,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands set_execution_mark alpha rev=1",
+                    "GET /api/v2/commands/c0ffee00000000000000000000000c01 *",
+                ],
+            },
+        );
+        assert_marks_order(ROW, &captured, &["alpha"]);
+    }
+
+    /// M.b: `marks_readback_404`.
+    #[tokio::test]
+    async fn marks_readback_404() {
+        const ROW: &str = "M.b";
+        let (envelope, captured) = drive(
+            Owner::new(
+                vec![Obs::marks(&["alpha"])],
+                vec![running(A, I, "set_execution_mark")],
+            )
+            .get(A, vec![refusal(404, ErrorCode::NotFound, None)]),
+            Action::Mark,
+            &["alpha"],
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(
+            ROW,
+            &envelope,
+            "command_failed",
+            Some(I),
+            Some("alpha"),
+            Some(&[A]),
+        );
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"command_failed","instance_id":"i-test","change_id":"alpha","message":"scripted refusal (not_found)","detail":{"action":"mark","commands_submitted":[{"change_id":"alpha","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000c01"}],"targets":[]}}"#,
+                exit: 14,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands set_execution_mark alpha rev=1",
+                    "GET /api/v2/commands/c0ffee00000000000000000000000c01",
+                ],
+            },
+        );
+        assert_marks_order(ROW, &captured, &["alpha"]);
+    }
+
+    /// M.c: `marks_readback_malformed`.
+    #[tokio::test]
+    async fn marks_readback_malformed() {
+        const ROW: &str = "M.c";
+        let (envelope, captured) = drive(
+            Owner::new(
+                vec![Obs::marks(&["alpha"])],
+                vec![running(A, I, "set_execution_mark")],
+            )
+            .get(A, vec![Reply::Respond(200, "not json".to_string())]),
+            Action::Mark,
+            &["alpha"],
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(
+            ROW,
+            &envelope,
+            "command_failed",
+            Some(I),
+            Some("alpha"),
+            Some(&[A]),
+        );
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"command_failed","instance_id":"i-test","change_id":"alpha","message":"the command record was not usable: the owner's response was not usable: response body is not the expected JSON: expected ident at line 1 column 2","detail":{"action":"mark","commands_submitted":[{"change_id":"alpha","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000c01"}],"targets":[]}}"#,
+                exit: 14,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands set_execution_mark alpha rev=1",
+                    "GET /api/v2/commands/c0ffee00000000000000000000000c01",
+                ],
+            },
+        );
+        assert_marks_order(ROW, &captured, &["alpha"]);
+    }
+
+    /// M.d: `marks_readback_transport`.
+    #[tokio::test]
+    async fn marks_readback_transport() {
+        const ROW: &str = "M.d";
+        let (envelope, captured) = drive(
+            Owner::new(
+                vec![Obs::marks(&["alpha"])],
+                vec![running(A, I, "set_execution_mark")],
+            )
+            .get(A, vec![Reply::Drop]),
+            Action::Mark,
+            &["alpha"],
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(
+            ROW,
+            &envelope,
+            "transport_error",
+            Some(I),
+            Some("alpha"),
+            Some(&[A]),
+        );
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"transport_error","instance_id":"i-test","change_id":"alpha","message":"the owner's response was not usable: the owner closed the connection without answering","detail":{"action":"mark","commands_submitted":[{"change_id":"alpha","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000c01"}],"targets":[]}}"#,
+                exit: 21,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands set_execution_mark alpha rev=1",
+                    "GET /api/v2/commands/c0ffee00000000000000000000000c01",
+                ],
+            },
+        );
+        assert_marks_order(ROW, &captured, &["alpha"]);
+    }
+
+    /// M.e: `marks_post_lost`.
+    #[tokio::test]
+    async fn marks_post_lost() {
+        const ROW: &str = "M.e";
+        let (envelope, captured) = drive(
+            Owner::new(vec![Obs::marks(&["alpha"])], vec![Reply::Drop]),
+            Action::Mark,
+            &["alpha"],
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(
+            ROW,
+            &envelope,
+            "transport_error",
+            Some(I),
+            Some("alpha"),
+            Some(&[]),
+        );
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"transport_error","instance_id":"i-test","change_id":"alpha","message":"the owner's response was not usable: the owner closed the connection without answering","detail":{"action":"mark","commands_submitted":[],"targets":[]}}"#,
+                exit: 21,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands set_execution_mark alpha rev=1",
+                ],
+            },
+        );
+        assert_marks_order(ROW, &captured, &["alpha"]);
+    }
+
+    /// M.f: `marks_post_unmapped_typed`.
+    #[tokio::test]
+    async fn marks_post_unmapped_typed() {
+        const ROW: &str = "M.f";
+        let (envelope, captured) = drive(
+            Owner::new(
+                vec![Obs::marks(&["alpha"])],
+                vec![refusal(422, ErrorCode::ValidationFailed, None)],
+            ),
+            Action::Mark,
+            &["alpha"],
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(
+            ROW,
+            &envelope,
+            "command_failed",
+            Some(I),
+            Some("alpha"),
+            Some(&[]),
+        );
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"command_failed","instance_id":"i-test","change_id":"alpha","message":"scripted refusal (validation_failed)","detail":{"action":"mark","commands_submitted":[],"targets":[]}}"#,
+                exit: 14,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands set_execution_mark alpha rev=1",
+                ],
+            },
+        );
+        assert_marks_order(ROW, &captured, &["alpha"]);
+    }
+
+    /// M.h: `marks_foreign_readback`.
+    #[tokio::test]
+    async fn marks_foreign_readback() {
+        const ROW: &str = "M.h";
+        let (envelope, captured) = drive(
+            Owner::new(
+                vec![Obs::marks(&["alpha"])],
+                vec![running(A, I, "set_execution_mark")],
+            )
+            .get(A, vec![readback(running(A, O, "set_execution_mark"))]),
+            Action::Mark,
+            &["alpha"],
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(ROW, &envelope, "owner_restarted", Some(O), None, Some(&[A]));
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"owner_restarted","instance_id":"i-replacement","message":"the socket began serving a different owner incarnation, which cannot prove whether a command submitted to the previous one settled","detail":{"action":"mark","commands_submitted":[{"change_id":"alpha","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000c01"}],"expected_instance_id":"i-test","observed_instance_id":"i-replacement","stopped_at":"alpha"}}"#,
+                exit: 8,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands set_execution_mark alpha rev=1",
+                    "GET /api/v2/commands/c0ffee00000000000000000000000c01",
+                ],
+            },
+        );
+        assert_marks_order(ROW, &captured, &["alpha"]);
+    }
+
+    /// M.i: `marks_pre_admission_refusal`.
+    #[tokio::test]
+    async fn marks_pre_admission_refusal() {
+        const ROW: &str = "M.i";
+        let (envelope, captured) = drive(
+            Owner::new(
+                vec![Obs::marks(&["alpha"])],
+                vec![refusal(409, ErrorCode::TargetIneligible, None)],
+            ),
+            Action::Mark,
+            &["alpha"],
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(
+            ROW,
+            &envelope,
+            "target_ineligible",
+            Some(I),
+            Some("alpha"),
+            Some(&[]),
+        );
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"target_ineligible","instance_id":"i-test","change_id":"alpha","message":"scripted refusal","detail":{"action":"mark","commands_submitted":[],"targets":[]}}"#,
+                exit: 10,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands set_execution_mark alpha rev=1",
+                ],
+            },
+        );
+        assert_marks_order(ROW, &captured, &["alpha"]);
+    }
+
+    /// M.j: `marks_admitted_typed_failure`.
+    #[tokio::test]
+    async fn marks_admitted_typed_failure() {
+        const ROW: &str = "M.j";
+        let (envelope, captured) = drive(
+            Owner::new(
+                vec![Obs::marks(&["alpha"])],
+                vec![failed(A, "set_execution_mark", ErrorCode::TargetIneligible)],
+            ),
+            Action::Mark,
+            &["alpha"],
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(
+            ROW,
+            &envelope,
+            "target_ineligible",
+            Some(I),
+            Some("alpha"),
+            Some(&[A]),
+        );
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"target_ineligible","instance_id":"i-test","change_id":"alpha","message":"scripted failure detail","detail":{"action":"mark","commands_submitted":[{"change_id":"alpha","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000c01"}],"targets":[]}}"#,
+                exit: 10,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands set_execution_mark alpha rev=1",
+                ],
+            },
+        );
+        assert_marks_order(ROW, &captured, &["alpha"]);
+    }
+
+    /// M.k: `marks_pre_admission_stale_exhaustion`.
+    #[tokio::test]
+    async fn marks_pre_admission_stale_exhaustion() {
+        const ROW: &str = "M.k";
+        let (envelope, captured) = drive(
+            Owner::new(
+                vec![
+                    Obs::marks(&["alpha"]),
+                    Obs::marks(&["alpha"]),
+                    Obs::marks(&["alpha"]),
+                ],
+                vec![
+                    refusal(409, ErrorCode::StaleRevision, Some(1)),
+                    refusal(409, ErrorCode::StaleRevision, Some(1)),
+                    refusal(409, ErrorCode::StaleRevision, Some(1)),
+                ],
+            ),
+            Action::Mark,
+            &["alpha"],
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(ROW, &envelope, "revision_conflict", Some(I), None, None);
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"revision_conflict","instance_id":"i-test","message":"the owner's state advanced past every observation this client made; 3 bounded recomputations were exhausted without a settled command","detail":{}}"#,
+                exit: 12,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands set_execution_mark alpha rev=1",
+                    "OBSERVE",
+                    "POST /api/v2/commands set_execution_mark alpha rev=1",
+                    "OBSERVE",
+                    "POST /api/v2/commands set_execution_mark alpha rev=1",
+                ],
+            },
+        );
+        assert_marks_order(ROW, &captured, &["alpha"]);
+    }
+
+    /// M.l: `marks_admitted_stale_exhaustion`.
+    #[tokio::test]
+    async fn marks_admitted_stale_exhaustion() {
+        const ROW: &str = "M.l";
+        let (envelope, captured) = drive(
+            Owner::new(
+                vec![
+                    Obs::marks(&["alpha"]),
+                    Obs::marks(&["alpha"]),
+                    Obs::marks(&["alpha"]),
+                ],
+                vec![
+                    failed(A, "set_execution_mark", ErrorCode::StaleRevision),
+                    failed(A2, "set_execution_mark", ErrorCode::StaleRevision),
+                    failed(A3, "set_execution_mark", ErrorCode::StaleRevision),
+                ],
+            ),
+            Action::Mark,
+            &["alpha"],
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(ROW, &envelope, "revision_conflict", Some(I), None, None);
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"revision_conflict","instance_id":"i-test","message":"the owner's state advanced past every observation this client made; 3 bounded recomputations were exhausted without a settled command","detail":{}}"#,
+                exit: 12,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands set_execution_mark alpha rev=1",
+                    "OBSERVE",
+                    "POST /api/v2/commands set_execution_mark alpha rev=1",
+                    "OBSERVE",
+                    "POST /api/v2/commands set_execution_mark alpha rev=1",
+                ],
+            },
+        );
+        assert_marks_order(ROW, &captured, &["alpha"]);
+    }
+
+    /// M.m: `marks_admitted_stale_then_success`.
+    #[tokio::test]
+    async fn marks_admitted_stale_then_success() {
+        const ROW: &str = "M.m";
+        let (envelope, captured) = drive(
+            Owner::new(
+                vec![Obs::marks(&["alpha"]), Obs::marks(&["alpha"])],
+                vec![
+                    failed(A, "set_execution_mark", ErrorCode::StaleRevision),
+                    settled_ok(A2, "set_execution_mark", 2),
+                ],
+            ),
+            Action::Mark,
+            &["alpha"],
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(
+            ROW,
+            &envelope,
+            "marked",
+            Some(I),
+            Some("alpha"),
+            Some(&[A, A2]),
+        );
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":true,"operation":"control_mark","outcome":"marked","instance_id":"i-test","change_id":"alpha","message":"1 of 1 named proposals changed; the owner's own settlement may later admit stable marked work, and nothing here waited for it","detail":{"action":"mark","commands_submitted":[{"change_id":"alpha","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000c01"},{"change_id":"alpha","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000c02"}],"targets":[{"change_id":"alpha","changed":true,"reason":"the execution mark was updated"}]}}"#,
+                exit: 0,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands set_execution_mark alpha rev=1",
+                    "OBSERVE",
+                    "POST /api/v2/commands set_execution_mark alpha rev=1",
+                ],
+            },
+        );
+        assert_marks_order(ROW, &captured, &["alpha"]);
+    }
+
+    /// M-n1: `marks_success_control`.
+    #[tokio::test]
+    async fn marks_success_control() {
+        const ROW: &str = "M-n1";
+        let (envelope, captured) = drive(
+            Owner::new(
+                vec![Obs::marks(&["alpha", "beta", "gamma"])],
+                vec![
+                    settled_ok(ALPHA_ID, "set_execution_mark", 2),
+                    settled_ok(BETA_ID, "set_execution_mark", 3),
+                    settled_ok(GAMMA_ID, "set_execution_mark", 4),
+                ],
+            ),
+            Action::Mark,
+            &["alpha", "beta", "gamma"],
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(
+            ROW,
+            &envelope,
+            "marked",
+            Some(I),
+            None,
+            Some(&[ALPHA_ID, BETA_ID, GAMMA_ID]),
+        );
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":true,"operation":"control_mark","outcome":"marked","instance_id":"i-test","message":"3 of 3 named proposals changed; the owner's own settlement may later admit stable marked work, and nothing here waited for it","detail":{"action":"mark","commands_submitted":[{"change_id":"alpha","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d01"},{"change_id":"beta","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d02"},{"change_id":"gamma","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d03"}],"targets":[{"change_id":"alpha","changed":true,"reason":"the execution mark was updated"},{"change_id":"beta","changed":true,"reason":"the execution mark was updated"},{"change_id":"gamma","changed":true,"reason":"the execution mark was updated"}]}}"#,
+                exit: 0,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands set_execution_mark alpha rev=1",
+                    "POST /api/v2/commands set_execution_mark beta rev=2",
+                    "POST /api/v2/commands set_execution_mark gamma rev=3",
+                ],
+            },
+        );
+        assert_marks_order(ROW, &captured, &["alpha", "beta", "gamma"]);
+    }
+
+    /// M-p1: `marks_partial_running_deadline`.
+    #[tokio::test]
+    async fn marks_partial_running_deadline() {
+        const ROW: &str = "M-p1";
+        let (envelope, captured) = drive(
+            Owner::new(
+                vec![Obs::marks(&["alpha", "beta", "gamma"])],
+                vec![
+                    settled_ok(ALPHA_ID, "set_execution_mark", 2),
+                    running(BETA_ID, I, "set_execution_mark"),
+                ],
+            )
+            .get(
+                BETA_ID,
+                vec![readback(running(BETA_ID, I, "set_execution_mark"))],
+            )
+            .repeating(),
+            Action::Mark,
+            &["alpha", "beta", "gamma"],
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(
+            ROW,
+            &envelope,
+            "partial_intent",
+            Some(I),
+            None,
+            Some(&[ALPHA_ID, BETA_ID]),
+        );
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"partial_intent","instance_id":"i-test","message":"1 of the named proposals settled before the request stopped: command 'c0ffee00000000000000000000000d02' was still running after 60ms; its effect is unknown and no second command was submitted. Nothing was rolled back and the settled marks stand","detail":{"commands_submitted":[{"change_id":"alpha","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d01"},{"change_id":"beta","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d02"}],"rolled_back":false,"targets":[{"change_id":"alpha","changed":true,"reason":"the execution mark was updated"}]}}"#,
+                exit: 15,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands set_execution_mark alpha rev=1",
+                    "POST /api/v2/commands set_execution_mark beta rev=2",
+                    "GET /api/v2/commands/c0ffee00000000000000000000000d02 *",
+                ],
+            },
+        );
+        assert_marks_order(ROW, &captured, &["alpha", "beta", "gamma"]);
+    }
+
+    /// M-p2: `marks_partial_post_lost`.
+    #[tokio::test]
+    async fn marks_partial_post_lost() {
+        const ROW: &str = "M-p2";
+        let (envelope, captured) = drive(
+            Owner::new(
+                vec![Obs::marks(&["alpha", "beta", "gamma"])],
+                vec![settled_ok(ALPHA_ID, "set_execution_mark", 2), Reply::Drop],
+            ),
+            Action::Mark,
+            &["alpha", "beta", "gamma"],
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(
+            ROW,
+            &envelope,
+            "partial_intent",
+            Some(I),
+            None,
+            Some(&[ALPHA_ID]),
+        );
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"partial_intent","instance_id":"i-test","message":"1 of the named proposals settled before the request stopped: the owner's response was not usable: the owner closed the connection without answering. Nothing was rolled back and the settled marks stand","detail":{"commands_submitted":[{"change_id":"alpha","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d01"}],"rolled_back":false,"targets":[{"change_id":"alpha","changed":true,"reason":"the execution mark was updated"}]}}"#,
+                exit: 15,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands set_execution_mark alpha rev=1",
+                    "POST /api/v2/commands set_execution_mark beta rev=2",
+                ],
+            },
+        );
+        assert_marks_order(ROW, &captured, &["alpha", "beta", "gamma"]);
+        assert!(
+            !envelope.to_json_line().contains("\"beta\""),
+            "{ROW}: the uncertain target is named nowhere"
+        );
+    }
+
+    /// M-p3: `marks_partial_readback_404`.
+    #[tokio::test]
+    async fn marks_partial_readback_404() {
+        const ROW: &str = "M-p3";
+        let (envelope, captured) = drive(
+            Owner::new(
+                vec![Obs::marks(&["alpha", "beta", "gamma"])],
+                vec![
+                    settled_ok(ALPHA_ID, "set_execution_mark", 2),
+                    running(BETA_ID, I, "set_execution_mark"),
+                ],
+            )
+            .get(BETA_ID, vec![refusal(404, ErrorCode::NotFound, None)]),
+            Action::Mark,
+            &["alpha", "beta", "gamma"],
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(
+            ROW,
+            &envelope,
+            "partial_intent",
+            Some(I),
+            None,
+            Some(&[ALPHA_ID, BETA_ID]),
+        );
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"partial_intent","instance_id":"i-test","message":"1 of the named proposals settled before the request stopped: scripted refusal (not_found). Nothing was rolled back and the settled marks stand","detail":{"commands_submitted":[{"change_id":"alpha","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d01"},{"change_id":"beta","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d02"}],"rolled_back":false,"targets":[{"change_id":"alpha","changed":true,"reason":"the execution mark was updated"}]}}"#,
+                exit: 15,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands set_execution_mark alpha rev=1",
+                    "POST /api/v2/commands set_execution_mark beta rev=2",
+                    "GET /api/v2/commands/c0ffee00000000000000000000000d02",
+                ],
+            },
+        );
+        assert_marks_order(ROW, &captured, &["alpha", "beta", "gamma"]);
+    }
+
+    /// M-p4: `marks_restart_mid_sequence`.
+    #[tokio::test]
+    async fn marks_restart_mid_sequence() {
+        const ROW: &str = "M-p4";
+        let (envelope, captured) = drive(
+            Owner::new(
+                vec![Obs::marks(&["alpha", "beta", "gamma"])],
+                vec![
+                    settled_ok(ALPHA_ID, "set_execution_mark", 2),
+                    running(BETA_ID, I, "set_execution_mark"),
+                ],
+            )
+            .get(
+                BETA_ID,
+                vec![readback(running(BETA_ID, O, "set_execution_mark"))],
+            ),
+            Action::Mark,
+            &["alpha", "beta", "gamma"],
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(
+            ROW,
+            &envelope,
+            "owner_restarted",
+            Some(O),
+            None,
+            Some(&[ALPHA_ID, BETA_ID]),
+        );
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"owner_restarted","instance_id":"i-replacement","message":"the socket began serving a different owner incarnation, which cannot prove whether a command submitted to the previous one settled","detail":{"action":"mark","commands_submitted":[{"change_id":"alpha","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d01"},{"change_id":"beta","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d02"}],"expected_instance_id":"i-test","observed_instance_id":"i-replacement","stopped_at":"beta"}}"#,
+                exit: 8,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands set_execution_mark alpha rev=1",
+                    "POST /api/v2/commands set_execution_mark beta rev=2",
+                    "GET /api/v2/commands/c0ffee00000000000000000000000d02",
+                ],
+            },
+        );
+        assert_marks_order(ROW, &captured, &["alpha", "beta", "gamma"]);
+    }
+
+    /// M-p5: `marks_partial_admitted_failure`.
+    #[tokio::test]
+    async fn marks_partial_admitted_failure() {
+        const ROW: &str = "M-p5";
+        let (envelope, captured) = drive(
+            Owner::new(
+                vec![Obs::marks(&["alpha", "beta", "gamma"])],
+                vec![
+                    settled_ok(ALPHA_ID, "set_execution_mark", 2),
+                    failed(BETA_ID, "set_execution_mark", ErrorCode::TargetIneligible),
+                ],
+            ),
+            Action::Mark,
+            &["alpha", "beta", "gamma"],
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(
+            ROW,
+            &envelope,
+            "partial_intent",
+            Some(I),
+            None,
+            Some(&[ALPHA_ID, BETA_ID]),
+        );
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"partial_intent","instance_id":"i-test","message":"1 of the named proposals settled before the request stopped: scripted failure detail. Nothing was rolled back and the settled marks stand","detail":{"commands_submitted":[{"change_id":"alpha","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d01"},{"change_id":"beta","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d02"}],"rolled_back":false,"targets":[{"change_id":"alpha","changed":true,"reason":"the execution mark was updated"}]}}"#,
+                exit: 15,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands set_execution_mark alpha rev=1",
+                    "POST /api/v2/commands set_execution_mark beta rev=2",
+                ],
+            },
+        );
+        assert_marks_order(ROW, &captured, &["alpha", "beta", "gamma"]);
+    }
+
+    /// M-p6: `marks_stale_recompute_skips_settled`.
+    #[tokio::test]
+    async fn marks_stale_recompute_skips_settled() {
+        const ROW: &str = "M-p6";
+        let (envelope, captured) = drive(
+            Owner::new(
+                vec![
+                    Obs::marks(&["alpha", "beta", "gamma"]),
+                    Obs::marks(&["alpha", "beta", "gamma"]).at(3),
+                ],
+                vec![
+                    settled_ok(ALPHA_ID, "set_execution_mark", 2),
+                    refusal(409, ErrorCode::StaleRevision, Some(3)),
+                    settled_ok(BETA_ID, "set_execution_mark", 4),
+                    settled_ok(GAMMA_ID, "set_execution_mark", 5),
+                ],
+            ),
+            Action::Mark,
+            &["alpha", "beta", "gamma"],
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(
+            ROW,
+            &envelope,
+            "marked",
+            Some(I),
+            None,
+            Some(&[ALPHA_ID, BETA_ID, GAMMA_ID]),
+        );
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":true,"operation":"control_mark","outcome":"marked","instance_id":"i-test","message":"3 of 3 named proposals changed; the owner's own settlement may later admit stable marked work, and nothing here waited for it","detail":{"action":"mark","commands_submitted":[{"change_id":"alpha","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d01"},{"change_id":"beta","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d02"},{"change_id":"gamma","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d03"}],"targets":[{"change_id":"alpha","changed":true,"reason":"the execution mark was updated"},{"change_id":"beta","changed":true,"reason":"the execution mark was updated"},{"change_id":"gamma","changed":true,"reason":"the execution mark was updated"}]}}"#,
+                exit: 0,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands set_execution_mark alpha rev=1",
+                    "POST /api/v2/commands set_execution_mark beta rev=2",
+                    "OBSERVE",
+                    "POST /api/v2/commands set_execution_mark beta rev=3",
+                    "POST /api/v2/commands set_execution_mark gamma rev=4",
+                ],
+            },
+        );
+        assert_marks_order(ROW, &captured, &["alpha", "beta", "gamma"]);
+    }
+
+    /// M-p7: `marks_partial_admitted_stale_exhaustion`.
+    #[tokio::test]
+    async fn marks_partial_admitted_stale_exhaustion() {
+        const ROW: &str = "M-p7";
+        let (envelope, captured) = drive(
+            Owner::new(
+                vec![
+                    Obs::marks(&["alpha", "beta", "gamma"]),
+                    Obs::marks(&["alpha", "beta", "gamma"]),
+                    Obs::marks(&["alpha", "beta", "gamma"]),
+                ],
+                vec![
+                    settled_ok(ALPHA_ID, "set_execution_mark", 2),
+                    failed(BETA_ID, "set_execution_mark", ErrorCode::StaleRevision),
+                    failed(BETA_ID2, "set_execution_mark", ErrorCode::StaleRevision),
+                    failed(BETA_ID3, "set_execution_mark", ErrorCode::StaleRevision),
+                ],
+            ),
+            Action::Mark,
+            &["alpha", "beta", "gamma"],
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(
+            ROW,
+            &envelope,
+            "partial_intent",
+            Some(I),
+            None,
+            Some(&[ALPHA_ID, BETA_ID, BETA_ID2, BETA_ID3]),
+        );
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"partial_intent","instance_id":"i-test","message":"1 of the named proposals settled before the request stopped: the owner's state advanced past every observation this client made; 3 bounded recomputations were exhausted. Nothing was rolled back and the settled marks stand","detail":{"commands_submitted":[{"change_id":"alpha","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d01"},{"change_id":"beta","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d02"},{"change_id":"beta","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d12"},{"change_id":"beta","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d22"}],"rolled_back":false,"targets":[{"change_id":"alpha","changed":true,"reason":"the execution mark was updated"}]}}"#,
+                exit: 15,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands set_execution_mark alpha rev=1",
+                    "POST /api/v2/commands set_execution_mark beta rev=2",
+                    "OBSERVE",
+                    "POST /api/v2/commands set_execution_mark beta rev=1",
+                    "OBSERVE",
+                    "POST /api/v2/commands set_execution_mark beta rev=1",
+                ],
+            },
+        );
+        assert_marks_order(ROW, &captured, &["alpha", "beta", "gamma"]);
+    }
+
+    /// M-p8: `marks_partial_unmapped_typed`.
+    #[tokio::test]
+    async fn marks_partial_unmapped_typed() {
+        const ROW: &str = "M-p8";
+        let (envelope, captured) = drive(
+            Owner::new(
+                vec![Obs::marks(&["alpha", "beta", "gamma"])],
+                vec![
+                    settled_ok(ALPHA_ID, "set_execution_mark", 2),
+                    refusal(422, ErrorCode::ValidationFailed, None),
+                ],
+            ),
+            Action::Mark,
+            &["alpha", "beta", "gamma"],
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(
+            ROW,
+            &envelope,
+            "partial_intent",
+            Some(I),
+            None,
+            Some(&[ALPHA_ID]),
+        );
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"partial_intent","instance_id":"i-test","message":"1 of the named proposals settled before the request stopped: scripted refusal (validation_failed). Nothing was rolled back and the settled marks stand","detail":{"commands_submitted":[{"change_id":"alpha","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d01"}],"rolled_back":false,"targets":[{"change_id":"alpha","changed":true,"reason":"the execution mark was updated"}]}}"#,
+                exit: 15,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands set_execution_mark alpha rev=1",
+                    "POST /api/v2/commands set_execution_mark beta rev=2",
+                ],
+            },
+        );
+        assert_marks_order(ROW, &captured, &["alpha", "beta", "gamma"]);
+    }
+
+    /// M-p9: `marks_restart_at_reobservation`.
+    #[tokio::test]
+    async fn marks_restart_at_reobservation() {
+        const ROW: &str = "M-p9";
+        let (envelope, captured) = drive(
+            Owner::new(
+                vec![
+                    Obs::marks(&["alpha", "beta", "gamma"]),
+                    Obs::marks(&["alpha", "beta", "gamma"]).on(O),
+                ],
+                vec![
+                    settled_ok(ALPHA_ID, "set_execution_mark", 2),
+                    refusal(409, ErrorCode::StaleRevision, Some(3)),
+                ],
+            ),
+            Action::Mark,
+            &["alpha", "beta", "gamma"],
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(ROW, &envelope, "owner_restarted", Some(O), None, None);
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"owner_restarted","instance_id":"i-replacement","message":"the socket began serving a different owner incarnation, which cannot prove whether a command submitted to the previous one settled","detail":{"expected_instance_id":"i-test","observed_instance_id":"i-replacement"}}"#,
+                exit: 8,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands set_execution_mark alpha rev=1",
+                    "POST /api/v2/commands set_execution_mark beta rev=2",
+                    "OBSERVE",
+                ],
+            },
+        );
+        assert_marks_order(ROW, &captured, &["alpha", "beta", "gamma"]);
+    }
+
+    /// M-p10: `marks_partial_after_satisfied_only`.
+    #[tokio::test]
+    async fn marks_partial_after_satisfied_only() {
+        const ROW: &str = "M-p10";
+        let (envelope, captured) = drive(
+            Owner::new(
+                vec![Obs::marks(&["alpha", "beta"]).marked("alpha")],
+                vec![running(BETA_ID, I, "set_execution_mark")],
+            )
+            .get(
+                BETA_ID,
+                vec![readback(running(BETA_ID, I, "set_execution_mark"))],
+            )
+            .repeating(),
+            Action::Mark,
+            &["alpha", "beta"],
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(
+            ROW,
+            &envelope,
+            "partial_intent",
+            Some(I),
+            None,
+            Some(&[BETA_ID]),
+        );
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"partial_intent","instance_id":"i-test","message":"1 of the named proposals settled before the request stopped: command 'c0ffee00000000000000000000000d02' was still running after 60ms; its effect is unknown and no second command was submitted. Nothing was rolled back and the settled marks stand","detail":{"commands_submitted":[{"change_id":"beta","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d02"}],"rolled_back":false,"targets":[{"change_id":"alpha","changed":false,"reason":"execution mark already had the requested value"}]}}"#,
+                exit: 15,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands set_execution_mark beta rev=1",
+                    "GET /api/v2/commands/c0ffee00000000000000000000000d02 *",
+                ],
+            },
+        );
+        assert_marks_order(ROW, &captured, &["alpha", "beta"]);
+    }
+
+    /// M-p11: `marks_partial_readback_transport`.
+    #[tokio::test]
+    async fn marks_partial_readback_transport() {
+        const ROW: &str = "M-p11";
+        let (envelope, captured) = drive(
+            Owner::new(
+                vec![Obs::marks(&["alpha", "beta", "gamma"])],
+                vec![
+                    settled_ok(ALPHA_ID, "set_execution_mark", 2),
+                    running(BETA_ID, I, "set_execution_mark"),
+                ],
+            )
+            .get(BETA_ID, vec![Reply::Drop]),
+            Action::Mark,
+            &["alpha", "beta", "gamma"],
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(
+            ROW,
+            &envelope,
+            "partial_intent",
+            Some(I),
+            None,
+            Some(&[ALPHA_ID, BETA_ID]),
+        );
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"partial_intent","instance_id":"i-test","message":"1 of the named proposals settled before the request stopped: the owner's response was not usable: the owner closed the connection without answering. Nothing was rolled back and the settled marks stand","detail":{"commands_submitted":[{"change_id":"alpha","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d01"},{"change_id":"beta","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d02"}],"rolled_back":false,"targets":[{"change_id":"alpha","changed":true,"reason":"the execution mark was updated"}]}}"#,
+                exit: 15,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands set_execution_mark alpha rev=1",
+                    "POST /api/v2/commands set_execution_mark beta rev=2",
+                    "GET /api/v2/commands/c0ffee00000000000000000000000d02",
+                ],
+            },
+        );
+        assert_marks_order(ROW, &captured, &["alpha", "beta", "gamma"]);
+    }
+
+    /// M-p12: `marks_partial_readback_malformed`.
+    #[tokio::test]
+    async fn marks_partial_readback_malformed() {
+        const ROW: &str = "M-p12";
+        let (envelope, captured) = drive(
+            Owner::new(
+                vec![Obs::marks(&["alpha", "beta", "gamma"])],
+                vec![
+                    settled_ok(ALPHA_ID, "set_execution_mark", 2),
+                    running(BETA_ID, I, "set_execution_mark"),
+                ],
+            )
+            .get(BETA_ID, vec![Reply::Respond(200, "not json".to_string())]),
+            Action::Mark,
+            &["alpha", "beta", "gamma"],
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(
+            ROW,
+            &envelope,
+            "partial_intent",
+            Some(I),
+            None,
+            Some(&[ALPHA_ID, BETA_ID]),
+        );
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"partial_intent","instance_id":"i-test","message":"1 of the named proposals settled before the request stopped: the command record was not usable: the owner's response was not usable: response body is not the expected JSON: expected ident at line 1 column 2. Nothing was rolled back and the settled marks stand","detail":{"commands_submitted":[{"change_id":"alpha","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d01"},{"change_id":"beta","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d02"}],"rolled_back":false,"targets":[{"change_id":"alpha","changed":true,"reason":"the execution mark was updated"}]}}"#,
+                exit: 15,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands set_execution_mark alpha rev=1",
+                    "POST /api/v2/commands set_execution_mark beta rev=2",
+                    "GET /api/v2/commands/c0ffee00000000000000000000000d02",
+                ],
+            },
+        );
+        assert_marks_order(ROW, &captured, &["alpha", "beta", "gamma"]);
+    }
+
+    /// M-p13: `marks_partial_foreign_initial_record`.
+    #[tokio::test]
+    async fn marks_partial_foreign_initial_record() {
+        const ROW: &str = "M-p13";
+        let (envelope, captured) = drive(
+            Owner::new(
+                vec![Obs::marks(&["alpha", "beta", "gamma"])],
+                vec![
+                    settled_ok(ALPHA_ID, "set_execution_mark", 2),
+                    running(BETA_ID, O, "set_execution_mark"),
+                ],
+            ),
+            Action::Mark,
+            &["alpha", "beta", "gamma"],
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(
+            ROW,
+            &envelope,
+            "owner_restarted",
+            Some(O),
+            None,
+            Some(&[ALPHA_ID, BETA_ID]),
+        );
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"owner_restarted","instance_id":"i-replacement","message":"the socket began serving a different owner incarnation, which cannot prove whether a command submitted to the previous one settled","detail":{"action":"mark","commands_submitted":[{"change_id":"alpha","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d01"},{"change_id":"beta","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d02"}],"expected_instance_id":"i-test","observed_instance_id":"i-replacement","stopped_at":"beta"}}"#,
+                exit: 8,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands set_execution_mark alpha rev=1",
+                    "POST /api/v2/commands set_execution_mark beta rev=2",
+                ],
+            },
+        );
+        assert_marks_order(ROW, &captured, &["alpha", "beta", "gamma"]);
+    }
+
+    /// M-p14: `marks_not_command_capable_at_reobservation`.
+    #[tokio::test]
+    async fn marks_not_command_capable_at_reobservation() {
+        const ROW: &str = "M-p14";
+        let (envelope, captured) = drive(
+            Owner::new(
+                vec![
+                    Obs::marks(&["alpha", "beta", "gamma"]),
+                    Obs::marks(&["alpha", "beta", "gamma"]).not_capable(),
+                ],
+                vec![
+                    settled_ok(ALPHA_ID, "set_execution_mark", 2),
+                    refusal(409, ErrorCode::StaleRevision, Some(3)),
+                ],
+            ),
+            Action::Mark,
+            &["alpha", "beta", "gamma"],
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(
+            ROW,
+            &envelope,
+            "owner_not_command_capable",
+            Some(I),
+            None,
+            None,
+        );
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"owner_not_command_capable","instance_id":"i-test","message":"this owner serves reads but has no command executor bound, so it can run no control command. A headless `cflx run` is read-only for control purposes","detail":{}}"#,
+                exit: 7,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands set_execution_mark alpha rev=1",
+                    "POST /api/v2/commands set_execution_mark beta rev=2",
+                    "OBSERVE",
+                ],
+            },
+        );
+        assert_marks_order(ROW, &captured, &["alpha", "beta", "gamma"]);
+    }
+
+    /// M-p15: `marks_refusal_at_reobservation_after_admitted_stale`.
+    #[tokio::test]
+    async fn marks_refusal_at_reobservation_after_admitted_stale() {
+        const ROW: &str = "M-p15";
+        let (envelope, captured) = drive(
+            Owner::new(
+                vec![
+                    Obs::marks(&["alpha"]),
+                    Obs::marks(&["alpha"]).mark_refused(),
+                ],
+                vec![failed(A, "set_execution_mark", ErrorCode::StaleRevision)],
+            ),
+            Action::Mark,
+            &["alpha"],
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(
+            ROW,
+            &envelope,
+            "target_ineligible",
+            Some(I),
+            Some("alpha"),
+            Some(&[]),
+        );
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"target_ineligible","instance_id":"i-test","change_id":"alpha","message":"this owner refuses execution-mark mutation right now (stop_pending), so no proposal in this request was marked","detail":{"action":"mark","commands_submitted":[],"targets":[]}}"#,
+                exit: 10,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands set_execution_mark alpha rev=1",
+                    "OBSERVE",
+                ],
+            },
+        );
+        assert_marks_order(ROW, &captured, &["alpha"]);
+    }
+}
+
+/// Added base pins (acceptance-matrix section 10; gate BX).
+///
+/// Written before any typed symbol exists and referencing none: the default
+/// envelope of each re-observation exit after an admitted-stale attempt, as
+/// the base produces it, the exact requests, and nothing sent after the
+/// ending observation.
+#[cfg(test)]
+mod client_evidence_base {
+    use super::certainty_harness::*;
+    use super::client_submit_base::drive;
+    use super::*;
+    use crate::web::remote_control_api::dto::ErrorCode;
+
+    fn assert_marks_order(row: &str, captured: &[Captured], targets: &[&str]) {
+        let order: Vec<usize> = posts(captured)
+            .iter()
+            .map(|post| match &post.command {
+                CommandSpec::SetExecutionMark { change_id, .. } => targets
+                    .iter()
+                    .position(|target| target == change_id)
+                    .expect("every POST names a requested target"),
+                other => panic!("{row}: unexpected command {other:?}"),
+            })
+            .collect();
+        assert!(
+            order.windows(2).all(|pair| pair[0] <= pair[1]),
+            "{row}: POST targets moved backwards: {order:?}"
+        );
+    }
+
+    /// L-r2: `lifecycle_not_capable_at_reobservation_after_admitted_stale`.
+    #[tokio::test]
+    async fn lifecycle_not_capable_at_reobservation_after_admitted_stale() {
+        const ROW: &str = "L-r2";
+        let (envelope, captured) = drive(
+            Owner::new(
+                vec![Obs::lifecycle(), Obs::lifecycle().not_capable()],
+                vec![failed(A, "start", ErrorCode::StaleRevision)],
+            ),
+            Action::Start,
+            &[],
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(
+            ROW,
+            &envelope,
+            "owner_not_command_capable",
+            Some(I),
+            None,
+            None,
+        );
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":false,"operation":"control_start","outcome":"owner_not_command_capable","instance_id":"i-test","message":"this owner serves reads but has no command executor bound, so it can run no control command. A headless `cflx run` is read-only for control purposes","detail":{}}"#,
+                exit: 7,
+                trace: &["OBSERVE", "POST /api/v2/commands start rev=1", "OBSERVE"],
+            },
+        );
+    }
+
+    /// L-r3: `lifecycle_observe_error_at_reobservation_after_admitted_stale`.
+    #[tokio::test]
+    async fn lifecycle_observe_error_at_reobservation_after_admitted_stale() {
+        const ROW: &str = "L-r3";
+        let (envelope, captured) = drive(
+            Owner::new(
+                vec![Obs::lifecycle(), Obs::lifecycle().failing_state()],
+                vec![failed(A, "start", ErrorCode::StaleRevision)],
+            ),
+            Action::Start,
+            &[],
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(ROW, &envelope, "transport_error", None, None, None);
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":false,"operation":"control_start","outcome":"transport_error","message":"'/api/v2/state' returned unexpected status 500","detail":{}}"#,
+                exit: 21,
+                trace: &["OBSERVE", "POST /api/v2/commands start rev=1", "OBSERVE"],
+            },
+        );
+    }
+
+    /// S-r2: `single_not_capable_at_reobservation_after_admitted_stale`.
+    #[tokio::test]
+    async fn single_not_capable_at_reobservation_after_admitted_stale() {
+        const ROW: &str = "S-r2";
+        let (envelope, captured) = drive(
+            Owner::new(
+                vec![Obs::single(), Obs::single().not_capable()],
+                vec![failed(A, "force_stop_change", ErrorCode::StaleRevision)],
+            ),
+            Action::ForceStopChange,
+            &["alpha"],
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(
+            ROW,
+            &envelope,
+            "owner_not_command_capable",
+            Some(I),
+            None,
+            None,
+        );
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":false,"operation":"control_force_stop_change","outcome":"owner_not_command_capable","instance_id":"i-test","message":"this owner serves reads but has no command executor bound, so it can run no control command. A headless `cflx run` is read-only for control purposes","detail":{}}"#,
+                exit: 7,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands force_stop_change alpha rev=1",
+                    "OBSERVE",
+                ],
+            },
+        );
+    }
+
+    /// S-r3: `single_observe_error_at_reobservation_after_admitted_stale`.
+    #[tokio::test]
+    async fn single_observe_error_at_reobservation_after_admitted_stale() {
+        const ROW: &str = "S-r3";
+        let (envelope, captured) = drive(
+            Owner::new(
+                vec![Obs::single(), Obs::single().failing_state()],
+                vec![failed(A, "force_stop_change", ErrorCode::StaleRevision)],
+            ),
+            Action::ForceStopChange,
+            &["alpha"],
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(ROW, &envelope, "transport_error", None, None, None);
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":false,"operation":"control_force_stop_change","outcome":"transport_error","message":"'/api/v2/state' returned unexpected status 500","detail":{}}"#,
+                exit: 21,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands force_stop_change alpha rev=1",
+                    "OBSERVE",
+                ],
+            },
+        );
+    }
+
+    /// M-r1: `marks_observe_error_at_reobservation_after_admitted_stale`.
+    #[tokio::test]
+    async fn marks_observe_error_at_reobservation_after_admitted_stale() {
+        const ROW: &str = "M-r1";
+        let (envelope, captured) = drive(
+            Owner::new(
+                vec![
+                    Obs::marks(&["alpha"]),
+                    Obs::marks(&["alpha"]).failing_state(),
+                ],
+                vec![failed(A, "set_execution_mark", ErrorCode::StaleRevision)],
+            ),
+            Action::Mark,
+            &["alpha"],
+            short_bounds(),
+        )
+        .await;
+        assert_meaning(ROW, &envelope, "transport_error", None, None, None);
+        check_envelope(
+            ROW,
+            &envelope,
+            &captured,
+            &Expected {
+                envelope: r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"transport_error","message":"'/api/v2/state' returned unexpected status 500","detail":{}}"#,
+                exit: 21,
+                trace: &[
+                    "OBSERVE",
+                    "POST /api/v2/commands set_execution_mark alpha rev=1",
+                    "OBSERVE",
+                ],
+            },
+        );
+        assert_marks_order(ROW, &captured, &["alpha"]);
+    }
+}
+
+/// Guard-configuration baseline rows WB1–WB4 (acceptance-matrix section
+/// 13.1; gate WB).
+///
+/// Written before any typed symbol exists and referencing none. The four
+/// added arrangements `G1`–`G4` and each row's two expectation columns are
+/// named items here, imported unedited by the typed rows. The guarded column
+/// is executed on every tree that contains the prerequisite's guard; the
+/// withdrawn column was written from a static reading of the base control
+/// code and is first executed in the guard-only → base withdrawal phase.
+#[cfg(test)]
+pub(crate) mod client_guardcfg_base {
+    use super::certainty_harness::*;
+    use super::foreign_id_fixture::{self as fx, ScriptStep, GUARD_INSTALLED};
+    use super::*;
+    use std::time::Duration;
+
+    /// One serialized record in the prerequisite's field order.
+    macro_rules! wb_record {
+        ($id:literal, $instance:literal, $type:literal, $state:literal, $tail:literal) => {
+            concat!(
+                r#"{"command_id":""#,
+                $id,
+                r#"","instance_id":""#,
+                $instance,
+                r#"","type":""#,
+                $type,
+                r#"","state":""#,
+                $state,
+                r#"","expected_revision":1"#,
+                $tail,
+                r#","correlation_id":"corr-scripted","idempotency_key":"key-scripted","created_at":"2026-11-21T00:00:00Z"}"#
+            )
+        };
+    }
+
+    macro_rules! wb_step {
+        ($method:literal, $path:expr, $status:literal, $json:expr) => {
+            ScriptStep {
+                method: $method,
+                path: $path,
+                response_status: $status,
+                response_json: $json,
+            }
+        };
+    }
+
+    pub(crate) const POST: &str = "/api/v2/commands";
+    pub(crate) const GET_A: &str = "/api/v2/commands/c0ffee00000000000000000000000a01";
+    pub(crate) const GET_B: &str = "/api/v2/commands/badd0000000000000000000000000b01";
+    pub(crate) const GET_BETA: &str = "/api/v2/commands/c0ffee00000000000000000000000a12";
+
+    const RUNNING_A: &str = wb_record!(
+        "c0ffee00000000000000000000000a01",
+        "i-test",
+        "start",
+        "running",
+        ""
+    );
+    const RUNNING_B: &str = wb_record!(
+        "badd0000000000000000000000000b01",
+        "i-test",
+        "start",
+        "running",
+        ""
+    );
+    const SUCCEEDED_A: &str = wb_record!(
+        "c0ffee00000000000000000000000a01",
+        "i-test",
+        "start",
+        "succeeded",
+        r#","result_revision":2"#
+    );
+    const SUCCEEDED_B_OTHER: &str = wb_record!(
+        "badd0000000000000000000000000b01",
+        "i-replacement",
+        "start",
+        "succeeded",
+        r#","result_revision":2"#
+    );
+    const MARK_ALPHA: &str = wb_record!(
+        "c0ffee00000000000000000000000a11",
+        "i-test",
+        "set_execution_mark",
+        "succeeded",
+        r#","result_revision":2"#
+    );
+    const MARK_BETA_RUNNING: &str = wb_record!(
+        "c0ffee00000000000000000000000a12",
+        "i-test",
+        "set_execution_mark",
+        "running",
+        ""
+    );
+    const MARK_STALE_B: &str = wb_record!(
+        "badd0000000000000000000000000b01",
+        "i-test",
+        "set_execution_mark",
+        "failed",
+        r#","detail":"foreign stale detail","error_code":"stale_revision""#
+    );
+    const MARK_SUCCEEDED_B: &str = wb_record!(
+        "badd0000000000000000000000000b01",
+        "i-test",
+        "set_execution_mark",
+        "succeeded",
+        r#","result_revision":2"#
+    );
+    const MARK_BETA_C: &str = wb_record!(
+        "c0ffee00000000000000000000000a14",
+        "i-test",
+        "set_execution_mark",
+        "succeeded",
+        r#","result_revision":2"#
+    );
+    const MARK_GAMMA: &str = wb_record!(
+        "c0ffee00000000000000000000000a15",
+        "i-test",
+        "set_execution_mark",
+        "succeeded",
+        r#","result_revision":3"#
+    );
+
+    /// G1: Running A; GET A → Running B; GET B, if requested → succeeded A.
+    pub(crate) const G1: &[ScriptStep] = &[
+        wb_step!("POST", POST, 202, RUNNING_A),
+        wb_step!("GET", GET_A, 200, RUNNING_B),
+        wb_step!("GET", GET_B, 200, SUCCEEDED_A),
+    ];
+    /// G2: Running A; GET A → Running B; GET B, if requested → succeeded B
+    /// on the other incarnation.
+    pub(crate) const G2: &[ScriptStep] = &[
+        wb_step!("POST", POST, 202, RUNNING_A),
+        wb_step!("GET", GET_A, 200, RUNNING_B),
+        wb_step!("GET", GET_B, 200, SUCCEEDED_B_OTHER),
+    ];
+    /// G3: `mark alpha beta gamma`; alpha succeeds; beta Running A, whose GET
+    /// answers a foreign stale failure; if continued, a second observation,
+    /// beta succeeds as C, and gamma succeeds.
+    pub(crate) const G3: &[ScriptStep] = &[
+        wb_step!("GET", "/api/v2/capabilities", 200, fx::CAPABILITIES),
+        wb_step!("GET", "/api/v2/instance", 200, fx::INSTANCE_JSON),
+        wb_step!("GET", "/api/v2/execution-contract", 200, fx::CONTRACT),
+        wb_step!("GET", "/api/v2/execution-status", 200, fx::EXECUTION),
+        wb_step!("GET", "/api/v2/state", 200, fx::STATE_MARK),
+        wb_step!("POST", POST, 200, MARK_ALPHA),
+        wb_step!("POST", POST, 202, MARK_BETA_RUNNING),
+        wb_step!("GET", GET_BETA, 200, MARK_STALE_B),
+        wb_step!("GET", "/api/v2/capabilities", 200, fx::CAPABILITIES),
+        wb_step!("GET", "/api/v2/instance", 200, fx::INSTANCE_JSON),
+        wb_step!("GET", "/api/v2/execution-contract", 200, fx::CONTRACT),
+        wb_step!("GET", "/api/v2/execution-status", 200, fx::EXECUTION),
+        wb_step!("GET", "/api/v2/state", 200, fx::STATE_MARK),
+        wb_step!("POST", POST, 200, MARK_BETA_C),
+        wb_step!("POST", POST, 200, MARK_GAMMA),
+    ];
+
+    /// G4: `mark alpha beta gamma delta`; the observation shows alpha already
+    /// marked; beta Running A, whose GET answers a foreign success; if
+    /// continued, gamma's POST is read completely and the socket closed (a
+    /// `0` status); delta is never reached.
+    pub(crate) fn g4() -> &'static [ScriptStep] {
+        let state = Obs::marks(&["alpha", "beta", "gamma", "delta"])
+            .marked("alpha")
+            .state_json();
+        let state: &'static str = Box::leak(state.into_boxed_str());
+        Box::leak(Box::new([
+            wb_step!("GET", "/api/v2/capabilities", 200, fx::CAPABILITIES),
+            wb_step!("GET", "/api/v2/instance", 200, fx::INSTANCE_JSON),
+            wb_step!("GET", "/api/v2/execution-contract", 200, fx::CONTRACT),
+            wb_step!("GET", "/api/v2/execution-status", 200, fx::EXECUTION),
+            wb_step!("GET", "/api/v2/state", 200, state),
+            wb_step!("POST", POST, 202, MARK_BETA_RUNNING),
+            wb_step!("GET", GET_BETA, 200, MARK_SUCCEEDED_B),
+            wb_step!("POST", POST, 0, ""),
+        ]))
+    }
+
+    /// One column of a core WB row: the rendered return value and requests.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) struct CoreColumn {
+        pub result: &'static str,
+        pub trace: &'static [&'static str],
+    }
+
+    pub(crate) const T_POST_START: &str = "POST /api/v2/commands start rev=1";
+    pub(crate) const T_GET_A: &str = "GET /api/v2/commands/c0ffee00000000000000000000000a01";
+    pub(crate) const T_GET_B: &str = "GET /api/v2/commands/badd0000000000000000000000000b01";
+    pub(crate) const MISMATCH: &str = "failed: command 'c0ffee00000000000000000000000a01' \
+                                       readback named a different command; its effect is \
+                                       unknown and no second command was submitted";
+
+    pub(crate) const WB1_GUARDED: CoreColumn = CoreColumn {
+        result: MISMATCH,
+        trace: &[T_POST_START, T_GET_A],
+    };
+    pub(crate) const WB1_WITHDRAWN: CoreColumn = CoreColumn {
+        result: "ok succeeded c0ffee00000000000000000000000a01 i-test",
+        trace: &[T_POST_START, T_GET_A, T_GET_B],
+    };
+    pub(crate) const WB2_GUARDED: CoreColumn = WB1_GUARDED;
+    pub(crate) const WB2_WITHDRAWN: CoreColumn = CoreColumn {
+        result: "restarted: i-replacement",
+        trace: &[T_POST_START, T_GET_A, T_GET_B],
+    };
+
+    const T_MARK_ALPHA_1: &str = "POST /api/v2/commands set_execution_mark alpha rev=1";
+    const T_MARK_BETA_1: &str = "POST /api/v2/commands set_execution_mark beta rev=1";
+    const T_MARK_BETA_2: &str = "POST /api/v2/commands set_execution_mark beta rev=2";
+    const T_MARK_GAMMA_2: &str = "POST /api/v2/commands set_execution_mark gamma rev=2";
+    const T_GET_BETA: &str = "GET /api/v2/commands/c0ffee00000000000000000000000a12";
+
+    pub(crate) const WB3_GUARDED: Expected = Expected {
+        envelope: r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"partial_intent","instance_id":"i-test","message":"1 of the named proposals settled before the request stopped: command 'c0ffee00000000000000000000000a12' readback named a different command; its effect is unknown and no second command was submitted. Nothing was rolled back and the settled marks stand","detail":{"commands_submitted":[{"change_id":"alpha","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000a11"},{"change_id":"beta","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000a12"}],"rolled_back":false,"targets":[{"change_id":"alpha","changed":true,"reason":"the execution mark was updated"}]}}"#,
+        exit: 15,
+        trace: &["OBSERVE", T_MARK_ALPHA_1, T_MARK_BETA_2, T_GET_BETA],
+    };
+    pub(crate) const WB3_WITHDRAWN: Expected = Expected {
+        envelope: r#"{"schema_version":1,"ok":true,"operation":"control_mark","outcome":"marked","instance_id":"i-test","message":"3 of 3 named proposals changed; the owner's own settlement may later admit stable marked work, and nothing here waited for it","detail":{"action":"mark","commands_submitted":[{"change_id":"alpha","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000a11"},{"change_id":"beta","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000a12"},{"change_id":"beta","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000a14"},{"change_id":"gamma","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000a15"}],"targets":[{"change_id":"alpha","changed":true,"reason":"the execution mark was updated"},{"change_id":"beta","changed":true,"reason":"the execution mark was updated"},{"change_id":"gamma","changed":true,"reason":"the execution mark was updated"}]}}"#,
+        exit: 0,
+        trace: &[
+            "OBSERVE",
+            T_MARK_ALPHA_1,
+            T_MARK_BETA_2,
+            T_GET_BETA,
+            "OBSERVE",
+            T_MARK_BETA_1,
+            T_MARK_GAMMA_2,
+        ],
+    };
+    pub(crate) const WB4_GUARDED: Expected = Expected {
+        envelope: r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"partial_intent","instance_id":"i-test","message":"1 of the named proposals settled before the request stopped: command 'c0ffee00000000000000000000000a12' readback named a different command; its effect is unknown and no second command was submitted. Nothing was rolled back and the settled marks stand","detail":{"commands_submitted":[{"change_id":"beta","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000a12"}],"rolled_back":false,"targets":[{"change_id":"alpha","changed":false,"reason":"execution mark already had the requested value"}]}}"#,
+        exit: 15,
+        trace: &["OBSERVE", T_MARK_BETA_1, T_GET_BETA],
+    };
+    pub(crate) const WB4_WITHDRAWN: Expected = Expected {
+        envelope: r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"partial_intent","instance_id":"i-test","message":"2 of the named proposals settled before the request stopped: the owner's response was not usable: the owner closed the connection without answering. Nothing was rolled back and the settled marks stand","detail":{"commands_submitted":[{"change_id":"beta","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000a12"}],"rolled_back":false,"targets":[{"change_id":"alpha","changed":false,"reason":"execution mark already had the requested value"},{"change_id":"beta","changed":true,"reason":"the execution mark was updated"}]}}"#,
+        exit: 15,
+        trace: &[
+            "OBSERVE",
+            T_MARK_BETA_1,
+            T_GET_BETA,
+            "POST /api/v2/commands set_execution_mark gamma rev=2",
+        ],
+    };
+
+    /// The bound every WB row runs under, as the prerequisite's rows.
+    pub(crate) const WB_BOUNDS: SettlementBounds = SettlementBounds {
+        ordinary: Duration::from_secs(2),
+        refresh: Duration::from_secs(2),
+    };
+
+    /// A comparable rendering of the helper's return value (as the
+    /// prerequisite's `render`, for the variants these inputs can produce).
+    pub(crate) fn render(result: &Result<CommandRecord, SubmitFailure>) -> String {
+        match result {
+            Ok(record) => format!(
+                "ok {} {} {}",
+                serde_json::to_value(record.state)
+                    .unwrap()
+                    .as_str()
+                    .unwrap(),
+                record.command_id,
+                record.instance_id
+            ),
+            Err(SubmitFailure::Stale { current }) => format!("stale {current:?}"),
+            Err(SubmitFailure::Restarted(observed)) => format!("restarted: {observed}"),
+            Err(failure) => format!("failed: {}", failure.message()),
+        }
+    }
+
+    async fn core(
+        row: &str,
+        script: &'static [ScriptStep],
+        guarded: CoreColumn,
+        withdrawn: CoreColumn,
+    ) {
+        let expected = column(row, guarded, withdrawn);
+        let peer = Peer::steps(script);
+        let connection = peer.connection();
+        let mut audit = Vec::new();
+        let result = guarded_call(submit_and_settle_within(
+            &connection,
+            CommandSpec::Start,
+            "start",
+            None,
+            1,
+            fx::INSTANCE,
+            &mut audit,
+            WB_BOUNDS.ordinary,
+        ))
+        .await;
+        let captured = peer.finish().await;
+        let rendered = render(&result);
+        assert_eq!(rendered, expected.result, "{row}: returned value");
+        assert_trace(row, &captured, expected.trace);
+        assert_eq!(
+            audit,
+            vec![serde_json::json!({"command": "start", "command_id": fx::ORIGINAL_ID})],
+            "{row}: audit"
+        );
+        assert_common(row, &rendered, &captured);
+    }
+
+    async fn caller(
+        row: &str,
+        script: &'static [ScriptStep],
+        targets: &[&str],
+        guarded: Expected,
+        withdrawn: Expected,
+    ) {
+        let expected = column(row, guarded, withdrawn);
+        let peer = Peer::steps(script);
+        let connection = peer.connection();
+        let targets: Vec<String> = targets.iter().map(|id| id.to_string()).collect();
+        let envelope = guarded_call(run_with_bounds(
+            &connection,
+            Action::Mark,
+            &targets,
+            WB_BOUNDS,
+        ))
+        .await;
+        let captured = peer.finish().await;
+        check_envelope(row, &envelope, &captured, &expected);
+        assert!(
+            posts(&captured).iter().all(|post| !matches!(
+                &post.command,
+                CommandSpec::SetExecutionMark { change_id, .. } if change_id == "delta"
+            )),
+            "{row}: delta is never reached"
+        );
+        if GUARD_INSTALLED {
+            assert!(
+                !envelope.to_json_line().contains(fx::FOREIGN_ID),
+                "{row}: foreign ID absent"
+            );
+        }
+    }
+
+    use super::certainty_harness::guarded as guarded_call;
+
+    #[tokio::test]
+    async fn matching_record_after_foreign_id() {
+        core("WB1", G1, WB1_GUARDED, WB1_WITHDRAWN).await;
+    }
+
+    #[tokio::test]
+    async fn other_incarnation_after_foreign_id() {
+        core("WB2", G2, WB2_GUARDED, WB2_WITHDRAWN).await;
+    }
+
+    #[tokio::test]
+    async fn marks_foreign_stale_then_recompute() {
+        caller(
+            "WB3",
+            G3,
+            &["alpha", "beta", "gamma"],
+            WB3_GUARDED,
+            WB3_WITHDRAWN,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn marks_no_post_foreign_success_post_lost() {
+        caller(
+            "WB4",
+            g4(),
+            &["alpha", "beta", "gamma", "delta"],
+            WB4_GUARDED,
+            WB4_WITHDRAWN,
         )
         .await;
     }

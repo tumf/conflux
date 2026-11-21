@@ -7457,6 +7457,537 @@ mod enabled {
     // The foreign-command readback rows at the process boundary: the real built
     // `cflx client start --json` against a row-owned scripted Unix socket.
 
+    // ========================================================================
+    // client_submit_cli: real-CLI baseline rows Q1–Q6 (acceptance-matrix
+    // section 7; gate Q)
+    // ========================================================================
+    //
+    // The built binary as a child process against a row-owned in-process owner
+    // router or scripted peer on a Unix socket in a private temporary
+    // directory. No row contacts an installed or running owner, and none passes
+    // `--command-evidence`.
+
+    /// Every client-generated idempotency key of a row's exchanges is distinct.
+    fn assert_distinct_keys(row: &str, exchanges: &[CommandExchange]) {
+        let keys: std::collections::BTreeSet<&str> = exchanges
+            .iter()
+            .map(|exchange| exchange.idempotency_key.as_str())
+            .collect();
+        assert_eq!(
+            keys.len(),
+            exchanges.len(),
+            "{row}: distinct idempotency keys"
+        );
+        assert!(
+            exchanges
+                .iter()
+                .all(|exchange| exchange.idempotency_key.starts_with("cflx-client-")),
+            "{row}: client-generated keys"
+        );
+    }
+
+    /// Stop a row's owner and prove its socket root is gone.
+    async fn retire(row: &str, owner: Owner) {
+        let root = owner
+            .socket
+            .parent()
+            .expect("the socket has a private root")
+            .to_path_buf();
+        owner.stop().await;
+        assert!(!root.exists(), "{row}: the socket root must be removed");
+    }
+
+    /// Q1: `client start` with the revision advanced before each of three
+    /// POSTs is `revision_conflict` 12 with an empty detail.
+    #[tokio::test]
+    #[cfg_attr(not(feature = "heavy-tests"), ignore)]
+    async fn client_submit_cli_q1_lifecycle_pre_admission_stale_exhaustion() {
+        let spy = SpyExecutor::new();
+        let api = ApiSpy::new();
+        let owner = Owner::start_intercepted(Some(spy.clone()), None, api.clone()).await;
+        owner.publish(snapshot("select", Vec::new()));
+        // Each advance publishes a routing-irrelevant change the request never
+        // names, so the revision really moves between observation and POST.
+        let advance =
+            |projection: Arc<Projection>, unrelated: &'static str| -> Box<dyn Fn() + Send + Sync> {
+                Box::new(move || {
+                    projection.apply_state(
+                        "test_snapshot",
+                        None,
+                        serde_json::json!({}),
+                        snapshot("select", vec![change(unrelated, "select", "not queued")]),
+                    );
+                })
+            };
+        api.inject_before_commands(vec![
+            advance(owner.projection.clone(), "unrelated-1"),
+            advance(owner.projection.clone(), "unrelated-2"),
+            advance(owner.projection.clone(), "unrelated-3"),
+        ]);
+
+        let output = control(&owner, &["start"]).await;
+        let parsed = envelope(&output);
+        assert_eq!(output.status.code(), Some(12), "Q1: measured exit");
+        assert_eq!(parsed["outcome"], "revision_conflict", "Q1: {parsed}");
+        assert_eq!(parsed["detail"], serde_json::json!({}), "Q1: detail");
+        assert_eq!(
+            stderr_of(&output),
+            format!(
+                "cflx client: revision_conflict: {}\n",
+                parsed["message"].as_str().unwrap()
+            ),
+            "Q1: stderr"
+        );
+        let exchanges = api.exchanges();
+        assert_eq!(exchanges.len(), 3, "Q1: three POSTs: {exchanges:#?}");
+        assert!(
+            exchanges.iter().all(|exchange| exchange.status == 409
+                && exchange.error_code.as_deref() == Some("stale_revision")
+                && exchange.record_id.is_none()),
+            "Q1: every POST refused before admission: {exchanges:#?}"
+        );
+        assert_distinct_keys("Q1", &exchanges);
+        assert_eq!(spy.call_count(), 0, "Q1: nothing was executed");
+        retire("Q1", owner).await;
+    }
+
+    /// Q2: `client force-stop-change alpha` after one advance, then success.
+    #[tokio::test]
+    #[cfg_attr(not(feature = "heavy-tests"), ignore)]
+    async fn client_submit_cli_q2_single_recomputes_once_then_stops() {
+        let spy = SpyExecutor::new();
+        let api = ApiSpy::new();
+        let owner = Owner::start_intercepted(Some(spy.clone()), None, api.clone()).await;
+        let rows = || vec![killable("alpha", "running", "applying")];
+        owner.publish(snapshot("running", rows()));
+        let projection = owner.projection.clone();
+        api.inject_before_commands(vec![Box::new(move || {
+            projection.apply_state(
+                "test_snapshot",
+                None,
+                serde_json::json!({}),
+                snapshot(
+                    "running",
+                    vec![
+                        killable("alpha", "running", "applying"),
+                        change("unrelated", "running", "not queued"),
+                    ],
+                ),
+            );
+        })]);
+
+        let output = control(&owner, &["force-stop-change", "alpha"]).await;
+        let parsed = envelope(&output);
+        assert_eq!(output.status.code(), Some(0), "Q2: measured exit");
+        assert_eq!(parsed["outcome"], "stopped", "Q2: {parsed}");
+        assert_eq!(parsed["change_id"], "alpha");
+        assert_eq!(stderr_of(&output), "", "Q2: stderr");
+        let exchanges = api.exchanges();
+        assert_eq!(exchanges.len(), 2, "Q2: two POSTs: {exchanges:#?}");
+        assert_eq!(exchanges[0].error_code.as_deref(), Some("stale_revision"));
+        assert!(
+            exchanges[0].record_id.is_none(),
+            "Q2: the first was refused"
+        );
+        let commands = parsed["detail"]["commands_submitted"].as_array().unwrap();
+        assert_eq!(commands.len(), 1, "Q2: audit 1: {parsed}");
+        assert_eq!(
+            commands[0]["command_id"].as_str(),
+            exchanges[1].record_id.as_deref(),
+            "Q2: the audit names the admitted record"
+        );
+        assert_eq!(commands[0]["change_id"], "alpha");
+        assert_distinct_keys("Q2", &exchanges);
+        assert_eq!(spy.call_count(), 1, "Q2: one execution");
+        retire("Q2", owner).await;
+    }
+
+    /// Q3: `client mark alpha beta gamma` with the executor failing beta.
+    #[tokio::test]
+    #[cfg_attr(not(feature = "heavy-tests"), ignore)]
+    async fn client_submit_cli_q3_marks_partial_intent_after_a_failed_target() {
+        let spy = SpyExecutor::new();
+        spy.script(vec![
+            Ok(ExecutionSummary::changed("marked alpha")),
+            Err(CommandFailure::new(
+                ErrorCode::TargetIneligible,
+                "beta cannot be marked right now",
+            )),
+        ]);
+        let api = ApiSpy::new();
+        let owner = Owner::start_intercepted(Some(spy.clone()), None, api.clone()).await;
+        owner.publish(snapshot(
+            "select",
+            vec![
+                change("alpha", "select", "not queued"),
+                change("beta", "select", "not queued"),
+                change("gamma", "select", "not queued"),
+            ],
+        ));
+
+        let output = control(&owner, &["mark", "alpha", "beta", "gamma"]).await;
+        let parsed = envelope(&output);
+        assert_eq!(output.status.code(), Some(15), "Q3: measured exit");
+        assert_eq!(parsed["outcome"], "partial_intent", "Q3: {parsed}");
+        assert_eq!(parsed["detail"]["rolled_back"], false);
+        assert_eq!(
+            stderr_of(&output),
+            format!(
+                "cflx client: partial_intent: {}\n",
+                parsed["message"].as_str().unwrap()
+            ),
+            "Q3: stderr"
+        );
+        let exchanges = api.exchanges();
+        assert_eq!(
+            exchanges.len(),
+            2,
+            "Q3: two POSTs, none for gamma: {exchanges:#?}"
+        );
+        let commands = parsed["detail"]["commands_submitted"].as_array().unwrap();
+        assert_eq!(commands.len(), 2, "Q3: audit 2: {parsed}");
+        for (index, change_id) in ["alpha", "beta"].iter().enumerate() {
+            assert_eq!(commands[index]["change_id"], *change_id);
+            assert_eq!(
+                commands[index]["command_id"].as_str(),
+                exchanges[index].record_id.as_deref()
+            );
+        }
+        assert_eq!(
+            spy.calls(),
+            vec![
+                CommandSpec::SetExecutionMark {
+                    change_id: "alpha".to_string(),
+                    marked: true
+                },
+                CommandSpec::SetExecutionMark {
+                    change_id: "beta".to_string(),
+                    marked: true
+                },
+            ],
+            "Q3: gamma was never submitted"
+        );
+        assert_distinct_keys("Q3", &exchanges);
+        retire("Q3", owner).await;
+    }
+
+    /// A scripted peer for the real-CLI rows that need bytes no owner produces.
+    mod scripted_submit_peer {
+        use super::*;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        /// How the peer answers the request at one position.
+        pub(super) enum Answer {
+            Respond(u16, String),
+            /// Read the complete request, then close without answering.
+            Drop,
+        }
+
+        /// One captured request.
+        #[derive(Debug, Clone)]
+        pub(super) struct Seen {
+            pub method: String,
+            pub path: String,
+            pub body: String,
+        }
+
+        pub(super) const CAPABILITIES: &str = r#"{"api_version":"v2","instance_id":"i-test","commands":[],"transports":[],"error_codes":[],"limits":{"max_events":0,"max_logs":0,"max_commands":0,"max_idempotency_records":0,"command_record_ttl_secs":0,"max_correlation_id_len":0},"authentication_required":false,"command_execution":{"available":true},"execution_sinks":{"available":false,"max_command_args":0,"max_command_arg_len":0,"callback_timeout_ms":0,"max_callback_output_bytes":0},"proposal_subscriptions":{"available":true,"max_targets":64},"worktrees":{"operations":["list","detail","create","delete","merge","merge_abort","delete_confirmed","text","session"],"merge_conflict_recovery":"local_or_tui_required","merge_conflict_preserves_state":true,"delete_requires_teardown":true,"merge_abort":{"available":true,"command":"merge_worktree_abort_on_conflict","predicted_conflict_refused":true,"restore_verification":["head_equals_premerge","no_merge_head","root_clean"],"reasons":["predicted_conflict","conflict_aborted","abort_failed","restore_unknown","merge_failed","merged_hook_failed"]},"confirmed_delete":{"available":true,"command":"delete_worktree_confirmed","preview_route":"/api/v2/worktrees/{worktree_id}/delete-preview","permissions":["skip_teardown","discard_known_dirty","discard_commits_ahead"],"consent_fields":["branch","head","dirty","has_commits_ahead","has_ignored_content","merge_base","discardable_content_id","ignored_content_id"],"content_id_algorithm":"sha256","binds_ignored_content":true,"reasons":["branch_changed","identity_changed","head_moved","base_moved","dirty_changed","ahead_changed","ignored_changed","content_changed","dirty_unknown","ahead_unknown","content_unobservable","content_unbounded","nested_repository","main_worktree","root_busy","commits_ahead","dirty","ignored_content","teardown_failed","detached_head"]}},"parallel":{"max_concurrent":1,"vcs_backend":"git","blocked_reasons":[]},"proposal_refresh":{"preview_available":false,"preview_route":"","command":"","reasons":[]},"text_edit":{"available":false,"read_routes":[],"commands":[],"max_bytes":0,"max_path_bytes":0,"content_id_algorithm":"","excluded":[],"reasons":[]},"worktree_sessions":{"available":false,"commands":[],"routes":[],"max_running":0,"max_retained":0,"max_output_bytes":0,"max_runner_notices":null,"stdin":"","reasons":[],"event_types":[]},"completed_change_retention":{"available":false,"retained_statuses":[],"settling_statuses":[],"scope":""}}"#;
+        pub(super) const INSTANCE: &str =
+            r#"{"instance_id":"i-test","started_at":"","pid":0,"version":"","api_version":"v2"}"#;
+        pub(super) const CONTRACT: &str =
+            r#"{"instance_id":"i-test","state_revision":1,"contract":null}"#;
+        pub(super) const EXECUTION: &str = r#"{"instance_id":"i-test","state_revision":1,"event_sequence":1,"observed_at":"","process":{"app_mode":"select","scheduler_running":false,"has_active_work":false,"active_activities":[],"latest_log":null,"worktree_sessions_running":0},"changes":[]}"#;
+        pub(super) const A: &str = "c0ffee00000000000000000000000e01";
+
+        /// The state resource for `changes`, at revision 1 on `i-test`.
+        pub(super) fn state(changes: Vec<ChangeResource>) -> String {
+            serde_json::json!({
+                "instance_id": "i-test",
+                "state_revision": 1,
+                "event_sequence": 1,
+                "snapshot": snapshot("select", changes),
+            })
+            .to_string()
+        }
+
+        /// A record of `command_type` in `state` under ID `A` on `i-test`.
+        pub(super) fn record(command_type: &str, state: &str) -> String {
+            serde_json::json!({
+                "command_id": A,
+                "instance_id": "i-test",
+                "type": command_type,
+                "state": state,
+                "expected_revision": 1,
+                "correlation_id": "corr-scripted",
+                "idempotency_key": "key-scripted",
+                "created_at": "2026-11-21T00:00:00Z",
+            })
+            .to_string()
+        }
+
+        /// The observation answers, then `rest` by request position.
+        pub(super) fn script(
+            state: String,
+            rest: Vec<(&'static str, String, Answer)>,
+        ) -> Vec<(&'static str, String, Answer)> {
+            let mut steps = vec![
+                (
+                    "GET",
+                    "/api/v2/capabilities".to_string(),
+                    Answer::Respond(200, CAPABILITIES.to_string()),
+                ),
+                (
+                    "GET",
+                    "/api/v2/instance".to_string(),
+                    Answer::Respond(200, INSTANCE.to_string()),
+                ),
+                (
+                    "GET",
+                    "/api/v2/execution-contract".to_string(),
+                    Answer::Respond(200, CONTRACT.to_string()),
+                ),
+                (
+                    "GET",
+                    "/api/v2/execution-status".to_string(),
+                    Answer::Respond(200, EXECUTION.to_string()),
+                ),
+                (
+                    "GET",
+                    "/api/v2/state".to_string(),
+                    Answer::Respond(200, state),
+                ),
+            ];
+            steps.extend(rest);
+            steps
+        }
+
+        async fn read_request(stream: &mut tokio::net::UnixStream) -> Option<Seen> {
+            const LIMIT: usize = 1024 * 1024;
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let head_end = loop {
+                if let Some(at) = raw.windows(4).position(|w: &[u8]| w == b"\r\n\r\n") {
+                    break at;
+                }
+                let read = stream.read(&mut chunk).await.ok()?;
+                if read == 0 || raw.len() + read > LIMIT {
+                    return None;
+                }
+                raw.extend_from_slice(&chunk[..read]);
+            };
+            let head = String::from_utf8(raw[..head_end].to_vec()).ok()?;
+            let mut lines = head.split("\r\n");
+            let mut request_line = lines.next()?.split(' ');
+            let method = request_line.next()?.to_string();
+            let path = request_line.next()?.to_string();
+            let length = lines
+                .filter_map(|line| line.split_once(':'))
+                .find(|(name, _)| name.trim().eq_ignore_ascii_case("content-length"))
+                .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            let mut body = raw[head_end + 4..].to_vec();
+            while body.len() < length {
+                let read = stream.read(&mut chunk).await.ok()?;
+                if read == 0 || body.len() + read > LIMIT {
+                    return None;
+                }
+                body.extend_from_slice(&chunk[..read]);
+            }
+            Some(Seen {
+                method,
+                path,
+                body: String::from_utf8(body).ok()?,
+            })
+        }
+
+        /// Run `cflx client --unix-socket <row socket> <tail>` against a
+        /// row-owned peer serving `steps`, then retire the peer and its root.
+        pub(super) async fn run(
+            steps: Vec<(&'static str, String, Answer)>,
+            tail: &[&str],
+        ) -> (Output, Vec<Seen>) {
+            let root = tempfile::Builder::new()
+                .prefix("cflx-sub-proc-")
+                .tempdir()
+                .expect("a private socket root");
+            let socket = root.path().join("owner.sock");
+            let listener = tokio::net::UnixListener::bind(&socket).expect("binds the row socket");
+            let captured = Arc::new(Mutex::new(Vec::<Seen>::new()));
+            let log = Arc::clone(&captured);
+            let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+            let steps = Arc::new(steps);
+            let peer = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = &mut stop_rx => break,
+                        accepted = listener.accept() => {
+                            let Ok((mut stream, _)) = accepted else { break };
+                            let Some(request) = read_request(&mut stream).await else {
+                                continue;
+                            };
+                            let index = {
+                                let mut log = log.lock().unwrap();
+                                log.push(request.clone());
+                                log.len() - 1
+                            };
+                            let answer = match steps.get(index) {
+                                Some((method, path, answer))
+                                    if *method == request.method && *path == request.path =>
+                                {
+                                    answer
+                                }
+                                _ => &Answer::Respond(
+                                    500,
+                                    r#"{"scripted_peer":"unscripted request"}"#.to_string(),
+                                ),
+                            };
+                            match answer {
+                                Answer::Respond(status, body) => {
+                                    let raw = format!(
+                                        "HTTP/1.1 {status} Scripted\r\nContent-Type: \
+                                         application/json\r\nContent-Length: {}\r\n\
+                                         Connection: close\r\n\r\n{body}",
+                                        body.len()
+                                    );
+                                    let _ = stream.write_all(raw.as_bytes()).await;
+                                    let _ = stream.shutdown().await;
+                                }
+                                Answer::Drop => drop(stream),
+                            }
+                        }
+                    }
+                }
+            });
+
+            let cwd = tempfile::tempdir().expect("temp dir");
+            let path = socket.display().to_string();
+            let tail: Vec<String> = tail.iter().map(|arg| arg.to_string()).collect();
+            let child = tokio::task::spawn_blocking({
+                let cwd = cwd.path().to_path_buf();
+                move || {
+                    let mut args = vec!["client".to_string(), "--unix-socket".to_string(), path];
+                    args.extend(tail);
+                    let borrowed: Vec<&str> = args.iter().map(String::as_str).collect();
+                    run_cli(&cwd, &borrowed, &[])
+                }
+            });
+            let output = tokio::time::timeout(Duration::from_secs(30), child)
+                .await
+                .expect("the client child must finish within its bound")
+                .expect("the client invocation must not panic");
+            let _ = stop_tx.send(());
+            tokio::time::timeout(Duration::from_secs(5), peer)
+                .await
+                .expect("the scripted peer must stop within its bound")
+                .expect("the scripted peer task joins cleanly");
+            drop(cwd);
+            let root_path = root.path().to_path_buf();
+            drop(root);
+            assert!(!root_path.exists(), "the socket root must be removed");
+            let captured = captured.lock().unwrap().clone();
+            (output, captured)
+        }
+
+        /// `METHOD path` for every captured request.
+        pub(super) fn trace(captured: &[Seen]) -> Vec<String> {
+            captured
+                .iter()
+                .map(|request| format!("{} {}", request.method, request.path))
+                .collect()
+        }
+    }
+
+    const OBSERVE_TRACE: [&str; 5] = [
+        "GET /api/v2/capabilities",
+        "GET /api/v2/instance",
+        "GET /api/v2/execution-contract",
+        "GET /api/v2/execution-status",
+        "GET /api/v2/state",
+    ];
+
+    /// Q5: `client start`; the POST is read completely, then the socket is
+    /// closed without an answer (case e).
+    #[tokio::test]
+    #[cfg_attr(not(feature = "heavy-tests"), ignore)]
+    async fn client_submit_cli_q5_lifecycle_post_lost() {
+        use scripted_submit_peer::*;
+        let steps = script(
+            state(Vec::new()),
+            vec![("POST", "/api/v2/commands".to_string(), Answer::Drop)],
+        );
+        let (output, captured) = run(steps, &["start", "--json"]).await;
+        assert_eq!(output.status.code(), Some(21), "Q5: measured exit");
+        assert_eq!(
+            stdout_of(&output),
+            "{\"schema_version\":1,\"ok\":false,\"operation\":\"control_start\",\"outcome\":\"transport_error\",\"instance_id\":\"i-test\",\"message\":\"the owner's response was not usable: the owner closed the connection without answering\",\"detail\":{\"action\":\"start\",\"commands_submitted\":[]}}\n",
+            "Q5: stdout"
+        );
+        assert_eq!(
+            stderr_of(&output),
+            "cflx client: transport_error: the owner's response was not usable: the owner closed the connection without answering\n",
+            "Q5: stderr"
+        );
+        let mut expected: Vec<String> = OBSERVE_TRACE.iter().map(|s| s.to_string()).collect();
+        expected.push("POST /api/v2/commands".to_string());
+        assert_eq!(trace(&captured), expected, "Q5: requests");
+        let body: serde_json::Value = serde_json::from_str(&captured[5].body).unwrap();
+        assert_eq!(body["type"], "start", "Q5: the shared start intent");
+    }
+
+    /// Q6: `client mark alpha`; POST Running, the one readback answers 404
+    /// (case b).
+    #[tokio::test]
+    #[cfg_attr(not(feature = "heavy-tests"), ignore)]
+    async fn client_submit_cli_q6_marks_readback_404() {
+        use scripted_submit_peer::*;
+        let steps = script(
+            state(vec![change("alpha", "select", "not queued")]),
+            vec![
+                (
+                    "POST",
+                    "/api/v2/commands".to_string(),
+                    Answer::Respond(202, record("set_execution_mark", "running")),
+                ),
+                (
+                    "GET",
+                    format!("/api/v2/commands/{A}"),
+                    Answer::Respond(
+                        404,
+                        r#"{"error_code":"not_found","message":"no such command","correlation_id":"corr-scripted"}"#.to_string(),
+                    ),
+                ),
+            ],
+        );
+        let (output, captured) = run(steps, &["mark", "alpha", "--json"]).await;
+        assert_eq!(output.status.code(), Some(14), "Q6: measured exit");
+        let stdout = stdout_of(&output);
+        let parsed: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+        assert_eq!(parsed["outcome"], "command_failed", "Q6: {stdout}");
+        assert_eq!(
+            parsed["detail"]["commands_submitted"],
+            serde_json::json!([{"change_id": "alpha", "command": "set_execution_mark", "command_id": A}]),
+            "Q6: audit 1"
+        );
+        assert_eq!(stdout, format!("{}\n", Q6_STDOUT), "Q6: stdout");
+        assert_eq!(
+            stderr_of(&output),
+            format!(
+                "cflx client: command_failed: {}\n",
+                parsed["message"].as_str().unwrap()
+            ),
+            "Q6: stderr"
+        );
+        let mut expected: Vec<String> = OBSERVE_TRACE.iter().map(|s| s.to_string()).collect();
+        expected.push("POST /api/v2/commands".to_string());
+        expected.push(format!("GET /api/v2/commands/{A}"));
+        assert_eq!(trace(&captured), expected, "Q6: exactly one command GET");
+        let body: serde_json::Value = serde_json::from_str(&captured[5].body).unwrap();
+        assert_eq!(body["type"], "set_execution_mark", "Q6: one mark POST");
+        assert_eq!(body["change_id"], "alpha");
+    }
+
+    const Q6_STDOUT: &str = r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"command_failed","instance_id":"i-test","change_id":"alpha","message":"no such command (not_found)","detail":{"action":"mark","commands_submitted":[{"change_id":"alpha","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000e01"}],"targets":[]}}"#;
+
     /// Test-only expectation selector for this crate's foreign-ID rows: `true`
     /// exactly when the tree contains the original-ID guard in
     /// `client::control::settle`. Not a feature, `cfg`, environment variable or
@@ -8261,6 +8792,128 @@ mod candidate_proposal_refresh {
             stderr_of(&output).contains("refresh_refused"),
             "diagnostics go to stderr"
         );
+        owner.stop().await;
+    }
+
+    /// Q4 (acceptance-matrix section 7; gate Q): a refresh apply that settles
+    /// as a refusal, through a recording proxy so the exchanges are counted.
+    #[tokio::test]
+    #[cfg_attr(not(feature = "heavy-tests"), ignore)]
+    async fn client_submit_cli_q4_refresh_refused_record() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let candidate = Candidate::new();
+        let owner = Owner::start(&candidate, true).await;
+        let head = candidate.head();
+        let source = git(&candidate.root, &["rev-parse", "develop"]);
+        candidate.hook("echo refused-by-hook >&2\nexit 1");
+
+        // A row-owned recording proxy in front of the owner: one request per
+        // connection, forwarded byte for byte.
+        let proxy_dir = tempfile::tempdir().unwrap();
+        let proxy_socket = proxy_dir.path().join("proxy.sock");
+        let listener = tokio::net::UnixListener::bind(&proxy_socket).unwrap();
+        let upstream_path = owner.socket.clone();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log = seen.clone();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let stop = cancel.clone();
+        let proxy = tokio::spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    _ = stop.cancelled() => break,
+                    accepted = listener.accept() => accepted,
+                };
+                let Ok((mut client, _)) = accepted else { break };
+                let upstream_path = upstream_path.clone();
+                let log = log.clone();
+                tokio::spawn(async move {
+                    let mut head = vec![0u8; 64 * 1024];
+                    let Ok(read) = client.read(&mut head).await else {
+                        return;
+                    };
+                    let head = &head[..read];
+                    let line = String::from_utf8_lossy(head)
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .split(' ')
+                        .take(2)
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    log.lock().unwrap().push(line);
+                    let Ok(mut upstream) = tokio::net::UnixStream::connect(&upstream_path).await
+                    else {
+                        return;
+                    };
+                    if upstream.write_all(head).await.is_err() {
+                        return;
+                    }
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                });
+            }
+        });
+
+        let tail: Vec<String> = [
+            "client",
+            "--unix-socket",
+            proxy_socket.to_str().unwrap(),
+            "refresh-proposal",
+            CHANGE,
+            "--source-ref",
+            "develop",
+            "--expected-source",
+            &source,
+            "--expected-head",
+            &head,
+            "--json",
+        ]
+        .iter()
+        .map(|arg| arg.to_string())
+        .collect();
+        let cwd = candidate.dir.path().to_path_buf();
+        let output = tokio::task::spawn_blocking(move || {
+            let args: Vec<&str> = tail.iter().map(String::as_str).collect();
+            run_cli(&cwd, &args, &[])
+        })
+        .await
+        .unwrap();
+        cancel.cancel();
+        proxy.await.unwrap();
+
+        let refused = envelope(&output);
+        assert_eq!(output.status.code(), Some(28), "Q4: measured exit");
+        assert_eq!(refused["outcome"], "refresh_refused", "Q4: {refused}");
+        assert_eq!(refused["detail"]["reason"], "hook_rejected");
+        assert_eq!(
+            refused["detail"]["commands_submitted"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1,
+            "Q4: audit 1"
+        );
+        assert_eq!(
+            stderr_of(&output),
+            format!(
+                "cflx client: refresh_refused: {}\n",
+                refused["message"].as_str().unwrap()
+            ),
+            "Q4: stderr"
+        );
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.as_str() == "POST /api/v2/commands")
+                .count(),
+            1,
+            "Q4: one POST: {requests:#?}"
+        );
+        assert_eq!(candidate.head(), head, "Q4: nothing committed");
+        let proxy_root = proxy_dir.path().to_path_buf();
+        drop(proxy_dir);
+        assert!(!proxy_root.exists(), "Q4: the proxy root must be removed");
         owner.stop().await;
     }
 

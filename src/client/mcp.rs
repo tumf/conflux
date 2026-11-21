@@ -1690,3 +1690,243 @@ mod client_foreign_id_public {
         assert_eq!(digest, TOOLS_LIST_SHA256, "tools/list is frozen");
     }
 }
+
+/// Added base pin of the default MCP surface (acceptance-matrix section 10,
+/// row D-m1; gate BX).
+///
+/// Written before any typed symbol exists: the complete `initialize` result
+/// and the complete `tools/list` result as the base serves them, through the
+/// real session with a host that is never called.
+#[cfg(test)]
+mod client_evidence_base {
+    use super::*;
+
+    /// A host that must not be reached by either descriptor method.
+    pub(super) struct UnreachableHost;
+
+    #[async_trait::async_trait]
+    impl ToolHost for UnreachableHost {
+        async fn call(
+            &self,
+            name: &str,
+            _arguments: &serde_json::Value,
+        ) -> Result<ResultEnvelope, ToolError> {
+            panic!("D-m1: the descriptor methods must not call the host ({name})")
+        }
+    }
+
+    /// The `initialize` result at the base; `{VERSION}` is the crate version.
+    pub(crate) const INITIALIZE_RESULT: &str = r#"{"capabilities":{"tools":{"listChanged":false}},"instructions":"Control client of the Conflux process that already owns this repository, with the operator's own verbs. cflx_control mark selects proposals — it preserves unrelated marks and claims no admission — and cflx_control start is the F5 equivalent that consumes the owner's authoritative mark set. Neither is completion. For asynchronous completion, register a callback explicitly with cflx_subscribe set; nothing is registered for you, and delivery notifies rather than resumes. There is no wait tool: use `cflx client wait` when a bounded synchronous observation is what you need. Branch on the envelope's `outcome` field, never on prose.","protocolVersion":"2025-06-18","serverInfo":{"name":"cflx-client","version":"{VERSION}"}}"#;
+    /// The `tools/list` result at the base.
+    pub(crate) const TOOLS_LIST_RESULT: &str = r#"{"tools":[{"description":"Read one coherent snapshot of the Conflux process that owns this repository: owner incarnation, application mode, scheduler and activity state, per-proposal status, execution marks, queue intent, and execution episodes. Mutates nothing and submits no command.","inputSchema":{"additionalProperties":false,"properties":{"auth_token_env":{"description":"Name of an environment variable holding the bearer token. A token value is never accepted.","type":"string"},"project_dir":{"description":"Absolute directory inside the project whose owner to talk to. The normal selector: it names the project rather than one owner incarnation's transport, so a single server process can serve several projects by passing a different directory per call. A linked worktree, a submodule, or any directory below the working-tree root resolves. The owner socket and the repository that certifies completion both come from this project. Mutually exclusive with unix_socket in one call.","type":"string"},"unix_socket":{"description":"Low-level override: path to the owner's /api/v2 Unix socket, for diagnostics, tests, and non-repository transports. Prefer project_dir. Defaults to ${GIT_COMMON_DIR}/cflx-api.sock. Mutually exclusive with project_dir in one call.","type":"string"}},"type":"object"},"name":"cflx_status","title":"Read the existing Conflux owner"},{"description":"Do one of the six things a Conflux operator does at the TUI. 'mark' and 'unmark' set or clear the named proposals' execution marks: target-scoped desired-state writes that preserve every unrelated mark, submit no queue intent, start nothing, and return without waiting for admission — the owner's own settlement decides whether stable marked work later runs. 'start', 'stop', and 'force_stop' submit the shared lifecycle intents F5/'!' and the stop controls submit; 'start' consumes the marks the owner already holds and takes no target list. 'force_stop_change' names exactly one proposal in change_ids and kills that one: the owner SIGKILLs the managed process group it owns without the graceful SIGTERM window 'stop' gives it, waits for confirmed reaping, then dequeues it and clears its execution mark, leaving every unrelated change and the process-wide run mode untouched. It is never a way to stop everything — that is 'force_stop'. Branch on the envelope's `outcome`: marked, unmarked, unchanged, stopped, and accepted are the successes.","inputSchema":{"additionalProperties":false,"properties":{"action":{"description":"Which operator control to use.","enum":["mark","unmark","start","stop","force_stop","force_stop_change"],"type":"string"},"auth_token_env":{"description":"Name of an environment variable holding the bearer token. A token value is never accepted.","type":"string"},"change_ids":{"description":"Proposals this call addresses. mark and unmark take 1 through 64 distinct proposals. force_stop_change takes exactly one — zero, several, duplicate, or blank targets are refused before anything is contacted. start, stop, and force_stop take none: they consume the owner's authoritative mark set.","items":{"type":"string"},"maxItems":64,"minItems":1,"type":"array"},"project_dir":{"description":"Absolute directory inside the project whose owner to talk to. The normal selector: it names the project rather than one owner incarnation's transport, so a single server process can serve several projects by passing a different directory per call. A linked worktree, a submodule, or any directory below the working-tree root resolves. The owner socket and the repository that certifies completion both come from this project. Mutually exclusive with unix_socket in one call.","type":"string"},"unix_socket":{"description":"Low-level override: path to the owner's /api/v2 Unix socket, for diagnostics, tests, and non-repository transports. Prefer project_dir. Defaults to ${GIT_COMMON_DIR}/cflx-api.sock. Mutually exclusive with project_dir in one call.","type":"string"}},"required":["action"],"type":"object"},"name":"cflx_control","title":"Control the owner exactly as an operator does"},{"description":"Register, read, or remove completion callbacks for named proposals. A subscription is keyed by the proposal, so it can be registered before the owner admits anything; whenever a subscribed proposal enters a new execution episode the owner binds it and delivers that episode's first terminal classification — completed, failed, or stopped — once. Re-admission after a retry is a distinct episode and a distinct notification. Registering after the latest episode already settled delivers that event immediately, and never again. Delivery is notification only: Conflux runs the registered argv and does not start, resume, or message an agent, and the callback's exit status changes no workflow outcome. Registering mutates no workflow state, creates no command record, and advances no revision. Subscriptions are process-local: an owner restart invalidates all of them.","inputSchema":{"additionalProperties":false,"properties":{"action":{"description":"Register or replace, inspect, or remove.","enum":["set","get","clear"],"type":"string"},"auth_token_env":{"description":"Name of an environment variable holding the bearer token. A token value is never accepted.","type":"string"},"change_ids":{"description":"Proposals to address: 1 through 64, all distinct. There is no list-all.","items":{"type":"string"},"maxItems":64,"minItems":1,"type":"array"},"command":{"description":"Callback argv, required by 'set' and refused by 'get' and 'clear'. Element 0 is the program; no shell interpretation is applied. Accepted only over the owner's Unix socket.","items":{"type":"string"},"type":"array"},"instance_id":{"description":"Owner incarnation cflx_status reported. Supplying it turns an owner restart into a typed owner_restarted refusal instead of a silent registration against a process that never saw your work.","type":"string"},"notify_blocked":{"description":"Also deliver the non-terminal blocked attention edge. Terminal events are always delivered and cannot be disabled.","type":"boolean"},"project_dir":{"description":"Absolute directory inside the project whose owner to talk to. The normal selector: it names the project rather than one owner incarnation's transport, so a single server process can serve several projects by passing a different directory per call. A linked worktree, a submodule, or any directory below the working-tree root resolves. The owner socket and the repository that certifies completion both come from this project. Mutually exclusive with unix_socket in one call.","type":"string"},"unix_socket":{"description":"Low-level override: path to the owner's /api/v2 Unix socket, for diagnostics, tests, and non-repository transports. Prefer project_dir. Defaults to ${GIT_COMMON_DIR}/cflx-api.sock. Mutually exclusive with project_dir in one call.","type":"string"}},"required":["action","change_ids"],"type":"object"},"name":"cflx_subscribe","title":"Ask to be told when named proposals finish"}]}"#;
+
+    pub(crate) fn initialize_literal() -> String {
+        INITIALIZE_RESULT.replace("{VERSION}", env!("CARGO_PKG_VERSION"))
+    }
+
+    pub(super) async fn frame<H: ToolHost>(
+        session: &mut Session<H>,
+        request: serde_json::Value,
+    ) -> serde_json::Value {
+        let frame = session
+            .handle(&request.to_string())
+            .await
+            .expect("a request with an id owes a response");
+        serde_json::from_str(&frame).expect("one JSON object per frame")
+    }
+
+    #[tokio::test]
+    async fn default_initialize_and_tools_list_snapshot() {
+        let mut session = Session::new(UnreachableHost);
+        let initialize = frame(
+            &mut session,
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {"protocolVersion": PROTOCOL_VERSION, "capabilities": {}}
+            }),
+        )
+        .await;
+        let list = frame(
+            &mut session,
+            serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+        )
+        .await;
+        let initialize = serde_json::to_string(&initialize["result"]).unwrap();
+        let list_rendered = serde_json::to_string(&list["result"]).unwrap();
+        assert_eq!(initialize, initialize_literal(), "D-m1: initialize");
+        assert_eq!(list_rendered, TOOLS_LIST_RESULT, "D-m1: tools/list");
+        let names: Vec<&str> = list["result"]["tools"]
+            .as_array()
+            .expect("a tool list")
+            .iter()
+            .map(|tool| tool["name"].as_str().expect("a tool name"))
+            .collect();
+        assert_eq!(names, TOOL_NAMES.to_vec(), "D-m1: TOOL_NAMES");
+    }
+}
+
+/// Default MCP conversion fixtures (acceptance-matrix section 6, rows X04
+/// and X06; gate X). Conversion only: a host answers a fixture envelope.
+#[cfg(test)]
+mod client_submit_legacy {
+    use super::client_evidence_base::{frame, TOOLS_LIST_RESULT};
+    use super::*;
+    use crate::client::envelope::client_submit_legacy::FIXTURES;
+    use std::sync::Mutex;
+
+    /// A host that answers one fixed envelope and counts calls.
+    pub(super) struct LiteralHost {
+        pub answer: ResultEnvelope,
+        pub calls: Mutex<usize>,
+    }
+
+    #[async_trait::async_trait]
+    impl ToolHost for LiteralHost {
+        async fn call(
+            &self,
+            _name: &str,
+            _arguments: &serde_json::Value,
+        ) -> Result<ResultEnvelope, ToolError> {
+            *self.calls.lock().unwrap() += 1;
+            Ok(self.answer.clone())
+        }
+    }
+
+    pub(super) async fn initialized(answer: ResultEnvelope) -> Session<LiteralHost> {
+        let mut session = Session::new(LiteralHost {
+            answer,
+            calls: Mutex::new(0),
+        });
+        let response = frame(
+            &mut session,
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 0, "method": "initialize",
+                "params": {"protocolVersion": PROTOCOL_VERSION, "capabilities": {}}
+            }),
+        )
+        .await;
+        assert!(response["result"].is_object());
+        session
+    }
+
+    /// X04: each fixture through the real dispatch: `structuredContent`
+    /// equals the envelope, the text copy reparses equal, `isError == !ok`.
+    #[tokio::test]
+    async fn fixtures_convert_through_the_real_dispatch() {
+        let mut successes = 0;
+        for fixture in FIXTURES {
+            let expected: serde_json::Value = serde_json::from_str(fixture.literal).unwrap();
+            let envelope: ResultEnvelope = serde_json::from_str(fixture.literal).unwrap();
+            let mut session = initialized(envelope.clone()).await;
+            let response = frame(
+                &mut session,
+                serde_json::json!({
+                    "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                    "params": {"name": "cflx_control", "arguments": {"action": "start"}}
+                }),
+            )
+            .await;
+            let result = &response["result"];
+            assert_eq!(result["structuredContent"], expected, "X04 {}", fixture.row);
+            let text = result["content"][0]["text"].as_str().unwrap();
+            assert_eq!(text, fixture.literal, "X04 {}: text copy", fixture.row);
+            assert_eq!(
+                result["isError"], !envelope.ok,
+                "X04 {}: isError",
+                fixture.row
+            );
+            assert_eq!(
+                *session.host.calls.lock().unwrap(),
+                1,
+                "X04 {}",
+                fixture.row
+            );
+            successes += usize::from(envelope.ok);
+        }
+        assert!(successes > 0, "X04: a success control is included");
+    }
+
+    /// X08: the consumed D3 pairs through the real dispatch, `isError`
+    /// before → after, `structuredContent` equal to each literal.
+    #[tokio::test]
+    async fn consumed_d3_pairs_convert_as_declared() {
+        use crate::client::envelope::client_submit_legacy::CONSUMED_PAIRS;
+        let mut moved = Vec::new();
+        for consumed in &CONSUMED_PAIRS {
+            let mut is_error = Vec::new();
+            for literal in [consumed.pair.before, consumed.pair.after] {
+                let expected: serde_json::Value = serde_json::from_str(literal).unwrap();
+                let envelope: ResultEnvelope = serde_json::from_str(literal).unwrap();
+                let mut session = initialized(envelope.clone()).await;
+                let response = frame(
+                    &mut session,
+                    serde_json::json!({
+                        "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                        "params": {"name": "cflx_control", "arguments": {"action": "start"}}
+                    }),
+                )
+                .await;
+                let result = &response["result"];
+                assert_eq!(
+                    result["structuredContent"], expected,
+                    "X08 {}",
+                    consumed.row
+                );
+                let text = result["content"][0]["text"].as_str().unwrap();
+                assert_eq!(text, literal, "X08 {}: text copy", consumed.row);
+                assert_eq!(
+                    *session.host.calls.lock().unwrap(),
+                    1,
+                    "X08 {}: one call",
+                    consumed.row
+                );
+                is_error.push(result["isError"].as_bool().unwrap());
+            }
+            if is_error[0] != is_error[1] {
+                moved.push(consumed.row);
+            }
+            assert!(is_error[1], "X08 {}: isError after", consumed.row);
+        }
+        assert_eq!(
+            moved,
+            vec!["L-d1", "L-d2", "S-d1", "M-d1"],
+            "X08: false → true exactly there"
+        );
+    }
+
+    /// X06: `TOOL_NAMES` and the `cflx_control` input schema equal the base
+    /// snapshot pinned by D-m1.
+    #[tokio::test]
+    async fn tool_names_and_control_schema_equal_the_base_snapshot() {
+        let snapshot: serde_json::Value = serde_json::from_str(TOOLS_LIST_RESULT).unwrap();
+        let names: Vec<&str> = snapshot["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, TOOL_NAMES.to_vec(), "X06: tool names");
+        let control = |list: &serde_json::Value| {
+            list["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|tool| tool["name"] == "cflx_control")
+                .expect("cflx_control")["inputSchema"]
+                .clone()
+        };
+        assert_eq!(
+            control(&tool_descriptors()),
+            control(&snapshot),
+            "X06: cflx_control input schema"
+        );
+        let mut session =
+            initialized(ResultEnvelope::new(Operation::Status, Outcome::Observed)).await;
+        let list = frame(
+            &mut session,
+            serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+        )
+        .await;
+        assert_eq!(list["result"], snapshot, "X06: tools/list");
+    }
+}
