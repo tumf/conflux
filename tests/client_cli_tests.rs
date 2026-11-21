@@ -8519,6 +8519,223 @@ mod enabled {
         assert!(seen.is_empty(), "PC10: zero requests");
     }
 
+    // ========================================================================
+    // client_guardcfg_cli: guard-configuration real-CLI rows WC1, WC2
+    // (acceptance-matrix section 13.3; gate WC)
+    // ========================================================================
+
+    const FG16_BEFORE: &str = r#"{"schema_version":1,"ok":true,"operation":"control_mark","outcome":"marked","instance_id":"i-test","message":"3 of 3 named proposals changed; the owner's own settlement may later admit stable marked work, and nothing here waited for it","detail":{"action":"mark","commands_submitted":[{"change_id":"alpha","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000a11"},{"change_id":"beta","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000a12"},{"change_id":"gamma","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000a13"}],"targets":[{"change_id":"alpha","changed":true,"reason":"the execution mark was updated"},{"change_id":"beta","changed":true,"reason":"the execution mark was updated"},{"change_id":"gamma","changed":true,"reason":"the execution mark was updated"}]}}"#;
+    const FG16_AFTER: &str = r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"partial_intent","instance_id":"i-test","message":"1 of the named proposals settled before the request stopped: command 'c0ffee00000000000000000000000a12' readback named a different command; its effect is unknown and no second command was submitted. Nothing was rolled back and the settled marks stand","detail":{"commands_submitted":[{"change_id":"alpha","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000a11"},{"change_id":"beta","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000a12"}],"rolled_back":false,"targets":[{"change_id":"alpha","changed":true,"reason":"the execution mark was updated"}]}}"#;
+    const FG13_BEFORE: &str = r#"{"schema_version":1,"ok":true,"operation":"control_start","outcome":"accepted","instance_id":"i-test","message":"the owner accepted the shared 'start' intent","detail":{"action":"start","command_state":"succeeded","commands_submitted":[{"command":"start","command_id":"c0ffee00000000000000000000000a02"}],"detail":null,"result_revision":2}}"#;
+    const FG13_AFTER: &str = r#"{"schema_version":1,"ok":false,"operation":"control_start","outcome":"command_failed","instance_id":"i-test","message":"command 'c0ffee00000000000000000000000a01' readback named a different command; its effect is unknown and no second command was submitted","detail":{"action":"start","commands_submitted":[{"command":"start","command_id":"c0ffee00000000000000000000000a01"}]}}"#;
+
+    /// FG16's exchange: alpha succeeds, beta's GET answers a foreign success,
+    /// gamma would succeed if it were ever submitted.
+    fn fg16_steps() -> Vec<(&'static str, String, scripted_submit_peer::Answer)> {
+        use scripted_submit_peer::*;
+        let mut steps = observe(
+            "i-test",
+            &state(vec![
+                change("alpha", "select", "not queued"),
+                change("beta", "select", "not queued"),
+                change("gamma", "select", "not queued"),
+            ]),
+        );
+        steps.push((
+            "POST",
+            "/api/v2/commands".to_string(),
+            Answer::Respond(
+                200,
+                record_full(
+                    "c0ffee00000000000000000000000a11",
+                    "i-test",
+                    "set_execution_mark",
+                    "succeeded",
+                    None,
+                ),
+            ),
+        ));
+        steps.push((
+            "POST",
+            "/api/v2/commands".to_string(),
+            Answer::Respond(
+                202,
+                record_full(
+                    "c0ffee00000000000000000000000a12",
+                    "i-test",
+                    "set_execution_mark",
+                    "running",
+                    None,
+                ),
+            ),
+        ));
+        steps.push((
+            "GET",
+            "/api/v2/commands/c0ffee00000000000000000000000a12".to_string(),
+            Answer::Respond(
+                200,
+                record_full(
+                    "badd0000000000000000000000000b01",
+                    "i-test",
+                    "set_execution_mark",
+                    "succeeded",
+                    None,
+                ),
+            ),
+        ));
+        steps.push((
+            "POST",
+            "/api/v2/commands".to_string(),
+            Answer::Respond(
+                200,
+                record_full(
+                    "c0ffee00000000000000000000000a13",
+                    "i-test",
+                    "set_execution_mark",
+                    "succeeded",
+                    None,
+                ),
+            ),
+        ));
+        steps
+    }
+
+    /// FG13's exchange: a foreign stale readback, then (if continued) a
+    /// second observation and a successful second POST.
+    fn fg13_steps() -> Vec<(&'static str, String, scripted_submit_peer::Answer)> {
+        use scripted_submit_peer::*;
+        let mut steps = observe("i-test", &state(Vec::new()));
+        steps.push((
+            "POST",
+            "/api/v2/commands".to_string(),
+            Answer::Respond(
+                202,
+                record_full(
+                    "c0ffee00000000000000000000000a01",
+                    "i-test",
+                    "start",
+                    "running",
+                    None,
+                ),
+            ),
+        ));
+        steps.push((
+            "GET",
+            "/api/v2/commands/c0ffee00000000000000000000000a01".to_string(),
+            Answer::Respond(
+                200,
+                record_full(
+                    "badd0000000000000000000000000b01",
+                    "i-test",
+                    "start",
+                    "failed",
+                    Some("stale_revision"),
+                ),
+            ),
+        ));
+        steps.extend(observe("i-test", &state(Vec::new())));
+        steps.push((
+            "POST",
+            "/api/v2/commands".to_string(),
+            Answer::Respond(
+                200,
+                record_full(
+                    "c0ffee00000000000000000000000a02",
+                    "i-test",
+                    "start",
+                    "succeeded",
+                    None,
+                ),
+            ),
+        ));
+        steps
+    }
+
+    #[tokio::test]
+    #[cfg_attr(not(feature = "heavy-tests"), ignore)]
+    async fn client_guardcfg_cli_wc1_marks_foreign_success() {
+        use scripted_submit_peer::*;
+        let (off, off_seen) =
+            run(fg16_steps(), &["mark", "alpha", "beta", "gamma", "--json"]).await;
+        let (on, on_seen) = run(
+            fg16_steps(),
+            &[
+                "mark",
+                "alpha",
+                "beta",
+                "gamma",
+                "--json",
+                "--command-evidence",
+            ],
+        )
+        .await;
+        let (literal, exit, posts, statuses): (&str, i32, usize, [&str; 3]) =
+            if FOREIGN_ID_GUARD_INSTALLED {
+                (FG16_AFTER, 15, 2, ["settled", "unknown", "not_attempted"])
+            } else {
+                (FG16_BEFORE, 0, 3, ["settled", "unknown", "settled"])
+            };
+        assert_ne!(FG16_AFTER, FG16_BEFORE, "WC1: columns differ");
+        assert_eq!(off.status.code(), Some(exit), "WC1: exit");
+        assert_eq!(
+            stdout_of(&off),
+            format!("{literal}\n"),
+            "WC1: default output"
+        );
+        let evidence = assert_off_on("WC1", &off, &on);
+        for seen in [&off_seen, &on_seen] {
+            assert_eq!(
+                seen.iter().filter(|r| r.method == "POST").count(),
+                posts,
+                "WC1: POSTs"
+            );
+        }
+        assert_eq!(trace(&off_seen), trace(&on_seen), "WC1: same requests");
+        let got: Vec<&str> = evidence["targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["status"].as_str().unwrap())
+            .collect();
+        assert_eq!(got, statuses, "WC1: target statuses");
+    }
+
+    #[tokio::test]
+    #[cfg_attr(not(feature = "heavy-tests"), ignore)]
+    async fn client_guardcfg_cli_wc2_lifecycle_foreign_stale() {
+        use scripted_submit_peer::*;
+        let (off, off_seen) = run(fg13_steps(), &["start", "--json"]).await;
+        let (on, on_seen) = run(fg13_steps(), &["start", "--json", "--command-evidence"]).await;
+        let (literal, exit, posts, attempts): (&str, i32, usize, usize) =
+            if FOREIGN_ID_GUARD_INSTALLED {
+                (FG13_AFTER, 14, 1, 1)
+            } else {
+                (FG13_BEFORE, 0, 2, 2)
+            };
+        assert_ne!(FG13_AFTER, FG13_BEFORE, "WC2: columns differ");
+        assert_eq!(off.status.code(), Some(exit), "WC2: exit");
+        assert_eq!(
+            stdout_of(&off),
+            format!("{literal}\n"),
+            "WC2: default output"
+        );
+        let evidence = assert_off_on("WC2", &off, &on);
+        for seen in [&off_seen, &on_seen] {
+            assert_eq!(
+                seen.iter().filter(|r| r.method == "POST").count(),
+                posts,
+                "WC2: POSTs"
+            );
+        }
+        let listed = evidence["attempts"].as_array().unwrap();
+        assert_eq!(listed.len(), attempts, "WC2: attempts");
+        assert_eq!(listed[0]["unknown_reason"], "readback_identity_mismatch");
+        assert_eq!(listed[0]["command_id"], "c0ffee00000000000000000000000a01");
+        if !FOREIGN_ID_GUARD_INSTALLED {
+            assert_eq!(listed[1]["certainty"], "settled_success");
+        }
+    }
+
     const Q6_STDOUT: &str = r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"command_failed","instance_id":"i-test","change_id":"alpha","message":"no such command (not_found)","detail":{"action":"mark","commands_submitted":[{"change_id":"alpha","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000e01"}],"targets":[]}}"#;
 
     /// Test-only expectation selector for this crate's foreign-ID rows: `true`

@@ -12704,3 +12704,421 @@ mod client_submit_evidence {
         .await;
     }
 }
+
+/// Guard-configuration typed rows WT1–WT5 (acceptance-matrix section 13.3;
+/// gate WT). They import the WB inputs and literals unedited and drive the
+/// real `submit_recorded` / `run_reported` paths with evidence off and on.
+#[cfg(test)]
+mod client_guardcfg_typed {
+    use super::certainty_harness::*;
+    use super::client_guardcfg_base::{self as wb, CoreColumn, G1, G2, G3, WB_BOUNDS};
+    use super::foreign_id_fixture::{self as fx, ScriptStep, GUARD_INSTALLED};
+    use super::*;
+    use crate::client::certainty::{
+        EffectCertainty, LegacyKind, MarkProgress, NotSentReason, ObservedEvent, ReadbackEvent,
+        SubmitAttempt, UnknownStage,
+    };
+    use crate::web::remote_control_api::dto::{CommandState, ErrorCode};
+
+    const MISMATCH_TRUTH: EffectCertainty =
+        EffectCertainty::Unknown(UnknownStage::ReadbackIdentityMismatch);
+
+    /// Drive one core input through `submit_recorded`, asserting the selected
+    /// WB column for the returned value and requests.
+    async fn core(
+        row: &str,
+        script: &'static [ScriptStep],
+        guarded: CoreColumn,
+        withdrawn: CoreColumn,
+    ) -> (
+        SubmitAttempt,
+        crate::client::envelope::CommandEvidence,
+        Vec<Captured>,
+    ) {
+        let expected = column(row, guarded, withdrawn);
+        let peer = Peer::steps(script);
+        let connection = peer.connection();
+        let mut audit = Vec::new();
+        let mut ledger = SubmitLedger::default();
+        let result = guarded_call(submit_recorded(
+            &connection,
+            CommandSpec::Start,
+            "start",
+            None,
+            1,
+            fx::INSTANCE,
+            WB_BOUNDS.ordinary,
+            &mut audit,
+            &mut ledger,
+        ))
+        .await;
+        let captured = peer.finish().await;
+        assert_eq!(
+            wb::render(&result),
+            expected.result,
+            "{row}: the WB returned value"
+        );
+        assert_trace(row, &captured, expected.trace);
+        let attempt = ledger.attempts()[0].clone();
+        assert_eq!(attempt.ends, 1, "{row}: one on_end");
+        let evidence = crate::client::certainty::project(
+            Operation::ControlStart,
+            &ledger,
+            None,
+            Some(fx::INSTANCE),
+        );
+        (attempt, evidence, captured)
+    }
+
+    use super::certainty_harness::guarded as guarded_call;
+
+    #[tokio::test]
+    async fn truth_stays_unknown_after_a_later_matching_record() {
+        let (attempt, evidence, _) = core("WT1", G1, wb::WB1_GUARDED, wb::WB1_WITHDRAWN).await;
+        assert_eq!(attempt.certainty, Some(MISMATCH_TRUTH), "WT1: truth");
+        assert_eq!(attempt.truth_event, Some(1), "WT1: deciding event");
+        assert_eq!(attempt.handle.as_ref().unwrap().command_id, fx::ORIGINAL_ID);
+        assert!(attempt.record.is_none(), "WT1: no record decided the truth");
+        assert_eq!(
+            evidence.attempts[0].certainty, "unknown",
+            "WT1: never settled_success"
+        );
+        if GUARD_INSTALLED {
+            assert_eq!(attempt.readbacks.len(), 1);
+            assert_eq!(attempt.legacy.as_ref().unwrap().kind, LegacyKind::Failed);
+        } else {
+            assert_eq!(attempt.readbacks.len(), 2);
+            assert!(matches!(
+                attempt.readbacks[1],
+                ReadbackEvent::Record {
+                    state: CommandState::Succeeded,
+                    command_id_matches: true,
+                    ..
+                }
+            ));
+            assert_eq!(attempt.legacy.as_ref().unwrap().kind, LegacyKind::Ok);
+        }
+    }
+
+    #[tokio::test]
+    async fn later_incarnation_is_observed_without_replacing_the_reason() {
+        let (attempt, evidence, _) = core("WT2", G2, wb::WB2_GUARDED, wb::WB2_WITHDRAWN).await;
+        assert_eq!(attempt.certainty, Some(MISMATCH_TRUTH), "WT2: truth");
+        assert_eq!(attempt.truth_incarnation.as_deref(), Some(fx::INSTANCE));
+        let projected = &evidence.attempts[0];
+        assert_eq!(
+            projected.unknown_reason.as_deref(),
+            Some("readback_identity_mismatch")
+        );
+        if GUARD_INSTALLED {
+            assert_eq!(attempt.observed_instance, None);
+            assert_eq!(projected.observed_instance_id, None);
+            assert_eq!(projected.readback_count, 1);
+        } else {
+            assert_eq!(
+                attempt.observed_instance.as_deref(),
+                Some(fx::OTHER_INSTANCE)
+            );
+            assert_eq!(
+                projected.observed_instance_id.as_deref(),
+                Some(fx::OTHER_INSTANCE)
+            );
+            assert_eq!(projected.readback_count, 2);
+            assert_eq!(attempt.legacy.as_ref().unwrap().kind, LegacyKind::Restarted);
+        }
+    }
+
+    /// Drive one marks input through `run_reported` (on) and
+    /// `run_with_bounds` (off) against fresh peers.
+    async fn marks(
+        row: &str,
+        script: &'static [ScriptStep],
+        targets: &[&str],
+        guarded: Expected,
+        withdrawn: Expected,
+    ) -> ControlReport {
+        let expected = column(row, guarded, withdrawn);
+        let targets: Vec<String> = targets.iter().map(|id| id.to_string()).collect();
+        let peer = Peer::steps(script);
+        let off = guarded_call(run_with_bounds(
+            &peer.connection(),
+            Action::Mark,
+            &targets,
+            WB_BOUNDS,
+        ))
+        .await;
+        let off_captured = peer.finish().await;
+        check_envelope(row, &off, &off_captured, &expected);
+        let peer = Peer::steps(script);
+        let report = guarded_call(run_reported(
+            &peer.connection(),
+            Action::Mark,
+            &targets,
+            WB_BOUNDS,
+        ))
+        .await;
+        let on_captured = peer.finish().await;
+        check_envelope(row, &report.envelope, &on_captured, &expected);
+        report
+    }
+
+    fn statuses(report: &ControlReport) -> Vec<(String, String, Vec<usize>)> {
+        report
+            .evidence()
+            .targets
+            .into_iter()
+            .map(|target| (target.change_id, target.status, target.attempts))
+            .collect()
+    }
+
+    fn t(id: &str, status: &str, attempts: &[usize]) -> (String, String, Vec<usize>) {
+        (id.to_string(), status.to_string(), attempts.to_vec())
+    }
+
+    #[tokio::test]
+    async fn marks_recompute_after_foreign_stale_keeps_the_unknown_attempt() {
+        let report = marks(
+            "WT3",
+            G3,
+            &["alpha", "beta", "gamma"],
+            wb::WB3_GUARDED,
+            wb::WB3_WITHDRAWN,
+        )
+        .await;
+        let truths: Vec<Option<EffectCertainty>> = report
+            .ledger
+            .attempts()
+            .iter()
+            .map(|a| a.certainty)
+            .collect();
+        let ok = Some(EffectCertainty::SettledSuccess { no_op: false });
+        if GUARD_INSTALLED {
+            assert_eq!(truths, [ok, Some(MISMATCH_TRUTH)]);
+            assert_eq!(
+                statuses(&report),
+                [
+                    t("alpha", "settled", &[0]),
+                    t("beta", "unknown", &[1]),
+                    t("gamma", "not_attempted", &[])
+                ]
+            );
+        } else {
+            assert_eq!(truths, [ok, Some(MISMATCH_TRUTH), ok, ok]);
+            assert_eq!(
+                statuses(&report),
+                [
+                    t("alpha", "settled", &[0]),
+                    t("beta", "unknown", &[1, 2]),
+                    t("gamma", "settled", &[3])
+                ]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn marks_zero_post_states_are_distinct_under_both_columns() {
+        let report = marks(
+            "WT4",
+            wb::g4(),
+            &["alpha", "beta", "gamma", "delta"],
+            wb::WB4_GUARDED,
+            wb::WB4_WITHDRAWN,
+        )
+        .await;
+        let evidence = report.evidence();
+        assert_eq!(
+            evidence.attempts[0].unknown_reason.as_deref(),
+            Some("readback_identity_mismatch")
+        );
+        if GUARD_INSTALLED {
+            assert_eq!(evidence.attempts.len(), 1);
+            assert_eq!(
+                statuses(&report),
+                [
+                    t("alpha", "no_post_needed", &[]),
+                    t("beta", "unknown", &[0]),
+                    t("gamma", "not_attempted", &[]),
+                    t("delta", "not_attempted", &[])
+                ]
+            );
+        } else {
+            assert_eq!(evidence.attempts.len(), 2);
+            assert_eq!(evidence.attempts[1].post, "no_usable_answer");
+            assert_eq!(evidence.attempts[1].command_id, None);
+            assert_eq!(
+                statuses(&report),
+                [
+                    t("alpha", "no_post_needed", &[]),
+                    t("beta", "unknown", &[0]),
+                    t("gamma", "unknown", &[1]),
+                    t("delta", "not_attempted", &[])
+                ]
+            );
+        }
+    }
+
+    /// The number of requests captured up to and including the deciding
+    /// event of the first unknown attempt.
+    fn stop_after_unknown(report: &ControlReport, captured: &[Captured]) -> usize {
+        let unknown = report
+            .ledger
+            .attempts()
+            .iter()
+            .find(|a| matches!(a.certainty, Some(EffectCertainty::Unknown(_))))
+            .expect("an unknown attempt");
+        let key = &unknown.idempotency_key;
+        let post_at = captured
+            .iter()
+            .position(|r| r.method == "POST" && r.body.contains(key.as_str()))
+            .expect("the unknown attempt's POST");
+        post_at + 1 + unknown.truth_event.unwrap_or(0)
+    }
+
+    #[tokio::test]
+    async fn typed_core_never_controls() {
+        // Callers: FG13 (lifecycle), FG16 (marks), G3, G4. The guarded stop
+        // is the WB/BC literal: nothing after the deciding event. Withdrawn:
+        // the capture continues past it.
+        /// Input name, steps, action, targets, guarded and withdrawn lengths.
+        type Input<'a> = (
+            &'a str,
+            &'static [ScriptStep],
+            Action,
+            &'a [&'a str],
+            usize,
+            usize,
+        );
+        let inputs: [Input<'_>; 4] = [
+            ("FG13", fx::FG13[0], Action::Start, &[], 7, 13),
+            (
+                "FG16",
+                fx::FG16[0],
+                Action::Mark,
+                &["alpha", "beta", "gamma"],
+                8,
+                9,
+            ),
+            ("G3", G3, Action::Mark, &["alpha", "beta", "gamma"], 8, 15),
+            (
+                "G4",
+                wb::g4(),
+                Action::Mark,
+                &["alpha", "beta", "gamma", "delta"],
+                7,
+                8,
+            ),
+        ];
+        for (name, script, action, targets, guarded_len, withdrawn_len) in inputs {
+            let targets: Vec<String> = targets.iter().map(|id| id.to_string()).collect();
+            let peer = Peer::steps(script);
+            let report = guarded_call(run_reported(
+                &peer.connection(),
+                action,
+                &targets,
+                WB_BOUNDS,
+            ))
+            .await;
+            let captured = peer.finish().await;
+            let stop = stop_after_unknown(&report, &captured);
+            let expected = column(name, guarded_len, withdrawn_len);
+            assert_eq!(captured.len(), expected, "WT5 {name}: captured length");
+            if GUARD_INSTALLED {
+                assert_eq!(
+                    captured.len(),
+                    stop,
+                    "WT5 {name}: nothing after the deciding event"
+                );
+            } else {
+                assert!(
+                    captured.len() > stop,
+                    "WT5 {name}: the legacy code continued"
+                );
+            }
+        }
+        // Core inputs: FG01, G1, G2 through the submit helper.
+        for (name, script) in [("FG01", fx::FG01[0]), ("G1", G1), ("G2", G2)] {
+            let peer = Peer::steps(script);
+            let mut audit = Vec::new();
+            let mut ledger = SubmitLedger::default();
+            let _ = guarded_call(submit_recorded(
+                &peer.connection(),
+                CommandSpec::Start,
+                "start",
+                None,
+                1,
+                fx::INSTANCE,
+                WB_BOUNDS.ordinary,
+                &mut audit,
+                &mut ledger,
+            ))
+            .await;
+            let captured = peer.finish().await;
+            assert_eq!(
+                ledger.attempts()[0].certainty,
+                Some(MISMATCH_TRUTH),
+                "WT5 {name}"
+            );
+            assert_eq!(
+                captured.len(),
+                column(name, 2, 3),
+                "WT5 {name}: captured length"
+            );
+        }
+        // A constructed report: four zero-POST targets are four entries, and
+        // a re-observation failure after an admitted stale keeps the attempt.
+        let mut ledger = SubmitLedger::default();
+        {
+            let mut observer =
+                ledger.begin("set_execution_mark", Some("sent"), "k0", 1, fx::INSTANCE);
+            observer.on_event(ObservedEvent::PostNotSent(NotSentReason::NotListening));
+        }
+        {
+            let mut observer =
+                ledger.begin("set_execution_mark", Some("stale"), "k1", 1, fx::INSTANCE);
+            observer.on_post_answer(409);
+            observer.on_record(&CommandRecord {
+                command_id: "c-stale".to_string(),
+                instance_id: fx::INSTANCE.to_string(),
+                command_type: "set_execution_mark".to_string(),
+                state: CommandState::Failed,
+                expected_revision: 1,
+                result_revision: None,
+                correlation_id: "c".to_string(),
+                idempotency_key: "k".to_string(),
+                created_at: String::new(),
+                completed_at: None,
+                detail: None,
+                error_code: Some(ErrorCode::StaleRevision),
+                result: None,
+            });
+        }
+        let mut progress = MarkProgress::default();
+        progress.record_requested(
+            &["sent", "satisfied", "refused", "never", "stale"].map(str::to_string),
+        );
+        progress.record_no_post_needed("satisfied", 1);
+        progress.record_classification_refused("refused");
+        let evidence = crate::client::certainty::project(
+            Operation::ControlMark,
+            &ledger,
+            Some(&progress),
+            Some(fx::INSTANCE),
+        );
+        let got: Vec<(String, String, Vec<usize>)> = evidence
+            .targets
+            .into_iter()
+            .map(|t| (t.change_id, t.status, t.attempts))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                t("sent", "not_settled", &[0]),
+                t("satisfied", "no_post_needed", &[]),
+                t("refused", "not_settled", &[]),
+                t("never", "not_attempted", &[]),
+                t("stale", "not_settled", &[1]),
+            ],
+            "WT5: zero-POST states are distinct and the stale attempt stays listed"
+        );
+    }
+}
