@@ -1483,6 +1483,15 @@ pub struct ClientMarkArgs {
     /// Emit one versioned JSON envelope on stdout
     #[arg(long)]
     pub json: bool,
+
+    /// Add `command_evidence` version 1 to the JSON result (requires --json)
+    ///
+    /// Opt-in: every submission attempt of this invocation with its
+    /// owner-issued command ID and what is known about its effect. The default
+    /// keys, stderr, and the exit status are unchanged; an `unknown` effect
+    /// never authorizes resubmission.
+    #[arg(long, requires = "json")]
+    pub command_evidence: bool,
 }
 
 /// Arguments for `cflx client force-stop-change`.
@@ -1499,6 +1508,15 @@ pub struct ClientForceStopChangeArgs {
     /// Emit one versioned JSON envelope on stdout
     #[arg(long)]
     pub json: bool,
+
+    /// Add `command_evidence` version 1 to the JSON result (requires --json)
+    ///
+    /// Opt-in: every submission attempt of this invocation with its
+    /// owner-issued command ID and what is known about its effect. The default
+    /// keys, stderr, and the exit status are unchanged; an `unknown` effect
+    /// never authorizes resubmission.
+    #[arg(long, requires = "json")]
+    pub command_evidence: bool,
 }
 
 /// Arguments for `cflx client refresh-proposal`.
@@ -1536,6 +1554,15 @@ pub struct ClientRefreshProposalArgs {
     /// Emit one versioned JSON envelope on stdout
     #[arg(long)]
     pub json: bool,
+
+    /// Add `command_evidence` version 1 to the JSON result (requires --json)
+    ///
+    /// Opt-in: every submission attempt of this invocation with its
+    /// owner-issued command ID and what is known about its effect. The default
+    /// keys, stderr, and the exit status are unchanged; an `unknown` effect
+    /// never authorizes resubmission.
+    #[arg(long, requires = "json", conflicts_with = "dry_run")]
+    pub command_evidence: bool,
 }
 
 /// Parse a full-length 40-hex commit ID.
@@ -1567,6 +1594,15 @@ pub struct ClientLifecycleArgs {
     /// Emit one versioned JSON envelope on stdout
     #[arg(long)]
     pub json: bool,
+
+    /// Add `command_evidence` version 1 to the JSON result (requires --json)
+    ///
+    /// Opt-in: every submission attempt of this invocation with its
+    /// owner-issued command ID and what is known about its effect. The default
+    /// keys, stderr, and the exit status are unchanged; an `unknown` effect
+    /// never authorizes resubmission.
+    #[arg(long, requires = "json")]
+    pub command_evidence: bool,
 }
 
 /// Arguments for `cflx client wait`.

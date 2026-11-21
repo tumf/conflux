@@ -47,6 +47,8 @@
 //! disappearance, owner restart, rejection, process failure, and timeout as
 //! distinct unsuccessful outcomes rather than as completion.
 
+#[cfg(feature = "web-monitoring")]
+pub(crate) mod certainty;
 pub mod envelope;
 
 use std::ffi::OsString;
@@ -278,6 +280,36 @@ impl OutputMode {
             Self::Human
         }
     }
+}
+
+/// Write the one opted-in result and return the process exit status.
+///
+/// The same stream discipline as [`emit`]: one JSON object and one newline on
+/// stdout, the same stderr line, and the exit status of the unchanged
+/// envelope. Evidence never changes either.
+pub fn emit_evidenced(envelope: &ResultEnvelope, evidence: &envelope::CommandEvidence) -> i32 {
+    use std::io::Write;
+
+    let line = envelope::EvidencedEnvelope {
+        envelope,
+        command_evidence: evidence,
+    }
+    .to_json_line();
+    let mut stdout = std::io::stdout();
+    if writeln!(stdout, "{line}")
+        .and_then(|()| stdout.flush())
+        .is_err()
+    {
+        return Outcome::TransportError.exit_code();
+    }
+    if !envelope.ok {
+        if let Some(message) = &envelope.message {
+            eprintln!("cflx client: {}: {message}", envelope.outcome.as_str());
+        } else {
+            eprintln!("cflx client: {}", envelope.outcome.as_str());
+        }
+    }
+    envelope.exit_code()
 }
 
 /// Write the one result and return the process exit status.
@@ -569,12 +601,35 @@ pub async fn run(args: ClientArgs) -> i32 {
         ClientCommands::Mcp(_) => unreachable!("the MCP session is served before this point"),
     };
 
-    let envelope = execute(args, operation).await;
+    let (envelope, evidence) = execute(args, operation).await;
     let envelope = match change_id {
         Some(change_id) if envelope.change_id.is_none() => envelope.with_change(change_id),
         _ => envelope,
     };
-    emit(&envelope, mode)
+    match evidence {
+        Some(evidence) => emit_evidenced(&envelope, &evidence),
+        None => emit(&envelope, mode),
+    }
+}
+
+/// Whether this invocation opted into `command_evidence`.
+///
+/// Clap already refused the flag without `--json` and with `--dry-run`, so a
+/// set flag here always means a JSON control operation.
+#[cfg(feature = "web-monitoring")]
+fn wants_evidence(command: &ClientCommands) -> bool {
+    match command {
+        ClientCommands::Mark(args) | ClientCommands::Unmark(args) => args.command_evidence,
+        ClientCommands::Start(args)
+        | ClientCommands::Stop(args)
+        | ClientCommands::ForceStop(args) => args.command_evidence,
+        ClientCommands::ForceStopChange(args) => args.command_evidence,
+        ClientCommands::RefreshProposal(args) => args.command_evidence,
+        ClientCommands::Status(_)
+        | ClientCommands::Wait(_)
+        | ClientCommands::Subscribe(_)
+        | ClientCommands::Mcp(_) => false,
+    }
 }
 
 /// The feature-disabled refusal.
@@ -584,10 +639,16 @@ pub async fn run(args: ClientArgs) -> i32 {
 /// useful to attempt, and attempting anyway would leave state behind for an
 /// operation that was never going to work.
 #[cfg(not(feature = "web-monitoring"))]
-async fn execute(_args: ClientArgs, operation: Operation) -> ResultEnvelope {
-    ResultEnvelope::new(operation, Outcome::FeatureUnavailable).with_message(
-        "this build has no local /api/v2 support, so it cannot reach an existing owner. \
-         Rebuild with `--features web-monitoring`",
+async fn execute(
+    _args: ClientArgs,
+    operation: Operation,
+) -> (ResultEnvelope, Option<envelope::CommandEvidence>) {
+    (
+        ResultEnvelope::new(operation, Outcome::FeatureUnavailable).with_message(
+            "this build has no local /api/v2 support, so it cannot reach an existing owner. \
+             Rebuild with `--features web-monitoring`",
+        ),
+        None,
     )
 }
 
@@ -623,8 +684,105 @@ async fn serve_mcp(_args: ClientArgs) -> i32 {
     Outcome::FeatureUnavailable.exit_code()
 }
 
+/// Run the operation, with its `command_evidence` when the caller opted in
+/// and the operation ran.
+///
+/// Route-selection and connection-resolution refusals happen before the
+/// operation and keep the base result without evidence: no report is
+/// synthesized for an operation that never started.
 #[cfg(feature = "web-monitoring")]
-async fn execute(args: ClientArgs, operation: Operation) -> ResultEnvelope {
+async fn execute(
+    args: ClientArgs,
+    operation: Operation,
+) -> (ResultEnvelope, Option<envelope::CommandEvidence>) {
+    if !wants_evidence(&args.command) {
+        return (execute_base(args, operation).await, None);
+    }
+    let selector = match RouteSelector::from_inputs(
+        args.project_dir.as_deref(),
+        args.unix_socket.as_deref(),
+    ) {
+        Ok(selector) => selector,
+        Err(error) => {
+            return (
+                ResultEnvelope::new(operation, Outcome::UsageError).with_message(error.message),
+                None,
+            )
+        }
+    };
+    let connection =
+        match session::Connection::resolve_route(&selector, args.auth_token_env.as_deref()) {
+            Ok(connection) => connection,
+            Err(refusal) => return (refusal.into_envelope(operation), None),
+        };
+    let bounds = control::SettlementBounds::PRODUCTION;
+    let report = match args.command {
+        ClientCommands::Mark(mark) => {
+            control::run_reported(&connection, control::Action::Mark, &mark.change_ids, bounds)
+                .await
+        }
+        ClientCommands::Unmark(unmark) => {
+            control::run_reported(
+                &connection,
+                control::Action::Unmark,
+                &unmark.change_ids,
+                bounds,
+            )
+            .await
+        }
+        ClientCommands::Start(_) => {
+            control::run_reported(&connection, control::Action::Start, &[], bounds).await
+        }
+        ClientCommands::Stop(_) => {
+            control::run_reported(&connection, control::Action::Stop, &[], bounds).await
+        }
+        ClientCommands::ForceStop(_) => {
+            control::run_reported(&connection, control::Action::ForceStop, &[], bounds).await
+        }
+        ClientCommands::ForceStopChange(force) => {
+            control::run_reported(
+                &connection,
+                control::Action::ForceStopChange,
+                std::slice::from_ref(&force.change_id),
+                bounds,
+            )
+            .await
+        }
+        ClientCommands::RefreshProposal(refresh) => {
+            let (Some(expected_source), Some(expected_head)) =
+                (refresh.expected_source, refresh.expected_head)
+            else {
+                return (
+                    ResultEnvelope::new(operation, Outcome::UsageError).with_message(
+                        "refresh-proposal takes exactly one of --dry-run or both \
+                         --expected-source and --expected-head",
+                    ),
+                    None,
+                );
+            };
+            refresh::run_reported(
+                &connection,
+                &refresh.change_id,
+                &refresh.source_ref,
+                refresh::Form::Apply {
+                    expected_source,
+                    expected_head,
+                },
+                bounds,
+            )
+            .await
+        }
+        ClientCommands::Status(_)
+        | ClientCommands::Wait(_)
+        | ClientCommands::Subscribe(_)
+        | ClientCommands::Mcp(_) => unreachable!("only control operations accept the opt-in"),
+    };
+    let evidence = report.evidence();
+    (report.envelope, Some(evidence))
+}
+
+#[cfg(feature = "web-monitoring")]
+async fn execute_base(args: ClientArgs, operation: Operation) -> ResultEnvelope {
     // One selector, built once, before anything is contacted. Clap enforces the
     // mutual exclusion at parse time, so reaching here with both is impossible;
     // the refusal below covers the remaining shape rules.

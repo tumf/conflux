@@ -37,6 +37,10 @@
 //! exact list of records created, and no claim of rollback. Undoing a settled
 //! mark would itself be a mark mutation racing whoever set it.
 
+use crate::client::certainty::{
+    LegacyBasis, LegacyKind, MarkProgress, NotSentReason, ObservedEvent, SubmitLedger,
+    TransportKind,
+};
 use crate::client::envelope::{Operation, Outcome, ResultEnvelope};
 use crate::client::session::{describe_api_error, observe, Connection, Observation};
 use crate::client::transport::TransportError;
@@ -259,17 +263,94 @@ pub(crate) async fn run_with_bounds(
     change_ids: &[String],
     bounds: SettlementBounds,
 ) -> ResultEnvelope {
+    run_reported(connection, action, change_ids, bounds)
+        .await
+        .envelope
+}
+
+/// What one control invocation returned, and what it recorded beside it.
+///
+/// The envelope is the unchanged result, built by the unchanged code. The
+/// ledger and the mark facts are records only: nothing in the control flow
+/// reads them, and their one consumer is the opt-in `command_evidence`
+/// projection, taken after the envelope is final.
+#[derive(Debug)]
+pub(crate) struct ControlReport {
+    pub envelope: ResultEnvelope,
+    pub ledger: SubmitLedger,
+    pub marks: Option<MarkProgress>,
+    pub expected_instance_id: Option<String>,
+}
+
+impl ControlReport {
+    /// The `command_evidence` projection of this report.
+    pub(crate) fn evidence(&self) -> crate::client::envelope::CommandEvidence {
+        crate::client::certainty::project(
+            self.envelope.operation,
+            &self.ledger,
+            self.marks.as_ref(),
+            self.expected_instance_id.as_deref(),
+        )
+    }
+}
+
+/// The invocation-scoped records a caller fills while it runs.
+#[derive(Debug, Default)]
+pub(crate) struct ReportFacts {
+    pub ledger: SubmitLedger,
+    pub marks: Option<MarkProgress>,
+    pub expected_instance_id: Option<String>,
+}
+
+impl ReportFacts {
+    /// The incarnation of the first successful observation; records only.
+    pub(crate) fn record_observed_instance(&mut self, instance_id: &str) {
+        if self.expected_instance_id.is_none() {
+            self.expected_instance_id = Some(instance_id.to_string());
+        }
+    }
+
+    pub(crate) fn into_report(self, envelope: ResultEnvelope) -> ControlReport {
+        ControlReport {
+            envelope,
+            ledger: self.ledger,
+            marks: self.marks,
+            expected_instance_id: self.expected_instance_id,
+        }
+    }
+}
+
+/// [`run_with_bounds`], returning the envelope together with what the
+/// invocation recorded. The envelope is identical to [`run`]'s.
+pub(crate) async fn run_reported(
+    connection: &Connection,
+    action: Action,
+    change_ids: &[String],
+    bounds: SettlementBounds,
+) -> ControlReport {
+    let mut facts = ReportFacts::default();
+    let envelope = run_recording(connection, action, change_ids, bounds, &mut facts).await;
+    facts.into_report(envelope)
+}
+
+async fn run_recording(
+    connection: &Connection,
+    action: Action,
+    change_ids: &[String],
+    bounds: SettlementBounds,
+    facts: &mut ReportFacts,
+) -> ResultEnvelope {
     let operation = action.operation();
     if let Err(message) = validate_request(action, change_ids) {
         return ResultEnvelope::new(operation, Outcome::UsageError).with_message(message);
     }
     if action.is_mark() {
-        return marks(connection, action, change_ids, bounds).await;
+        return marks(connection, action, change_ids, bounds, facts).await;
     }
     if action.is_single_target_lifecycle() {
-        return single_target_lifecycle(connection, action, &change_ids[0], bounds).await;
+        return single_target_lifecycle(connection, action, &change_ids[0], bounds, facts).await;
     }
-    lifecycle(connection, action, bounds).await
+    lifecycle(connection, action, bounds, facts).await
 }
 
 // ============================================================================
@@ -289,6 +370,7 @@ async fn single_target_lifecycle(
     action: Action,
     change_id: &str,
     bounds: SettlementBounds,
+    facts: &mut ReportFacts,
 ) -> ResultEnvelope {
     let operation = action.operation();
     let mut first_instance: Option<String> = None;
@@ -299,6 +381,7 @@ async fn single_target_lifecycle(
             Err(error) if error.is_transient() && attempt + 1 < MAX_REVISION_ATTEMPTS => continue,
             Err(error) => return error.into_envelope(operation),
         };
+        facts.record_observed_instance(&observation.instance_id);
         match &first_instance {
             None => first_instance = Some(observation.instance_id.clone()),
             Some(expected) if *expected != observation.instance_id => {
@@ -339,7 +422,7 @@ async fn single_target_lifecycle(
         }
 
         let mut audit = Vec::new();
-        match submit_and_settle_within(
+        match submit_recorded(
             connection,
             CommandSpec::ForceStopChange {
                 change_id: change_id.to_string(),
@@ -348,8 +431,9 @@ async fn single_target_lifecycle(
             Some(change_id),
             observation.state_revision,
             &observation.instance_id,
-            &mut audit,
             bounds.ordinary,
+            &mut audit,
+            &mut facts.ledger,
         )
         .await
         {
@@ -400,6 +484,7 @@ async fn lifecycle(
     connection: &Connection,
     action: Action,
     bounds: SettlementBounds,
+    facts: &mut ReportFacts,
 ) -> ResultEnvelope {
     let operation = action.operation();
     let command = action
@@ -413,6 +498,7 @@ async fn lifecycle(
             Err(error) if error.is_transient() && attempt + 1 < MAX_REVISION_ATTEMPTS => continue,
             Err(error) => return error.into_envelope(operation),
         };
+        facts.record_observed_instance(&observation.instance_id);
         match &first_instance {
             None => first_instance = Some(observation.instance_id.clone()),
             Some(expected) if *expected != observation.instance_id => {
@@ -426,15 +512,16 @@ async fn lifecycle(
         }
 
         let mut audit = Vec::new();
-        match submit_and_settle_within(
+        match submit_recorded(
             connection,
             command.clone(),
             action.as_str(),
             None,
             observation.state_revision,
             &observation.instance_id,
-            &mut audit,
             bounds.ordinary,
+            &mut audit,
+            &mut facts.ledger,
         )
         .await
         {
@@ -565,6 +652,7 @@ async fn marks(
     action: Action,
     change_ids: &[String],
     bounds: SettlementBounds,
+    facts: &mut ReportFacts,
 ) -> ResultEnvelope {
     let operation = action.operation();
     let desired = action
@@ -577,6 +665,8 @@ async fn marks(
     let mut settled: Vec<TargetResult> = Vec::new();
     let mut audit: Vec<serde_json::Value> = Vec::new();
     let mut first_instance: Option<String> = None;
+    let progress = facts.marks.get_or_insert_with(MarkProgress::default);
+    progress.record_requested(change_ids);
 
     for attempt in 0..MAX_REVISION_ATTEMPTS {
         let observation = match observe(connection, None).await {
@@ -587,6 +677,7 @@ async fn marks(
                 return partial(operation, first_instance, &settled, &audit, error.message())
             }
         };
+        facts.record_observed_instance(&observation.instance_id);
         match &first_instance {
             None => first_instance = Some(observation.instance_id.clone()),
             Some(expected) if *expected != observation.instance_id => {
@@ -613,6 +704,7 @@ async fn marks(
                 // A request-level refusal after earlier targets settled is still
                 // partial intent: the settled marks are real.
                 Err(refusal) if settled.is_empty() => {
+                    record_refused(facts, &refusal.change_id);
                     return ResultEnvelope::new(operation, refusal.outcome)
                         .with_instance(instance)
                         .with_change(refusal.change_id.clone())
@@ -621,16 +713,17 @@ async fn marks(
                             "action": action.as_str(),
                             "commands_submitted": Vec::<serde_json::Value>::new(),
                             "targets": Vec::<serde_json::Value>::new(),
-                        }))
+                        }));
                 }
                 Err(refusal) => {
+                    record_refused(facts, &refusal.change_id);
                     return partial(
                         operation,
                         first_instance,
                         &settled,
                         &audit,
                         &refusal.message,
-                    )
+                    );
                 }
             }
         }
@@ -639,6 +732,7 @@ async fn marks(
         let mut stale = false;
         for (change_id, plan) in plans {
             if plan == Plan::Satisfied {
+                record_no_post_needed(facts, change_id);
                 settled.push(TargetResult {
                     change_id: change_id.clone(),
                     changed: false,
@@ -646,7 +740,7 @@ async fn marks(
                 });
                 continue;
             }
-            match submit_and_settle_within(
+            match submit_recorded(
                 connection,
                 CommandSpec::SetExecutionMark {
                     change_id: change_id.clone(),
@@ -656,8 +750,9 @@ async fn marks(
                 Some(change_id),
                 revision,
                 &observation.instance_id,
-                &mut audit,
                 bounds.ordinary,
+                &mut audit,
+                &mut facts.ledger,
             )
             .await
             {
@@ -740,6 +835,21 @@ async fn marks(
              {MAX_REVISION_ATTEMPTS} bounded recomputations were exhausted"
         ),
     )
+}
+
+/// Record a target the client's own classification refused; records only.
+fn record_refused(facts: &mut ReportFacts, change_id: &str) {
+    if let Some(progress) = facts.marks.as_mut() {
+        progress.record_classification_refused(change_id);
+    }
+}
+
+/// Record a target found already in the requested state; records only.
+fn record_no_post_needed(facts: &mut ReportFacts, change_id: &str) {
+    let attempts_so_far = facts.ledger.len();
+    if let Some(progress) = facts.marks.as_mut() {
+        progress.record_no_post_needed(change_id, attempts_so_far);
+    }
 }
 
 /// The successful multi-target result.
@@ -944,6 +1054,10 @@ impl From<TransportError> for SubmitFailure {
 /// The bound comes from the caller's [`SettlementBounds`]. A proposal refresh
 /// runs repository hooks inside its one commit, and a hook can legitimately
 /// take longer than an ordinary command; it is still bounded.
+///
+/// Kept for the accepted characterization rows, which call it directly; it
+/// records into a ledger of its own that nobody reads.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn submit_and_settle_within(
     connection: &Connection,
@@ -955,22 +1069,126 @@ pub(crate) async fn submit_and_settle_within(
     audit: &mut Vec<serde_json::Value>,
     settlement_timeout: std::time::Duration,
 ) -> Result<CommandRecord, SubmitFailure> {
+    // Discarded: this entry point has no invocation.
+    let mut ledger = SubmitLedger::default();
+    submit_recorded(
+        connection,
+        command,
+        name,
+        change_id,
+        expected_revision,
+        expected_instance,
+        settlement_timeout,
+        audit,
+        &mut ledger,
+    )
+    .await
+}
+
+/// One POST, then settlement, recorded as exactly one attempt in `ledger`.
+///
+/// Pushes the existing audit entry at the same moment as before, appends one
+/// attempt even when nothing is sent, and returns the value the unchanged
+/// control code produced. The result is not computed from the ledger; the
+/// ledger only records it, once, after the fallible body returned.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn submit_recorded(
+    connection: &Connection,
+    command: CommandSpec,
+    name: &str,
+    change_id: Option<&str>,
+    expected_revision: u64,
+    expected_instance: &str,
+    settlement_timeout: std::time::Duration,
+    audit: &mut Vec<serde_json::Value>,
+    ledger: &mut SubmitLedger,
+) -> Result<CommandRecord, SubmitFailure> {
     let request = CommandRequest {
         command,
         expected_revision,
         idempotency_key: format!("cflx-client-{}", new_hex_id()),
         correlation_id: Some(format!("cflx-client-{}", &new_hex_id()[..16])),
     };
+    let mut observer = ledger.begin(
+        name,
+        change_id,
+        &request.idempotency_key,
+        expected_revision,
+        expected_instance,
+    );
+    let result = submit_observed(
+        connection,
+        request,
+        name,
+        change_id,
+        expected_instance,
+        settlement_timeout,
+        audit,
+        &mut observer,
+    )
+    .await;
+    observer.on_end(legacy_basis_of(&result));
+    result
+}
+
+/// A recording of the value the control code returned. Reads no typed truth.
+fn legacy_basis_of(result: &Result<CommandRecord, SubmitFailure>) -> LegacyBasis {
+    let kind = match result {
+        Ok(_) => LegacyKind::Ok,
+        Err(SubmitFailure::Stale { .. }) => LegacyKind::Stale,
+        Err(SubmitFailure::ExecutorUnbound(_)) => LegacyKind::ExecutorUnbound,
+        Err(SubmitFailure::Ineligible(_)) => LegacyKind::Ineligible,
+        Err(SubmitFailure::Failed(_)) => LegacyKind::Failed,
+        Err(SubmitFailure::Restarted(_)) => LegacyKind::Restarted,
+        Err(SubmitFailure::Unauthenticated(_)) => LegacyKind::Unauthenticated,
+        Err(SubmitFailure::Transport(_)) => LegacyKind::Transport,
+        Err(SubmitFailure::Refused(_)) => LegacyKind::Refused,
+    };
+    LegacyBasis {
+        kind,
+        message: match result {
+            Ok(_) => String::new(),
+            Err(failure) => failure.message(),
+        },
+    }
+}
+
+/// The POST-stage observation fact of a transport failure.
+fn post_transport_event(error: &TransportError) -> ObservedEvent {
+    match error {
+        TransportError::NotListening { .. } => {
+            ObservedEvent::PostNotSent(NotSentReason::NotListening)
+        }
+        other => ObservedEvent::PostNoUsableAnswer(TransportKind::of(other)),
+    }
+}
+
+/// The base POST handling, with observer calls at its existing sites.
+#[allow(clippy::too_many_arguments)]
+async fn submit_observed(
+    connection: &Connection,
+    request: CommandRequest,
+    name: &str,
+    change_id: Option<&str>,
+    expected_instance: &str,
+    settlement_timeout: std::time::Duration,
+    audit: &mut Vec<serde_json::Value>,
+    observer: &mut crate::client::certainty::AttemptObserver<'_>,
+) -> Result<CommandRecord, SubmitFailure> {
     let body = serde_json::to_string(&request).map_err(|error| {
+        observer.on_event(ObservedEvent::PostNotSent(NotSentReason::NotEncodable));
         SubmitFailure::Failed(format!("command envelope is not encodable: {error}"))
     })?;
 
     let response = connection
         .client()
         .post_json("/api/v2/commands", &body)
-        .await?;
+        .await
+        .inspect_err(|error| observer.on_event(post_transport_event(error)))?;
+    observer.on_post_answer(response.status);
 
     if matches!(response.status, 401 | 403) {
+        observer.on_event(ObservedEvent::PostAuthRefusal(response.status));
         return Err(SubmitFailure::Unauthenticated(describe_api_error(
             &response.body,
             "the owner refused the presented credentials",
@@ -996,15 +1214,27 @@ pub(crate) async fn submit_and_settle_within(
             object.insert("change_id".to_string(), serde_json::json!(change_id));
         }
         audit.push(entry);
-        return settle(connection, record, expected_instance, settlement_timeout).await;
+        return settle(
+            connection,
+            record,
+            expected_instance,
+            settlement_timeout,
+            observer,
+        )
+        .await;
     }
 
     let error: crate::web::remote_control_api::dto::ApiError = response.json().map_err(|_| {
+        observer.on_event(ObservedEvent::PostUntyped(response.status));
         SubmitFailure::Failed(describe_api_error(
             &response.body,
             "the owner refused the command without a typed error",
         ))
     })?;
+    observer.on_event(ObservedEvent::PostTypedError {
+        code: error.error_code,
+        current_revision: error.current_revision,
+    });
     Err(match error.error_code {
         ErrorCode::StaleRevision => SubmitFailure::Stale {
             current: error.current_revision,
@@ -1047,12 +1277,14 @@ async fn settle(
     record: CommandRecord,
     expected_instance: &str,
     settlement_timeout: std::time::Duration,
+    observer: &mut crate::client::certainty::AttemptObserver<'_>,
 ) -> Result<CommandRecord, SubmitFailure> {
     let mut record = record;
     // The owner-issued ID of the POST record, captured once and never replaced.
     let original_id = record.command_id.clone();
     let deadline = tokio::time::Instant::now() + settlement_timeout;
     loop {
+        observer.on_record(&record);
         if record.instance_id != expected_instance {
             // The observed incarnation travels with the refusal: a caller told
             // only "somebody else answered" cannot report which owner it is now
@@ -1087,6 +1319,7 @@ async fn settle(
             CommandState::Running => {}
         }
         if tokio::time::Instant::now() >= deadline {
+            observer.on_event(ObservedEvent::RunningAtDeadline);
             return Err(SubmitFailure::Failed(format!(
                 "command '{}' was still running after {settlement_timeout:?}; its effect is \
                  unknown and no second command was submitted",
@@ -1095,14 +1328,18 @@ async fn settle(
         }
         tokio::time::sleep(SETTLEMENT_POLL).await;
         let path = format!("/api/v2/commands/{}", record.command_id);
-        let response = connection.client().get(&path).await?;
+        let response = connection.client().get(&path).await.inspect_err(|error| {
+            observer.on_event(ObservedEvent::ReadbackTransport(TransportKind::of(error)))
+        })?;
         if response.status != 200 {
+            observer.on_event(ObservedEvent::ReadbackStatus(response.status));
             return Err(SubmitFailure::Failed(describe_api_error(
                 &response.body,
                 "the command record could not be read back",
             )));
         }
         record = response.json().map_err(|error| {
+            observer.on_event(ObservedEvent::ReadbackMalformed);
             SubmitFailure::Failed(format!("the command record was not usable: {error}"))
         })?;
     }

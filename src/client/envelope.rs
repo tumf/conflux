@@ -385,6 +385,88 @@ pub const ALL_OUTCOMES: [Outcome; 35] = [
     Outcome::RefreshRefused,
 ];
 
+/// The one `collection_scope` value of `command_evidence` version 1: this
+/// invocation's submission attempts, up to the point the result was built.
+pub const COLLECTION_SCOPE: &str = "this_invocation_before_final_emit";
+
+/// `command_evidence` version 1: what one invocation submitted and what is
+/// known about each submission's effect.
+///
+/// Emitted only when a caller opts in (`--command-evidence`, or the MCP
+/// startup flag), as the last top-level key of the result. Every key is always
+/// present; `null` is a value, never an absent key. It publishes no
+/// idempotency key, no owner free text, no credential, no path, and nothing
+/// that suggests what a later invocation may do.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommandEvidence {
+    /// Always `1`; independent of the envelope's `schema_version`.
+    pub version: u32,
+    /// Always [`COLLECTION_SCOPE`].
+    pub collection_scope: String,
+    /// The incarnation pinned at the first successful observation.
+    pub expected_instance_id: Option<String>,
+    /// One entry per submission attempt, in order.
+    pub attempts: Vec<EvidenceAttempt>,
+    /// One entry per requested mark target, in request order; `[]` otherwise.
+    pub targets: Vec<EvidenceTarget>,
+}
+
+/// One submission attempt of `command_evidence`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EvidenceAttempt {
+    pub seq: usize,
+    pub command: String,
+    pub change_id: Option<String>,
+    /// `not_sent` · `no_usable_answer` · `answered`.
+    pub post: String,
+    pub post_status: Option<u16>,
+    /// `none` · `auth_refusal` · `typed_refusal` · `typed_unmapped` ·
+    /// `untyped_answer` · `record`.
+    pub admission: String,
+    pub code: Option<String>,
+    /// The POST record's ID; never a readback's.
+    pub command_id: Option<String>,
+    pub issued_by: Option<String>,
+    /// `not_submitted` · `refused_before_admission` · `settled_success` ·
+    /// `settled_no_op` · `settled_failure` · `unknown`.
+    pub certainty: String,
+    pub unknown_reason: Option<String>,
+    pub readback_count: usize,
+    pub readback_status: Option<u16>,
+    pub observed_instance_id: Option<String>,
+}
+
+/// One requested mark target of `command_evidence`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EvidenceTarget {
+    pub change_id: String,
+    /// `unknown` · `settled` · `no_post_needed` · `not_settled` ·
+    /// `not_attempted`.
+    pub status: String,
+    pub attempts: Vec<usize>,
+}
+
+/// The opted-in result: the unchanged envelope keys, then `command_evidence`.
+///
+/// A separate serialization type so the default bytes stay a property of
+/// unchanged code: without the opt-in this is never constructed.
+#[derive(Debug, Serialize)]
+pub struct EvidencedEnvelope<'a> {
+    #[serde(flatten)]
+    pub envelope: &'a ResultEnvelope,
+    pub command_evidence: &'a CommandEvidence,
+}
+
+impl EvidencedEnvelope<'_> {
+    /// Exactly one object, as [`ResultEnvelope::to_json_line`].
+    pub fn to_json_line(&self) -> String {
+        serde_json::to_string(self).unwrap_or_else(|_| self.envelope.to_json_line())
+    }
+}
+
 /// The single object a `--json` invocation writes to stdout.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResultEnvelope {

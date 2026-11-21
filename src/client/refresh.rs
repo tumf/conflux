@@ -8,8 +8,8 @@
 //! truthful effects all belong to the owner's shared transaction.
 
 use crate::client::control::{
-    describe_block, not_command_capable, restarted_envelope, revision_conflict,
-    submit_and_settle_within, SettlementBounds, SubmitFailure, MAX_REVISION_ATTEMPTS,
+    describe_block, not_command_capable, restarted_envelope, revision_conflict, submit_recorded,
+    ControlReport, ReportFacts, SettlementBounds, SubmitFailure, MAX_REVISION_ATTEMPTS,
 };
 use crate::client::envelope::{Operation, Outcome, ResultEnvelope};
 use crate::client::session::{
@@ -63,7 +63,22 @@ pub(crate) async fn run_with_bounds(
     form: Form,
     bounds: SettlementBounds,
 ) -> ResultEnvelope {
-    match form {
+    run_reported(connection, change_id, source_ref, form, bounds)
+        .await
+        .envelope
+}
+
+/// [`run_with_bounds`], returning the envelope together with what the
+/// invocation recorded. The envelope is identical to [`run`]'s.
+pub(crate) async fn run_reported(
+    connection: &Connection,
+    change_id: &str,
+    source_ref: &str,
+    form: Form,
+    bounds: SettlementBounds,
+) -> ControlReport {
+    let mut facts = ReportFacts::default();
+    let envelope = match form {
         Form::Preview => preview(connection, change_id, source_ref).await,
         Form::Apply {
             expected_source,
@@ -76,10 +91,12 @@ pub(crate) async fn run_with_bounds(
                 &expected_source,
                 &expected_head,
                 bounds,
+                &mut facts,
             )
             .await
         }
-    }
+    };
+    facts.into_report(envelope)
 }
 
 /// Read the owner's preview resource.
@@ -197,6 +214,7 @@ async fn apply(
     expected_source: &str,
     expected_head: &str,
     bounds: SettlementBounds,
+    facts: &mut ReportFacts,
 ) -> ResultEnvelope {
     let operation = Operation::ControlRefreshProposal;
     let mut first_instance: Option<String> = None;
@@ -207,6 +225,7 @@ async fn apply(
             Err(error) if error.is_transient() && attempt + 1 < MAX_REVISION_ATTEMPTS => continue,
             Err(error) => return error.into_envelope(operation),
         };
+        facts.record_observed_instance(&observation.instance_id);
         match &first_instance {
             None => first_instance = Some(observation.instance_id.clone()),
             Some(expected) if *expected != observation.instance_id => {
@@ -264,7 +283,7 @@ async fn apply(
         }
 
         let mut audit = Vec::new();
-        let submitted = submit_and_settle_within(
+        let submitted = submit_recorded(
             connection,
             CommandSpec::RefreshProposal {
                 change_id: change_id.to_string(),
@@ -276,8 +295,9 @@ async fn apply(
             Some(change_id),
             observation.state_revision,
             &observation.instance_id,
-            &mut audit,
             bounds.refresh,
+            &mut audit,
+            &mut facts.ledger,
         )
         .await;
         return match submitted {
