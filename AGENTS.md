@@ -119,6 +119,18 @@ controls, it is in memory only until the one result is written, and an
 `unknown` attempt never authorizes resubmission. See
 `docs/client-submit-certainty.md`.
 
+**Read-only command-result lookup.** `cflx client command-result COMMAND_ID
+--instance-id EXPECTED --json` (and the MCP tool `cflx_command_result`, served
+only with the startup flag `cflx client mcp --command-results`) reads one
+command record by the ID and issuing incarnation you kept, with bounded GETs
+and nothing else. It prints its own `command_result` version 1 document, not
+the envelope: `lookup` says what the lookup established and `record.effect`
+what that record says, and exit status 0 means only a found record that
+settled as `succeeded` or `no_op`. `record_unavailable` and `owner_mismatch`
+never mean "not submitted" or "safe to send again": records live in the
+owner's memory and are gone after a restart. See
+`docs/client-command-result.md`.
+
 **Prerequisites.** An owner has to be running and command-capable. A headless
 `cflx run` serves every read resource but binds no command executor, so `mark`
 and `start` against it return `owner_not_command_capable` rather than queueing

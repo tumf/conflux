@@ -1453,6 +1453,59 @@ pub enum ClientCommands {
     ///
     /// stdout carries JSON-RPC frames and nothing else; diagnostics go to stderr.
     Mcp(ClientMcpArgs),
+
+    /// Look up one command record by its ID on one expected owner incarnation
+    ///
+    /// Read-only: a bounded sequence of GET requests and nothing else. It
+    /// submits no command, changes no mark, waits for nothing, and follows no
+    /// other ID or owner.
+    ///
+    /// Both identifiers are required and must be the ones you kept from the
+    /// original submission, for example from `command_evidence`: the command
+    /// ID and the `issued_by` incarnation, each exactly 32 lowercase
+    /// hexadecimal digits. Nothing is inferred from the owner that happens to
+    /// be running now.
+    ///
+    /// The result is its own versioned document, not the shared envelope.
+    /// `lookup` says what the lookup established, and `record` — present only
+    /// when `lookup` is `found` — says what that record's `state` and `effect`
+    /// are. They are separate answers: a found record that is `running` or
+    /// `failed` is an observation, not the success of the original command.
+    ///
+    /// `record_unavailable` and `owner_mismatch` never mean the command was
+    /// not submitted, had no effect, or may be sent again. Command records are
+    /// process-local and bounded: an owner restart or eviction removes them.
+    ///
+    /// Exit status: 0 only for a found record that settled as succeeded or
+    /// no_op; 30 found but still running; 31 found and failed; 32
+    /// record_unavailable; 33 foreign_record; 8 owner_mismatch; 5
+    /// authentication_failed; 6 incompatible_response; 4 owner_not_running; 21
+    /// transport_error; 3 not_in_repository; 2 usage_error.
+    ///
+    /// EXAMPLES:
+    ///   cflx client command-result COMMAND_ID --instance-id INSTANCE_ID --json
+    ///   cflx client --project-dir /absolute/repo command-result COMMAND_ID --instance-id INSTANCE_ID --json
+    CommandResult(ClientCommandResultArgs),
+}
+
+/// Arguments for `cflx client command-result`.
+///
+/// Both identifiers are plain optional strings here on purpose: the lookup
+/// validates them itself, before anything is contacted, so a missing or
+/// malformed one is answered with the lookup's own `usage_error` document
+/// rather than with a message that quotes the rejected value.
+#[derive(Parser, Debug)]
+pub struct ClientCommandResultArgs {
+    /// The command ID to look up: exactly 32 lowercase hexadecimal digits
+    pub command_id: Option<String>,
+
+    /// The owner incarnation that issued it: exactly 32 lowercase hexadecimal digits
+    #[arg(long, value_name = "EXPECTED")]
+    pub instance_id: Option<String>,
+
+    /// Emit one versioned `command_result` JSON document on stdout
+    #[arg(long)]
+    pub json: bool,
 }
 
 /// Arguments for `cflx client mcp`.
@@ -1469,6 +1522,16 @@ pub struct ClientMcpArgs {
     /// resubmission.
     #[arg(long)]
     pub command_evidence: bool,
+
+    /// Also serve the read-only `cflx_command_result` tool
+    ///
+    /// A startup opt-in, independent of --command-evidence: without it the
+    /// tool is neither listed nor callable, and the three existing tools are
+    /// unchanged either way. The tool looks one command record up by its ID on
+    /// one expected owner incarnation; it submits nothing, and an unavailable
+    /// record never authorizes resubmission.
+    #[arg(long)]
+    pub command_results: bool,
 }
 
 /// Arguments for `cflx client status`.

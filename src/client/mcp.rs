@@ -189,6 +189,117 @@ pub trait ToolHost: Send + Sync {
     > {
         Ok((self.call(name, arguments).await?, None))
     }
+
+    /// Run one `cflx_command_result` lookup.
+    ///
+    /// The default refuses, so a host that predates the tool keeps compiling
+    /// and can never be made to serve it. The session only calls this when it
+    /// was started with the `command_results` opt-in.
+    async fn command_result(
+        &self,
+        _arguments: &serde_json::Value,
+    ) -> Result<crate::client::command_result::CommandResult, ToolError> {
+        Err(ToolError::new(
+            "this host does not serve cflx_command_result",
+        ))
+    }
+}
+
+/// The sentence appended to the `initialize` instructions when the server
+/// starts with the `command_results` opt-in.
+pub const COMMAND_RESULTS_ADVERTISEMENT: &str =
+    " cflx_command_result is enabled: a read-only lookup of one command record by its command      ID on one expected owner incarnation. Read `lookup` and `record.effect` separately; an      unavailable record or a mismatched owner never authorizes resubmission.";
+
+/// Arguments of `cflx_command_result`.
+///
+/// Both identifiers are optional here so that a missing one is refused with
+/// this tool's own sentence instead of a serializer's.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CommandResultArgs {
+    #[serde(default)]
+    command_id: Option<String>,
+    #[serde(default)]
+    instance_id: Option<String>,
+    #[serde(default)]
+    project_dir: Option<PathBuf>,
+    #[serde(default)]
+    unix_socket: Option<PathBuf>,
+    #[serde(default)]
+    auth_token_env: Option<String>,
+}
+
+/// The refusal of `cflx_command_result` arguments that are not the declared
+/// shape: a member of the wrong type, an unknown member, or not an object.
+///
+/// Fixed text. A serializer's complaint names the offending member and can
+/// quote its value, and both are the caller's own data.
+pub const COMMAND_RESULT_ARGUMENTS_REFUSED: &str =
+    "the cflx_command_result arguments were not accepted: give command_id and instance_id as \
+     strings, optionally project_dir, unix_socket, and auth_token_env as strings, and no other \
+     member. No argument is shown and nothing was contacted";
+
+/// The refusal of a `cflx_command_result` route selection.
+pub const COMMAND_RESULT_ROUTE_REFUSED: &str =
+    "the cflx_command_result route was refused: give at most one of project_dir (an absolute, \
+     non-empty path) and unix_socket (a non-empty path). No path is shown and nothing was \
+     contacted";
+
+/// The refusal of a `cflx_command_result` project route that cannot be used.
+pub const COMMAND_RESULT_PROJECT_REFUSED: &str =
+    "the cflx_command_result route was refused: the selected project directory is not a usable \
+     Git working tree. No path is shown and nothing was contacted";
+
+/// Parse the arguments of `cflx_command_result`, failing closed on anything
+/// unexpected with [`COMMAND_RESULT_ARGUMENTS_REFUSED`].
+///
+/// Separate from [`parse_args`] so that the other tools keep their existing
+/// refusal text.
+fn parse_command_result_args(
+    arguments: &serde_json::Value,
+) -> Result<CommandResultArgs, ToolError> {
+    let refused = || ToolError::new(COMMAND_RESULT_ARGUMENTS_REFUSED);
+    let arguments = match arguments {
+        serde_json::Value::Null => serde_json::Value::Object(serde_json::Map::new()),
+        serde_json::Value::Object(_) => arguments.clone(),
+        // Named members only: a sequence would otherwise be read as the
+        // members in declaration order.
+        _ => return Err(refused()),
+    };
+    serde_json::from_value(arguments).map_err(|_| refused())
+}
+
+/// The `tools/list` entry of `cflx_command_result`.
+///
+/// Its connection properties are the three every tool accepts, taken from the
+/// published descriptors so the wording cannot drift.
+pub fn command_result_descriptor() -> serde_json::Value {
+    let base = tool_descriptors();
+    let shared = &base["tools"][0]["inputSchema"]["properties"];
+    serde_json::json!({
+        "name": crate::client::command_result::TOOL_NAME,
+        "description": "Read-only lookup of one command record: bounded GET requests, no command submitted, no wait, no retry, no other ID or owner followed. Both identifiers are required and must be the ones kept from the original submission. The result is a `command_result` version 1 document, not the client envelope: `lookup` says what the lookup established, and `record` (only when lookup is `found`) carries the record's `state` and `effect`. A found record that is running or failed is an observation, not the success of the original command; isError is false only for a found record that settled as succeeded or no_op. `record_unavailable` and `owner_mismatch` never mean the command was not submitted, had no effect, or may be sent again: records are process-local and bounded.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "command_id": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{32}$",
+                    "description": "The owner-issued command ID to look up: exactly 32 lowercase hexadecimal digits."
+                },
+                "instance_id": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{32}$",
+                    "description": "The owner incarnation that issued the command ID: exactly 32 lowercase hexadecimal digits. Never inferred from the owner that is running now."
+                },
+                "project_dir": shared["project_dir"],
+                "unix_socket": shared["unix_socket"],
+                "auth_token_env": shared["auth_token_env"],
+            },
+            "required": ["command_id", "instance_id"],
+            "additionalProperties": false
+        }
+    })
 }
 
 /// The sentence appended to the `initialize` instructions and to the
@@ -237,6 +348,25 @@ impl ClientToolHost {
         if let RouteSelector::Project(project_dir) = &selector {
             crate::client::resolve_project(project_dir)
                 .map_err(|error| ToolError::new(error.message))?;
+        }
+        Ok(selector)
+    }
+
+    /// [`Self::route`] for `cflx_command_result`, with the same decisions and
+    /// this tool's own fixed refusals.
+    ///
+    /// The shared route errors quote the caller's path and, for an unusable
+    /// project, the operating system's complaint. This tool promises that no
+    /// path reaches its output, so only the class of the refusal is kept. The
+    /// other tools keep [`Self::route`] and its text unchanged.
+    fn command_result_route(&self, args: &ConnectionArgs) -> Result<RouteSelector, ToolError> {
+        let selector =
+            RouteSelector::from_inputs(args.project_dir.as_deref(), args.unix_socket.as_deref())
+                .map_err(|_| ToolError::new(COMMAND_RESULT_ROUTE_REFUSED))?;
+        let selector = selector.or_default(&self.default_route);
+        if let RouteSelector::Project(project_dir) = &selector {
+            crate::client::resolve_project(project_dir)
+                .map_err(|_| ToolError::new(COMMAND_RESULT_PROJECT_REFUSED))?;
         }
         Ok(selector)
     }
@@ -320,6 +450,31 @@ impl ClientToolHost {
 
 #[async_trait::async_trait]
 impl ToolHost for ClientToolHost {
+    async fn command_result(
+        &self,
+        arguments: &serde_json::Value,
+    ) -> Result<crate::client::command_result::CommandResult, ToolError> {
+        use crate::client::command_result;
+
+        let args = parse_command_result_args(arguments)?;
+        // Identifiers first, then the route: both are refusals of the
+        // arguments, answered before any owner is contacted and without
+        // echoing a rejected identifier, member name, or path.
+        let query =
+            command_result::Query::parse(args.command_id.as_deref(), args.instance_id.as_deref())
+                .map_err(|refusal| ToolError::new(refusal.message))?;
+        let connection = ConnectionArgs {
+            project_dir: args.project_dir,
+            unix_socket: args.unix_socket,
+            auth_token_env: args.auth_token_env,
+        };
+        let route = self.command_result_route(&connection)?;
+        let token_env = connection
+            .auth_token_env
+            .or_else(|| self.default_token_env.clone());
+        Ok(command_result::run_routed(&query, &route, token_env.as_deref()).await)
+    }
+
     async fn call(
         &self,
         name: &str,
@@ -599,6 +754,9 @@ pub struct Session<H: ToolHost> {
     /// The startup opt-in, fixed for the life of the session. The session
     /// stores no ledger, attempt, or ID between calls.
     command_evidence: bool,
+    /// The `cflx_command_result` startup opt-in, fixed for the life of the
+    /// session and independent of `command_evidence`.
+    command_results: bool,
 }
 
 impl<H: ToolHost> Session<H> {
@@ -610,10 +768,17 @@ impl<H: ToolHost> Session<H> {
 
     /// Build a session with the `command_evidence` startup opt-in set or not.
     pub fn with_evidence(host: H, command_evidence: bool) -> Self {
+        Self::with_options(host, command_evidence, false)
+    }
+
+    /// Build a session with each startup opt-in set or not. The two compose
+    /// independently: neither changes what the other adds.
+    pub fn with_options(host: H, command_evidence: bool, command_results: bool) -> Self {
         Self {
             host,
             initialized: false,
             command_evidence,
+            command_results,
         }
     }
 
@@ -739,6 +904,11 @@ impl<H: ToolHost> Session<H> {
                 }
             }
         }
+        if self.command_results {
+            if let Some(tools) = descriptors["tools"].as_array_mut() {
+                tools.push(command_result_descriptor());
+            }
+        }
         descriptors
     }
 
@@ -773,6 +943,11 @@ impl<H: ToolHost> Session<H> {
             result["instructions"] =
                 serde_json::json!(format!("{instructions}{EVIDENCE_ADVERTISEMENT}"));
         }
+        if self.command_results {
+            let instructions = result["instructions"].as_str().unwrap_or_default();
+            result["instructions"] =
+                serde_json::json!(format!("{instructions}{COMMAND_RESULTS_ADVERTISEMENT}"));
+        }
         result
     }
 
@@ -786,6 +961,27 @@ impl<H: ToolHost> Session<H> {
         let Some(name) = params.get("name").and_then(|value| value.as_str()) else {
             return tool_failure("the call names no tool");
         };
+        // Served only with its own startup opt-in. Without it the name falls
+        // through to the refusal every unknown tool gets, before any argument
+        // is read and before any host is called.
+        if self.command_results && name == crate::client::command_result::TOOL_NAME {
+            let arguments = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            return match self.host.command_result(&arguments).await {
+                Ok(result) => {
+                    let value =
+                        serde_json::to_value(&result).unwrap_or_else(|_| serde_json::json!({}));
+                    serde_json::json!({
+                        "content": [{"type": "text", "text": result.to_json_line()}],
+                        "structuredContent": value,
+                        "isError": result.exit_code() != 0,
+                    })
+                }
+                Err(error) => tool_failure(error.message),
+            };
+        }
         if !TOOL_NAMES.contains(&name) {
             return tool_failure(format!("'{name}' is not a tool this server exposes"));
         }
@@ -978,13 +1174,29 @@ where
 }
 
 /// [`serve`] with the `command_evidence` startup opt-in set or not.
-pub async fn serve_with<H, R, W>(host: H, input: R, mut output: W, command_evidence: bool) -> i32
+pub async fn serve_with<H, R, W>(host: H, input: R, output: W, command_evidence: bool) -> i32
 where
     H: ToolHost,
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
-    let mut session = Session::with_evidence(host, command_evidence);
+    serve_with_options(host, input, output, command_evidence, false).await
+}
+
+/// [`serve`] with each startup opt-in set or not.
+pub async fn serve_with_options<H, R, W>(
+    host: H,
+    input: R,
+    mut output: W,
+    command_evidence: bool,
+    command_results: bool,
+) -> i32
+where
+    H: ToolHost,
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let mut session = Session::with_options(host, command_evidence, command_results);
     let mut reader = BufReader::new(input);
     let mut buffer: Vec<u8> = Vec::new();
     loop {
@@ -1018,16 +1230,28 @@ where
 }
 
 /// Run `cflx client mcp` over the process's own stdio.
+#[cfg_attr(not(test), allow(dead_code))]
 pub async fn run(
     default_route: RouteSelector,
     default_token_env: Option<String>,
     command_evidence: bool,
 ) -> i32 {
-    serve_with(
+    run_with_options(default_route, default_token_env, command_evidence, false).await
+}
+
+/// [`run`] with each startup opt-in set or not.
+pub async fn run_with_options(
+    default_route: RouteSelector,
+    default_token_env: Option<String>,
+    command_evidence: bool,
+    command_results: bool,
+) -> i32 {
+    serve_with_options(
         ClientToolHost::new(default_route, default_token_env),
         tokio::io::stdin(),
         tokio::io::stdout(),
         command_evidence,
+        command_results,
     )
     .await
 }

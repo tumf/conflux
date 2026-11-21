@@ -49,6 +49,7 @@
 
 #[cfg(feature = "web-monitoring")]
 pub(crate) mod certainty;
+pub mod command_result;
 pub mod envelope;
 
 use std::ffi::OsString;
@@ -507,6 +508,11 @@ fn is_usage_failure(kind: clap::error::ErrorKind) -> bool {
 pub fn exit_on_parse_error(error: clap::Error) -> ! {
     if is_usage_failure(error.kind()) {
         let argv: Vec<OsString> = std::env::args_os().collect();
+        // The lookup has its own document, so its usage failure is answered in
+        // that shape rather than as another operation's envelope.
+        if command_result::json_usage_selected(&argv) {
+            std::process::exit(command_result::emit(&command_result::parse_refusal(), true));
+        }
         if let Some(operation) = json_usage_operation(&argv) {
             let envelope = usage_error_envelope(&error, operation);
             std::process::exit(emit(&envelope, OutputMode::Json));
@@ -525,6 +531,19 @@ pub async fn run(args: ClientArgs) -> i32 {
     // the single-envelope contract of the other three exactly as it was.
     if matches!(args.command, ClientCommands::Mcp(_)) {
         return serve_mcp(args).await;
+    }
+    // The read-only lookup answers with its own document, not an envelope, so
+    // it is served here and never reaches the envelope path below.
+    if let ClientCommands::CommandResult(lookup) = &args.command {
+        let result = command_result::run(
+            lookup.command_id.as_deref(),
+            lookup.instance_id.as_deref(),
+            args.project_dir.as_deref(),
+            args.unix_socket.as_deref(),
+            args.auth_token_env.as_deref(),
+        )
+        .await;
+        return command_result::emit(&result, lookup.json);
     }
 
     let (operation, mode, change_id) = match &args.command {
@@ -599,6 +618,9 @@ pub async fn run(args: ClientArgs) -> i32 {
         },
         // Answered above; reaching here would mean the guard was removed.
         ClientCommands::Mcp(_) => unreachable!("the MCP session is served before this point"),
+        ClientCommands::CommandResult(_) => {
+            unreachable!("the command-result lookup is served before this point")
+        }
     };
 
     let (envelope, evidence) = execute(args, operation).await;
@@ -628,7 +650,8 @@ fn wants_evidence(command: &ClientCommands) -> bool {
         ClientCommands::Status(_)
         | ClientCommands::Wait(_)
         | ClientCommands::Subscribe(_)
-        | ClientCommands::Mcp(_) => false,
+        | ClientCommands::Mcp(_)
+        | ClientCommands::CommandResult(_) => false,
     }
 }
 
@@ -672,11 +695,17 @@ async fn serve_mcp(args: ClientArgs) -> i32 {
             return Outcome::UsageError.exit_code();
         }
     };
-    let command_evidence = match &args.command {
-        ClientCommands::Mcp(mcp) => mcp.command_evidence,
-        _ => false,
+    let (command_evidence, command_results) = match &args.command {
+        ClientCommands::Mcp(mcp) => (mcp.command_evidence, mcp.command_results),
+        _ => (false, false),
     };
-    mcp::run(default_route, args.auth_token_env, command_evidence).await
+    mcp::run_with_options(
+        default_route,
+        args.auth_token_env,
+        command_evidence,
+        command_results,
+    )
+    .await
 }
 
 #[cfg(not(feature = "web-monitoring"))]
@@ -779,7 +808,10 @@ async fn execute(
         ClientCommands::Status(_)
         | ClientCommands::Wait(_)
         | ClientCommands::Subscribe(_)
-        | ClientCommands::Mcp(_) => unreachable!("only control operations accept the opt-in"),
+        | ClientCommands::Mcp(_)
+        | ClientCommands::CommandResult(_) => {
+            unreachable!("only control operations accept the opt-in")
+        }
     };
     let evidence = report.evidence();
     (report.envelope, Some(evidence))
@@ -887,6 +919,9 @@ async fn execute_base(args: ClientArgs, operation: Operation) -> ResultEnvelope 
             }
         },
         ClientCommands::Mcp(_) => unreachable!("the MCP session is served before this point"),
+        ClientCommands::CommandResult(_) => {
+            unreachable!("the command-result lookup is served before this point")
+        }
     }
 }
 
