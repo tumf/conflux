@@ -2317,6 +2317,26 @@ mod client_submit_mcp_evidence {
 
     #[tokio::test]
     async fn off_initialize_and_tools_list_equal_the_base_snapshot() {
+        use crate::cli::{Cli, Commands};
+        use crate::client::ClientCommands;
+        use clap::Parser;
+
+        // Keep MCP startup assertions with the independently reversible MCP delta.
+        for (args, expected) in [
+            (vec!["cflx", "client", "mcp"], false),
+            (vec!["cflx", "client", "mcp", "--command-evidence"], true),
+        ] {
+            match Cli::try_parse_from(args).unwrap().command {
+                Some(Commands::Client(client)) => match client.command {
+                    ClientCommands::Mcp(mcp) => assert_eq!(
+                        mcp.command_evidence, expected,
+                        "EV-A5/MV1: MCP evidence is off by default and opt-in parses"
+                    ),
+                    _ => unreachable!(),
+                },
+                _ => unreachable!(),
+            }
+        }
         let mut session = Session::with_evidence(
             LegacyHost {
                 envelope: fixture("L-n1"),
