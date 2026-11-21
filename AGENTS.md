@@ -106,6 +106,19 @@ A multi-target request names no single `change_id`; `detail.targets` lists each
 proposal with whether it changed and why. A mark result never carries an
 `execution_id`, because a mark creates no episode.
 
+**Opt-in command evidence.** `--command-evidence` on `mark`, `unmark`,
+`start`, `stop`, `force-stop`, `force-stop-change`, and `refresh-proposal`
+(apply only; it requires `--json` and is refused with `--dry-run`), and the
+startup flag `cflx client mcp --command-evidence`, append `command_evidence`
+version 1 as the last key of the result: every submission attempt of this
+invocation with its owner-issued `command_id` and `issued_by`, and whether its
+effect is `settled_success`, `settled_no_op`, `refused_before_admission`,
+`settled_failure`, `not_submitted`, or `unknown`. Without the flag every byte,
+stderr line, and exit status is unchanged. The evidence observes and never
+controls, it is in memory only until the one result is written, and an
+`unknown` attempt never authorizes resubmission. See
+`docs/client-submit-certainty.md`.
+
 **Prerequisites.** An owner has to be running and command-capable. A headless
 `cflx run` serves every read resource but binds no command executor, so `mark`
 and `start` against it return `owner_not_command_capable` rather than queueing

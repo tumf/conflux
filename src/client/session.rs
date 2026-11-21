@@ -220,6 +220,17 @@ pub(crate) fn connection_for_test(socket: PathBuf) -> Connection {
     }
 }
 
+/// [`connection_for_test`] with a bearer token, for rows that prove the token
+/// travels only in the `Authorization` header and nowhere else.
+#[cfg(test)]
+pub(crate) fn connection_with_token_for_test(socket: PathBuf, token: &str) -> Connection {
+    Connection {
+        client: UnixApiClient::new(socket, Some(token.to_string()))
+            .expect("a test token without control bytes is a valid credential"),
+        repo_root: None,
+    }
+}
+
 /// One coherent multi-resource observation of a single owner incarnation.
 pub struct Observation {
     /// Incarnation every resource in this observation agreed on.

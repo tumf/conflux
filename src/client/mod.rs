@@ -47,6 +47,8 @@
 //! disappearance, owner restart, rejection, process failure, and timeout as
 //! distinct unsuccessful outcomes rather than as completion.
 
+#[cfg(feature = "web-monitoring")]
+pub(crate) mod certainty;
 pub mod envelope;
 
 use std::ffi::OsString;
@@ -278,6 +280,36 @@ impl OutputMode {
             Self::Human
         }
     }
+}
+
+/// Write the one opted-in result and return the process exit status.
+///
+/// The same stream discipline as [`emit`]: one JSON object and one newline on
+/// stdout, the same stderr line, and the exit status of the unchanged
+/// envelope. Evidence never changes either.
+pub fn emit_evidenced(envelope: &ResultEnvelope, evidence: &envelope::CommandEvidence) -> i32 {
+    use std::io::Write;
+
+    let line = envelope::EvidencedEnvelope {
+        envelope,
+        command_evidence: evidence,
+    }
+    .to_json_line();
+    let mut stdout = std::io::stdout();
+    if writeln!(stdout, "{line}")
+        .and_then(|()| stdout.flush())
+        .is_err()
+    {
+        return Outcome::TransportError.exit_code();
+    }
+    if !envelope.ok {
+        if let Some(message) = &envelope.message {
+            eprintln!("cflx client: {}: {message}", envelope.outcome.as_str());
+        } else {
+            eprintln!("cflx client: {}", envelope.outcome.as_str());
+        }
+    }
+    envelope.exit_code()
 }
 
 /// Write the one result and return the process exit status.
@@ -569,12 +601,35 @@ pub async fn run(args: ClientArgs) -> i32 {
         ClientCommands::Mcp(_) => unreachable!("the MCP session is served before this point"),
     };
 
-    let envelope = execute(args, operation).await;
+    let (envelope, evidence) = execute(args, operation).await;
     let envelope = match change_id {
         Some(change_id) if envelope.change_id.is_none() => envelope.with_change(change_id),
         _ => envelope,
     };
-    emit(&envelope, mode)
+    match evidence {
+        Some(evidence) => emit_evidenced(&envelope, &evidence),
+        None => emit(&envelope, mode),
+    }
+}
+
+/// Whether this invocation opted into `command_evidence`.
+///
+/// Clap already refused the flag without `--json` and with `--dry-run`, so a
+/// set flag here always means a JSON control operation.
+#[cfg(feature = "web-monitoring")]
+fn wants_evidence(command: &ClientCommands) -> bool {
+    match command {
+        ClientCommands::Mark(args) | ClientCommands::Unmark(args) => args.command_evidence,
+        ClientCommands::Start(args)
+        | ClientCommands::Stop(args)
+        | ClientCommands::ForceStop(args) => args.command_evidence,
+        ClientCommands::ForceStopChange(args) => args.command_evidence,
+        ClientCommands::RefreshProposal(args) => args.command_evidence,
+        ClientCommands::Status(_)
+        | ClientCommands::Wait(_)
+        | ClientCommands::Subscribe(_)
+        | ClientCommands::Mcp(_) => false,
+    }
 }
 
 /// The feature-disabled refusal.
@@ -584,10 +639,16 @@ pub async fn run(args: ClientArgs) -> i32 {
 /// useful to attempt, and attempting anyway would leave state behind for an
 /// operation that was never going to work.
 #[cfg(not(feature = "web-monitoring"))]
-async fn execute(_args: ClientArgs, operation: Operation) -> ResultEnvelope {
-    ResultEnvelope::new(operation, Outcome::FeatureUnavailable).with_message(
-        "this build has no local /api/v2 support, so it cannot reach an existing owner. \
-         Rebuild with `--features web-monitoring`",
+async fn execute(
+    _args: ClientArgs,
+    operation: Operation,
+) -> (ResultEnvelope, Option<envelope::CommandEvidence>) {
+    (
+        ResultEnvelope::new(operation, Outcome::FeatureUnavailable).with_message(
+            "this build has no local /api/v2 support, so it cannot reach an existing owner. \
+             Rebuild with `--features web-monitoring`",
+        ),
+        None,
     )
 }
 
@@ -611,7 +672,11 @@ async fn serve_mcp(args: ClientArgs) -> i32 {
             return Outcome::UsageError.exit_code();
         }
     };
-    mcp::run(default_route, args.auth_token_env).await
+    let command_evidence = match &args.command {
+        ClientCommands::Mcp(mcp) => mcp.command_evidence,
+        _ => false,
+    };
+    mcp::run(default_route, args.auth_token_env, command_evidence).await
 }
 
 #[cfg(not(feature = "web-monitoring"))]
@@ -623,8 +688,105 @@ async fn serve_mcp(_args: ClientArgs) -> i32 {
     Outcome::FeatureUnavailable.exit_code()
 }
 
+/// Run the operation, with its `command_evidence` when the caller opted in
+/// and the operation ran.
+///
+/// Route-selection and connection-resolution refusals happen before the
+/// operation and keep the base result without evidence: no report is
+/// synthesized for an operation that never started.
 #[cfg(feature = "web-monitoring")]
-async fn execute(args: ClientArgs, operation: Operation) -> ResultEnvelope {
+async fn execute(
+    args: ClientArgs,
+    operation: Operation,
+) -> (ResultEnvelope, Option<envelope::CommandEvidence>) {
+    if !wants_evidence(&args.command) {
+        return (execute_base(args, operation).await, None);
+    }
+    let selector = match RouteSelector::from_inputs(
+        args.project_dir.as_deref(),
+        args.unix_socket.as_deref(),
+    ) {
+        Ok(selector) => selector,
+        Err(error) => {
+            return (
+                ResultEnvelope::new(operation, Outcome::UsageError).with_message(error.message),
+                None,
+            )
+        }
+    };
+    let connection =
+        match session::Connection::resolve_route(&selector, args.auth_token_env.as_deref()) {
+            Ok(connection) => connection,
+            Err(refusal) => return (refusal.into_envelope(operation), None),
+        };
+    let bounds = control::SettlementBounds::PRODUCTION;
+    let report = match args.command {
+        ClientCommands::Mark(mark) => {
+            control::run_reported(&connection, control::Action::Mark, &mark.change_ids, bounds)
+                .await
+        }
+        ClientCommands::Unmark(unmark) => {
+            control::run_reported(
+                &connection,
+                control::Action::Unmark,
+                &unmark.change_ids,
+                bounds,
+            )
+            .await
+        }
+        ClientCommands::Start(_) => {
+            control::run_reported(&connection, control::Action::Start, &[], bounds).await
+        }
+        ClientCommands::Stop(_) => {
+            control::run_reported(&connection, control::Action::Stop, &[], bounds).await
+        }
+        ClientCommands::ForceStop(_) => {
+            control::run_reported(&connection, control::Action::ForceStop, &[], bounds).await
+        }
+        ClientCommands::ForceStopChange(force) => {
+            control::run_reported(
+                &connection,
+                control::Action::ForceStopChange,
+                std::slice::from_ref(&force.change_id),
+                bounds,
+            )
+            .await
+        }
+        ClientCommands::RefreshProposal(refresh) => {
+            let (Some(expected_source), Some(expected_head)) =
+                (refresh.expected_source, refresh.expected_head)
+            else {
+                return (
+                    ResultEnvelope::new(operation, Outcome::UsageError).with_message(
+                        "refresh-proposal takes exactly one of --dry-run or both \
+                         --expected-source and --expected-head",
+                    ),
+                    None,
+                );
+            };
+            refresh::run_reported(
+                &connection,
+                &refresh.change_id,
+                &refresh.source_ref,
+                refresh::Form::Apply {
+                    expected_source,
+                    expected_head,
+                },
+                bounds,
+            )
+            .await
+        }
+        ClientCommands::Status(_)
+        | ClientCommands::Wait(_)
+        | ClientCommands::Subscribe(_)
+        | ClientCommands::Mcp(_) => unreachable!("only control operations accept the opt-in"),
+    };
+    let evidence = report.evidence();
+    (report.envelope, Some(evidence))
+}
+
+#[cfg(feature = "web-monitoring")]
+async fn execute_base(args: ClientArgs, operation: Operation) -> ResultEnvelope {
     // One selector, built once, before anything is contacted. Clap enforces the
     // mutual exclusion at parse time, so reaching here with both is impossible;
     // the refusal below covers the remaining shape rules.
@@ -1008,5 +1170,192 @@ mod tests {
         let envelope = ResultEnvelope::new(Operation::Wait, Outcome::Timeout);
         assert_eq!(envelope.exit_code(), Outcome::Timeout.exit_code());
         assert!(!envelope.ok);
+    }
+}
+
+/// Parse rows EV-A1–EV-A5 (acceptance-matrix section 9.1; gate E).
+///
+/// They parse argument vectors and read the parsed opt-in; nothing here
+/// opens a socket, builds a `Connection`, or resolves a token.
+#[cfg(all(test, feature = "web-monitoring"))]
+mod client_submit_evidence {
+    use super::*;
+    use crate::cli::{Cli, Commands};
+    use clap::Parser;
+
+    fn argv(args: &[&str]) -> Vec<OsString> {
+        std::iter::once("cflx")
+            .chain(args.iter().copied())
+            .map(OsString::from)
+            .collect()
+    }
+
+    fn client(args: &[&str]) -> Result<ClientArgs, clap::Error> {
+        match Cli::try_parse_from(argv(args))?.command {
+            Some(Commands::Client(client)) => Ok(client),
+            other => panic!("not a client invocation: {other:?}"),
+        }
+    }
+
+    const MUTATING: [&[&str]; 7] = [
+        &["client", "mark", "alpha"],
+        &["client", "unmark", "alpha"],
+        &["client", "start"],
+        &["client", "stop"],
+        &["client", "force-stop"],
+        &["client", "force-stop-change", "alpha"],
+        &[
+            "client",
+            "refresh-proposal",
+            "alpha",
+            "--source-ref",
+            "develop",
+            "--expected-source",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "--expected-head",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        ],
+    ];
+
+    fn with(base: &[&str], extra: &[&str]) -> Vec<String> {
+        base.iter()
+            .chain(extra.iter())
+            .map(|arg| arg.to_string())
+            .collect()
+    }
+
+    fn strs(args: &[String]) -> Vec<&str> {
+        args.iter().map(String::as_str).collect()
+    }
+
+    /// EV-A1: the mutating verbs accept the flag with `--json`.
+    #[test]
+    fn evidence_flag_is_accepted_on_mutating_verbs_with_json() {
+        for verb in MUTATING {
+            let args = with(verb, &["--json", "--command-evidence"]);
+            let parsed = client(&strs(&args)).unwrap_or_else(|e| panic!("EV-A1 {verb:?}: {e}"));
+            assert!(wants_evidence(&parsed.command), "EV-A1 {verb:?}: requested");
+        }
+    }
+
+    /// EV-A2: without `--json` the flag is the existing usage refusal.
+    #[test]
+    fn evidence_flag_without_json_is_a_usage_error() {
+        for verb in MUTATING {
+            let args = with(verb, &["--command-evidence"]);
+            let error = client(&strs(&args)).expect_err("EV-A2: refused at parsing");
+            assert!(
+                is_usage_failure(error.kind()),
+                "EV-A2 {verb:?}: {:?}",
+                error.kind()
+            );
+            let envelope = usage_error_envelope(&error, Operation::ControlStart);
+            assert_eq!(envelope.outcome, Outcome::UsageError, "EV-A2 {verb:?}");
+            assert_eq!(envelope.exit_code(), Outcome::UsageError.exit_code());
+            assert!(!envelope.to_json_line().contains("command_evidence"));
+        }
+    }
+
+    /// EV-A3: `--dry-run` refuses the flag, as a dry-run operation.
+    #[test]
+    fn evidence_flag_with_refresh_dry_run_is_a_usage_error() {
+        let args = [
+            "client",
+            "refresh-proposal",
+            "alpha",
+            "--source-ref",
+            "develop",
+            "--dry-run",
+            "--json",
+            "--command-evidence",
+        ];
+        let error = client(&args).expect_err("EV-A3: refused at parsing");
+        assert!(is_usage_failure(error.kind()), "EV-A3: {:?}", error.kind());
+        assert_eq!(
+            json_usage_operation(&argv(&args)),
+            Some(Operation::RefreshProposalPreview),
+            "EV-A3: the operation the parser reports for a dry-run"
+        );
+        let envelope = usage_error_envelope(&error, Operation::RefreshProposalPreview);
+        assert_eq!(envelope.outcome, Outcome::UsageError);
+        assert!(!envelope.to_json_line().contains("command_evidence"));
+    }
+
+    /// EV-A4: the non-mutating verbs do not define the flag.
+    #[test]
+    fn evidence_flag_is_undefined_on_non_mutating_verbs() {
+        let verbs: [&[&str]; 5] = [
+            &["client", "status"],
+            &["client", "wait", "alpha"],
+            &[
+                "client",
+                "subscribe",
+                "set",
+                "alpha",
+                "--instance-id",
+                "i",
+                "--json",
+                "--command-evidence",
+                "--",
+                "/bin/true",
+            ],
+            &["client", "subscribe", "get", "alpha", "--instance-id", "i"],
+            &[
+                "client",
+                "subscribe",
+                "clear",
+                "alpha",
+                "--instance-id",
+                "i",
+            ],
+        ];
+        for verb in verbs {
+            let args = if verb.contains(&"--command-evidence") {
+                verb.iter().map(|arg| arg.to_string()).collect()
+            } else {
+                with(verb, &["--json", "--command-evidence"])
+            };
+            let error = client(&strs(&args)).expect_err("EV-A4: refused at parsing");
+            assert!(
+                is_usage_failure(error.kind()),
+                "EV-A4 {verb:?}: {:?}",
+                error.kind()
+            );
+            let operation = json_usage_operation(&argv(&strs(&args)))
+                .unwrap_or_else(|| panic!("EV-A4 {verb:?}: a JSON usage envelope"));
+            let envelope = usage_error_envelope(&error, operation);
+            assert_eq!(envelope.outcome, Outcome::UsageError);
+            assert!(!envelope.to_json_line().contains("command_evidence"));
+        }
+    }
+
+    /// EV-A5: evidence is off unless requested, for every verb and for `mcp`.
+    #[test]
+    fn evidence_is_off_by_default() {
+        for verb in MUTATING {
+            let args = with(verb, &["--json"]);
+            let parsed = client(&strs(&args)).unwrap();
+            assert!(!wants_evidence(&parsed.command), "EV-A5 {verb:?}");
+        }
+        for verb in [
+            vec!["client", "status", "--json"],
+            vec!["client", "wait", "alpha", "--json"],
+        ] {
+            assert!(
+                !wants_evidence(&client(&verb).unwrap().command),
+                "EV-A5 {verb:?}"
+            );
+        }
+        match client(&["client", "mcp"]).unwrap().command {
+            ClientCommands::Mcp(mcp) => assert!(!mcp.command_evidence, "EV-A5: mcp"),
+            _ => unreachable!(),
+        }
+        match client(&["client", "mcp", "--command-evidence"])
+            .unwrap()
+            .command
+        {
+            ClientCommands::Mcp(mcp) => assert!(mcp.command_evidence, "EV-A5: mcp opt-in parses"),
+            _ => unreachable!(),
+        }
     }
 }
