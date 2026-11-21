@@ -7725,6 +7725,66 @@ mod enabled {
             .to_string()
         }
 
+        /// One observation's five answers on `instance`, serving `state`.
+        pub(super) fn observe(instance: &str, state: &str) -> Vec<(&'static str, String, Answer)> {
+            let on = |json: &str| json.replace("i-test", instance);
+            vec![
+                (
+                    "GET",
+                    "/api/v2/capabilities".to_string(),
+                    Answer::Respond(200, on(CAPABILITIES)),
+                ),
+                (
+                    "GET",
+                    "/api/v2/instance".to_string(),
+                    Answer::Respond(200, on(INSTANCE)),
+                ),
+                (
+                    "GET",
+                    "/api/v2/execution-contract".to_string(),
+                    Answer::Respond(200, on(CONTRACT)),
+                ),
+                (
+                    "GET",
+                    "/api/v2/execution-status".to_string(),
+                    Answer::Respond(200, on(EXECUTION)),
+                ),
+                (
+                    "GET",
+                    "/api/v2/state".to_string(),
+                    Answer::Respond(200, on(state)),
+                ),
+            ]
+        }
+
+        /// A record with an explicit ID, incarnation, state, and code.
+        pub(super) fn record_full(
+            command_id: &str,
+            instance: &str,
+            command_type: &str,
+            state: &str,
+            error_code: Option<&str>,
+        ) -> String {
+            let mut value = serde_json::json!({
+                "command_id": command_id,
+                "instance_id": instance,
+                "type": command_type,
+                "state": state,
+                "expected_revision": 1,
+                "correlation_id": "corr-scripted",
+                "idempotency_key": "key-scripted",
+                "created_at": "2026-11-21T00:00:00Z",
+            });
+            if let Some(code) = error_code {
+                value["error_code"] = serde_json::json!(code);
+                value["detail"] = serde_json::json!("scripted failure detail");
+            }
+            if state == "succeeded" {
+                value["result_revision"] = serde_json::json!(2);
+            }
+            value.to_string()
+        }
+
         /// The observation answers, then `rest` by request position.
         pub(super) fn script(
             state: String,
@@ -7806,6 +7866,24 @@ mod enabled {
             steps: Vec<(&'static str, String, Answer)>,
             tail: &[&str],
         ) -> (Output, Vec<Seen>) {
+            let (mut outputs, captured) = run_many(
+                steps,
+                vec![tail.iter().map(|a| a.to_string()).collect()],
+                &[],
+            )
+            .await;
+            (outputs.remove(0), captured)
+        }
+
+        /// Run several `cflx client --unix-socket <row socket> <tail>`
+        /// invocations, in order, against one row-owned peer serving `steps`
+        /// by global request position, with `remove_env` removed from each
+        /// child's environment; then retire the peer and its root.
+        pub(super) async fn run_many(
+            steps: Vec<(&'static str, String, Answer)>,
+            invocations: Vec<Vec<String>>,
+            remove_env: &[&str],
+        ) -> (Vec<Output>, Vec<Seen>) {
             let root = tempfile::Builder::new()
                 .prefix("cflx-sub-proc-")
                 .tempdir()
@@ -7861,20 +7939,34 @@ mod enabled {
 
             let cwd = tempfile::tempdir().expect("temp dir");
             let path = socket.display().to_string();
-            let tail: Vec<String> = tail.iter().map(|arg| arg.to_string()).collect();
-            let child = tokio::task::spawn_blocking({
-                let cwd = cwd.path().to_path_buf();
-                move || {
-                    let mut args = vec!["client".to_string(), "--unix-socket".to_string(), path];
-                    args.extend(tail);
-                    let borrowed: Vec<&str> = args.iter().map(String::as_str).collect();
-                    run_cli(&cwd, &borrowed, &[])
-                }
-            });
-            let output = tokio::time::timeout(Duration::from_secs(30), child)
-                .await
-                .expect("the client child must finish within its bound")
-                .expect("the client invocation must not panic");
+            let mut outputs = Vec::new();
+            for tail in invocations {
+                let remove: Vec<String> = remove_env.iter().map(|name| name.to_string()).collect();
+                let child = tokio::task::spawn_blocking({
+                    let cwd = cwd.path().to_path_buf();
+                    let path = path.clone();
+                    move || {
+                        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_cflx"));
+                        command
+                            .args(["client", "--unix-socket", &path])
+                            .args(&tail)
+                            .current_dir(&cwd)
+                            .env_remove("CFLX_CLIENT_TEST_TOKEN");
+                        for name in &remove {
+                            command.env_remove(name);
+                        }
+                        command
+                            .output()
+                            .expect("the compiled cflx binary must be runnable")
+                    }
+                });
+                // `Command::output` waits for and reaps the child.
+                let output = tokio::time::timeout(Duration::from_secs(30), child)
+                    .await
+                    .expect("the client child must finish within its bound")
+                    .expect("the client invocation must not panic");
+                outputs.push(output);
+            }
             let _ = stop_tx.send(());
             tokio::time::timeout(Duration::from_secs(5), peer)
                 .await
@@ -7885,7 +7977,7 @@ mod enabled {
             drop(root);
             assert!(!root_path.exists(), "the socket root must be removed");
             let captured = captured.lock().unwrap().clone();
-            (output, captured)
+            (outputs, captured)
         }
 
         /// `METHOD path` for every captured request.
@@ -7984,6 +8076,447 @@ mod enabled {
         let body: serde_json::Value = serde_json::from_str(&captured[5].body).unwrap();
         assert_eq!(body["type"], "set_execution_mark", "Q6: one mark POST");
         assert_eq!(body["change_id"], "alpha");
+    }
+
+    // ========================================================================
+    // client_submit_evidence_cli: real-CLI evidence rows PC1–PC10
+    // (acceptance-matrix section 12.1; gate PC)
+    // ========================================================================
+
+    /// The off stdout and the on stdout minus its last key are identical.
+    fn assert_off_on(row: &str, off: &Output, on: &Output) -> serde_json::Value {
+        let off_stdout = stdout_of(off);
+        let on_stdout = stdout_of(on);
+        assert!(
+            !off_stdout.contains("command_evidence"),
+            "{row}: off has no evidence"
+        );
+        let marker = ",\"command_evidence\":";
+        let at = on_stdout
+            .rfind(marker)
+            .expect("the on stdout carries command_evidence");
+        let tail = on_stdout[at + marker.len()..]
+            .strip_suffix("}\n")
+            .expect("the object ends after the evidence");
+        let evidence: serde_json::Value =
+            serde_json::from_str(tail).expect("command_evidence is the last member, whole");
+        assert_eq!(
+            format!("{}}}\n", &on_stdout[..at]),
+            off_stdout,
+            "{row}: on minus the key equals off byte for byte"
+        );
+        assert_eq!(off.status.code(), on.status.code(), "{row}: same exit");
+        assert_eq!(stderr_of(off), stderr_of(on), "{row}: same stderr");
+        evidence
+    }
+
+    /// PC1: case e, off then on, against two fresh peers.
+    #[tokio::test]
+    #[cfg_attr(not(feature = "heavy-tests"), ignore)]
+    async fn client_submit_evidence_cli_pc1_post_lost() {
+        use scripted_submit_peer::*;
+        let script = || {
+            script(
+                state(Vec::new()),
+                vec![("POST", "/api/v2/commands".to_string(), Answer::Drop)],
+            )
+        };
+        let (off, off_seen) = run(script(), &["start", "--json"]).await;
+        let (on, on_seen) = run(script(), &["start", "--json", "--command-evidence"]).await;
+        assert_eq!(off.status.code(), Some(21), "PC1: exit");
+        let evidence = assert_off_on("PC1", &off, &on);
+        for seen in [&off_seen, &on_seen] {
+            assert_eq!(
+                seen.iter().filter(|r| r.method == "POST").count(),
+                1,
+                "PC1: one POST"
+            );
+            assert!(
+                seen.iter()
+                    .all(|r| !r.path.starts_with("/api/v2/commands/")),
+                "PC1: no command GET"
+            );
+        }
+        let attempts = evidence["attempts"].as_array().unwrap();
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0]["post"], "no_usable_answer");
+        assert_eq!(attempts[0]["certainty"], "unknown");
+        assert_eq!(attempts[0]["unknown_reason"], "post_no_usable_answer");
+        assert_eq!(attempts[0]["command_id"], serde_json::Value::Null);
+    }
+
+    /// PC2: case b for `mark alpha` with the flag.
+    #[tokio::test]
+    #[cfg_attr(not(feature = "heavy-tests"), ignore)]
+    async fn client_submit_evidence_cli_pc2_marks_readback_404() {
+        use scripted_submit_peer::*;
+        let script = || {
+            script(
+                state(vec![change("alpha", "select", "not queued")]),
+                vec![
+                    ("POST", "/api/v2/commands".to_string(), Answer::Respond(202, record("set_execution_mark", "running"))),
+                    ("GET", format!("/api/v2/commands/{A}"), Answer::Respond(404, r#"{"error_code":"not_found","message":"no such command","correlation_id":"corr-scripted"}"#.to_string())),
+                ],
+            )
+        };
+        let (off, _) = run(script(), &["mark", "alpha", "--json"]).await;
+        let (on, seen) = run(script(), &["mark", "alpha", "--json", "--command-evidence"]).await;
+        assert_eq!(on.status.code(), Some(14), "PC2: exit");
+        let evidence = assert_off_on("PC2", &off, &on);
+        assert_eq!(
+            stdout_of(&off),
+            format!("{Q6_STDOUT}\n"),
+            "PC2: off equals Q6"
+        );
+        let attempt = &evidence["attempts"][0];
+        assert_eq!(attempt["command_id"], A);
+        assert_eq!(attempt["unknown_reason"], "readback_status");
+        assert_eq!(attempt["readback_status"], 404);
+        assert_eq!(
+            evidence["targets"],
+            serde_json::json!([{"change_id": "alpha", "status": "unknown", "attempts": [0]}])
+        );
+        assert_eq!(
+            seen.iter()
+                .filter(|r| r.path.starts_with("/api/v2/commands/"))
+                .count(),
+            1,
+            "PC2: one command GET"
+        );
+    }
+
+    /// PC3: Q1's arrangement with the flag.
+    #[tokio::test]
+    #[cfg_attr(not(feature = "heavy-tests"), ignore)]
+    async fn client_submit_evidence_cli_pc3_lifecycle_pre_admission_stale_exhaustion() {
+        let spy = SpyExecutor::new();
+        let api = ApiSpy::new();
+        let owner = Owner::start_intercepted(Some(spy.clone()), None, api.clone()).await;
+        owner.publish(snapshot("select", Vec::new()));
+        let advance =
+            |projection: Arc<Projection>, unrelated: &'static str| -> Box<dyn Fn() + Send + Sync> {
+                Box::new(move || {
+                    projection.apply_state(
+                        "test_snapshot",
+                        None,
+                        serde_json::json!({}),
+                        snapshot("select", vec![change(unrelated, "select", "not queued")]),
+                    );
+                })
+            };
+        api.inject_before_commands(vec![
+            advance(owner.projection.clone(), "unrelated-1"),
+            advance(owner.projection.clone(), "unrelated-2"),
+            advance(owner.projection.clone(), "unrelated-3"),
+        ]);
+        let output = control(&owner, &["start", "--command-evidence"]).await;
+        let parsed = envelope(&output);
+        assert_eq!(output.status.code(), Some(12), "PC3: exit");
+        assert_eq!(parsed["outcome"], "revision_conflict");
+        assert_eq!(parsed["detail"], serde_json::json!({}));
+        let attempts = parsed["command_evidence"]["attempts"].as_array().unwrap();
+        assert_eq!(attempts.len(), 3, "PC3: three attempts");
+        for attempt in attempts {
+            assert_eq!(attempt["certainty"], "refused_before_admission");
+            assert_eq!(attempt["code"], "stale_revision");
+            assert_eq!(attempt["command_id"], serde_json::Value::Null);
+        }
+        let exchanges = api.exchanges();
+        assert_eq!(exchanges.len(), 3);
+        assert_distinct_keys("PC3", &exchanges);
+        retire("PC3", owner).await;
+    }
+
+    /// PC4: Q3's arrangement with the flag.
+    #[tokio::test]
+    #[cfg_attr(not(feature = "heavy-tests"), ignore)]
+    async fn client_submit_evidence_cli_pc4_marks_partial_intent() {
+        let spy = SpyExecutor::new();
+        spy.script(vec![
+            Ok(ExecutionSummary::changed("marked alpha")),
+            Err(CommandFailure::new(
+                ErrorCode::TargetIneligible,
+                "beta cannot be marked right now",
+            )),
+        ]);
+        let api = ApiSpy::new();
+        let owner = Owner::start_intercepted(Some(spy.clone()), None, api.clone()).await;
+        owner.publish(snapshot(
+            "select",
+            vec![
+                change("alpha", "select", "not queued"),
+                change("beta", "select", "not queued"),
+                change("gamma", "select", "not queued"),
+            ],
+        ));
+        let output = control(
+            &owner,
+            &["mark", "alpha", "beta", "gamma", "--command-evidence"],
+        )
+        .await;
+        let parsed = envelope(&output);
+        assert_eq!(output.status.code(), Some(15), "PC4: exit");
+        assert_eq!(parsed["outcome"], "partial_intent");
+        let evidence = &parsed["command_evidence"];
+        let attempts = evidence["attempts"].as_array().unwrap();
+        assert_eq!(attempts.len(), 2, "PC4: two attempts");
+        let audit = parsed["detail"]["commands_submitted"].as_array().unwrap();
+        for (attempt, entry) in attempts.iter().zip(audit) {
+            assert_eq!(
+                attempt["command_id"], entry["command_id"],
+                "PC4: the owner-issued IDs"
+            );
+            assert_eq!(attempt["issued_by"], serde_json::json!(owner.instance_id()));
+        }
+        let statuses: Vec<&str> = evidence["targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["status"].as_str().unwrap())
+            .collect();
+        assert_eq!(statuses, ["settled", "not_settled", "not_attempted"]);
+        assert_eq!(api.exchanges().len(), 2, "PC4: no exchange for gamma");
+        retire("PC4", owner).await;
+    }
+
+    /// PC5: case l for `start` with the flag (scripted).
+    #[tokio::test]
+    #[cfg_attr(not(feature = "heavy-tests"), ignore)]
+    async fn client_submit_evidence_cli_pc5_admitted_stale_exhaustion() {
+        use scripted_submit_peer::*;
+        let ids = [
+            "c0ffee00000000000000000000000e11",
+            "c0ffee00000000000000000000000e12",
+            "c0ffee00000000000000000000000e13",
+        ];
+        let mut steps = Vec::new();
+        for id in ids {
+            steps.extend(observe("i-test", &state(Vec::new())));
+            steps.push((
+                "POST",
+                "/api/v2/commands".to_string(),
+                Answer::Respond(
+                    409,
+                    record_full(id, "i-test", "start", "failed", Some("stale_revision")),
+                ),
+            ));
+        }
+        let (output, seen) = run(steps, &["start", "--json", "--command-evidence"]).await;
+        let parsed: serde_json::Value = serde_json::from_str(stdout_of(&output).trim()).unwrap();
+        assert_eq!(output.status.code(), Some(12), "PC5: exit");
+        assert_eq!(parsed["detail"], serde_json::json!({}));
+        let listed: Vec<&str> = parsed["command_evidence"]["attempts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["command_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(listed, ids, "PC5: the three scripted IDs in order");
+        assert_eq!(seen.iter().filter(|r| r.method == "POST").count(), 3);
+    }
+
+    /// PC6: S-r1's script for `force-stop-change alpha` with the flag.
+    #[tokio::test]
+    #[cfg_attr(not(feature = "heavy-tests"), ignore)]
+    async fn client_submit_evidence_cli_pc6_restart_at_reobservation() {
+        use scripted_submit_peer::*;
+        let alpha = state(vec![killable("alpha", "running", "applying")]);
+        let mut steps = observe("i-test", &alpha);
+        steps.push((
+            "POST",
+            "/api/v2/commands".to_string(),
+            Answer::Respond(
+                409,
+                record_full(
+                    A,
+                    "i-test",
+                    "force_stop_change",
+                    "failed",
+                    Some("stale_revision"),
+                ),
+            ),
+        ));
+        steps.extend(observe("i-replacement", &alpha));
+        let (output, seen) = run(
+            steps,
+            &["force-stop-change", "alpha", "--json", "--command-evidence"],
+        )
+        .await;
+        let parsed: serde_json::Value = serde_json::from_str(stdout_of(&output).trim()).unwrap();
+        assert_eq!(output.status.code(), Some(8), "PC6: exit");
+        assert_eq!(parsed["outcome"], "owner_restarted");
+        assert!(
+            parsed["detail"].get("commands_submitted").is_none(),
+            "PC6: no commands_submitted"
+        );
+        assert_eq!(
+            parsed["command_evidence"]["attempts"][0]["command_id"], A,
+            "PC6: the admitted ID"
+        );
+        assert_eq!(seen.len(), 11, "PC6: nothing after the second observation");
+    }
+
+    /// PC7: the flag's usage refusals contact nothing.
+    #[tokio::test]
+    #[cfg_attr(not(feature = "heavy-tests"), ignore)]
+    async fn client_submit_evidence_cli_pc7_usage_refusals_contact_nothing() {
+        use scripted_submit_peer::*;
+        let invocations: Vec<Vec<String>> = [
+            vec!["start", "--command-evidence"],
+            vec![
+                "refresh-proposal",
+                "alpha",
+                "--source-ref",
+                "X",
+                "--dry-run",
+                "--json",
+                "--command-evidence",
+            ],
+            vec!["status", "--json", "--command-evidence"],
+            vec!["wait", "alpha", "--json", "--command-evidence"],
+            vec![
+                "subscribe",
+                "get",
+                "alpha",
+                "--instance-id",
+                "I",
+                "--json",
+                "--command-evidence",
+            ],
+            vec![
+                "subscribe",
+                "clear",
+                "alpha",
+                "--instance-id",
+                "I",
+                "--json",
+                "--command-evidence",
+            ],
+        ]
+        .into_iter()
+        .map(|tail| tail.into_iter().map(str::to_string).collect())
+        .collect();
+        let (outputs, seen) = run_many(Vec::new(), invocations, &[]).await;
+        for (index, output) in outputs.iter().enumerate() {
+            assert_eq!(
+                output.status.code(),
+                Some(2),
+                "PC7[{index}]: the usage status"
+            );
+            if index > 0 {
+                let parsed: serde_json::Value =
+                    serde_json::from_str(stdout_of(output).trim()).unwrap();
+                assert_eq!(parsed["outcome"], "usage_error", "PC7[{index}]");
+                assert!(
+                    parsed.get("command_evidence").is_none(),
+                    "PC7[{index}]: no evidence"
+                );
+            }
+        }
+        assert!(seen.is_empty(), "PC7: zero requests");
+    }
+
+    /// PC9: L-d1's script, off then on.
+    #[tokio::test]
+    #[cfg_attr(not(feature = "heavy-tests"), ignore)]
+    async fn client_submit_evidence_cli_pc9_foreign_id_readback() {
+        use scripted_submit_peer::*;
+        const A1: &str = "c0ffee00000000000000000000000a01";
+        const B1: &str = "badd0000000000000000000000000b01";
+        const GUARDED: &str = r#"{"schema_version":1,"ok":false,"operation":"control_start","outcome":"command_failed","instance_id":"i-test","message":"command 'c0ffee00000000000000000000000a01' readback named a different command; its effect is unknown and no second command was submitted","detail":{"action":"start","commands_submitted":[{"command":"start","command_id":"c0ffee00000000000000000000000a01"}]}}"#;
+        const WITHDRAWN: &str = r#"{"schema_version":1,"ok":true,"operation":"control_start","outcome":"accepted","instance_id":"i-test","message":"the owner accepted the shared 'start' intent","detail":{"action":"start","command_state":"succeeded","commands_submitted":[{"command":"start","command_id":"c0ffee00000000000000000000000a01"}],"detail":null,"result_revision":2}}"#;
+        assert_ne!((GUARDED, 14), (WITHDRAWN, 0), "PC9: columns differ");
+        let (literal, exit) = if FOREIGN_ID_GUARD_INSTALLED {
+            (GUARDED, 14)
+        } else {
+            (WITHDRAWN, 0)
+        };
+        let script = || {
+            script(
+                state(Vec::new()),
+                vec![
+                    (
+                        "POST",
+                        "/api/v2/commands".to_string(),
+                        Answer::Respond(202, record_full(A1, "i-test", "start", "running", None)),
+                    ),
+                    (
+                        "GET",
+                        format!("/api/v2/commands/{A1}"),
+                        Answer::Respond(200, record_full(B1, "i-test", "start", "succeeded", None)),
+                    ),
+                ],
+            )
+        };
+        let (off, off_seen) = run(script(), &["start", "--json"]).await;
+        let (on, on_seen) = run(script(), &["start", "--json", "--command-evidence"]).await;
+        assert_eq!(off.status.code(), Some(exit), "PC9: exit");
+        assert_eq!(stdout_of(&off), format!("{literal}\n"), "PC9: off stdout");
+        let evidence = assert_off_on("PC9", &off, &on);
+        for seen in [&off_seen, &on_seen] {
+            let gets: Vec<&str> = seen
+                .iter()
+                .filter(|r| r.path.starts_with("/api/v2/commands/"))
+                .map(|r| r.path.as_str())
+                .collect();
+            assert_eq!(
+                gets,
+                [format!("/api/v2/commands/{A1}").as_str()],
+                "PC9: one GET for A"
+            );
+        }
+        assert_eq!(
+            evidence["attempts"][0]["unknown_reason"],
+            "readback_identity_mismatch"
+        );
+        assert_eq!(evidence["attempts"][0]["command_id"], A1);
+        assert!(
+            !stdout_of(&off).contains(B1) && !stdout_of(&on).contains(B1),
+            "PC9: B absent"
+        );
+    }
+
+    /// PC10: an absent configured token is the base refusal, without evidence.
+    #[tokio::test]
+    #[cfg_attr(not(feature = "heavy-tests"), ignore)]
+    async fn client_submit_evidence_cli_pc10_connection_refusal_has_no_evidence() {
+        use scripted_submit_peer::*;
+        const VAR: &str = "CFLX_PC10_ABSENT_TOKEN";
+        let invocations: Vec<Vec<String>> = [
+            vec!["--auth-token-env", VAR, "start", "--json"],
+            vec![
+                "--auth-token-env",
+                VAR,
+                "start",
+                "--json",
+                "--command-evidence",
+            ],
+        ]
+        .into_iter()
+        .map(|tail| tail.into_iter().map(str::to_string).collect())
+        .collect();
+        let (outputs, seen) = run_many(Vec::new(), invocations, &[VAR]).await;
+        assert_eq!(
+            outputs[0].status.code(),
+            Some(5),
+            "PC10: authentication_failed"
+        );
+        assert_eq!(
+            stdout_of(&outputs[0]),
+            stdout_of(&outputs[1]),
+            "PC10: identical output"
+        );
+        assert_eq!(
+            stderr_of(&outputs[0]),
+            stderr_of(&outputs[1]),
+            "PC10: identical stderr"
+        );
+        assert_eq!(outputs[0].status.code(), outputs[1].status.code());
+        assert!(
+            !stdout_of(&outputs[1]).contains("command_evidence"),
+            "PC10: no synthetic report"
+        );
+        assert!(seen.is_empty(), "PC10: zero requests");
     }
 
     const Q6_STDOUT: &str = r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"command_failed","instance_id":"i-test","change_id":"alpha","message":"no such command (not_found)","detail":{"action":"mark","commands_submitted":[{"change_id":"alpha","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000e01"}],"targets":[]}}"#;
@@ -8914,6 +9447,48 @@ mod candidate_proposal_refresh {
         let proxy_root = proxy_dir.path().to_path_buf();
         drop(proxy_dir);
         assert!(!proxy_root.exists(), "Q4: the proxy root must be removed");
+        owner.stop().await;
+    }
+
+    /// PC8 (acceptance-matrix section 12.1; gate PC): Q4's arrangement with
+    /// the evidence flag.
+    #[tokio::test]
+    #[cfg_attr(not(feature = "heavy-tests"), ignore)]
+    async fn client_submit_evidence_cli_pc8_refresh_refused_record() {
+        let candidate = Candidate::new();
+        let owner = Owner::start(&candidate, true).await;
+        let head = candidate.head();
+        let source = git(&candidate.root, &["rev-parse", "develop"]);
+        candidate.hook("echo refused-by-hook >&2\nexit 1");
+        let output = owner
+            .cli(
+                candidate.dir.path(),
+                &[
+                    "refresh-proposal",
+                    CHANGE,
+                    "--source-ref",
+                    "develop",
+                    "--expected-source",
+                    &source,
+                    "--expected-head",
+                    &head,
+                    "--json",
+                    "--command-evidence",
+                ],
+            )
+            .await;
+        let refused = envelope(&output);
+        assert_eq!(output.status.code(), Some(28), "PC8: exit");
+        assert_eq!(refused["outcome"], "refresh_refused", "PC8: {refused}");
+        let attempts = refused["command_evidence"]["attempts"].as_array().unwrap();
+        assert_eq!(attempts.len(), 1, "PC8: one attempt");
+        assert_eq!(attempts[0]["certainty"], "settled_failure");
+        assert_eq!(attempts[0]["code"], "refresh_refused");
+        assert_eq!(
+            attempts[0]["command_id"], refused["detail"]["commands_submitted"][0]["command_id"],
+            "PC8: the owner-issued ID"
+        );
+        assert!(attempts[0]["command_id"].is_string());
         owner.stop().await;
     }
 
