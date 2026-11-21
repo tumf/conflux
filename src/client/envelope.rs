@@ -1983,7 +1983,8 @@ pub(crate) mod client_submit_legacy {
 ///
 /// They build ledgers through the real observer and call the projection; no
 /// I/O.
-#[cfg(all(test, feature = "web-monitoring"))]
+#[cfg(test)]
+#[cfg(feature = "web-monitoring")]
 mod client_submit_evidence {
     use super::client_submit_legacy::{FrozenEnvelope, FIXTURES};
     use super::*;

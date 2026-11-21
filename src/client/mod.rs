@@ -1177,7 +1177,8 @@ mod tests {
 ///
 /// They parse argument vectors and read the parsed opt-in; nothing here
 /// opens a socket, builds a `Connection`, or resolves a token.
-#[cfg(all(test, feature = "web-monitoring"))]
+#[cfg(test)]
+#[cfg(feature = "web-monitoring")]
 mod client_submit_evidence {
     use super::*;
     use crate::cli::{Cli, Commands};
@@ -1329,7 +1330,7 @@ mod client_submit_evidence {
         }
     }
 
-    /// EV-A5: evidence is off unless requested, for every verb and for `mcp`.
+    /// EV-A5: evidence is off unless requested; MCP parsing belongs to MV1.
     #[test]
     fn evidence_is_off_by_default() {
         for verb in MUTATING {
@@ -1345,17 +1346,6 @@ mod client_submit_evidence {
                 !wants_evidence(&client(&verb).unwrap().command),
                 "EV-A5 {verb:?}"
             );
-        }
-        match client(&["client", "mcp"]).unwrap().command {
-            ClientCommands::Mcp(mcp) => assert!(!mcp.command_evidence, "EV-A5: mcp"),
-            _ => unreachable!(),
-        }
-        match client(&["client", "mcp", "--command-evidence"])
-            .unwrap()
-            .command
-        {
-            ClientCommands::Mcp(mcp) => assert!(mcp.command_evidence, "EV-A5: mcp opt-in parses"),
-            _ => unreachable!(),
         }
     }
 }
