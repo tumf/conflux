@@ -859,3 +859,572 @@ pub(crate) fn project(
         targets,
     }
 }
+
+/// Pure typed rows P1 and P2 (acceptance-matrix section 5.3; gate T).
+#[cfg(test)]
+mod client_submit_typed {
+    use super::*;
+
+    const I: &str = "i-test";
+    const O: &str = "i-replacement";
+    const A: &str = "c0ffee00000000000000000000000c01";
+    const B: &str = "badd0000000000000000000000000b01";
+
+    fn record(
+        id: &str,
+        instance: &str,
+        state: CommandState,
+        code: Option<ErrorCode>,
+    ) -> CommandRecord {
+        CommandRecord {
+            command_id: id.to_string(),
+            instance_id: instance.to_string(),
+            command_type: "start".to_string(),
+            state,
+            expected_revision: 1,
+            result_revision: None,
+            correlation_id: "corr".to_string(),
+            idempotency_key: "key".to_string(),
+            created_at: "2026-11-21T00:00:00Z".to_string(),
+            completed_at: None,
+            detail: Some("owner-supplied detail".to_string()),
+            error_code: code,
+            result: None,
+        }
+    }
+
+    /// One recorded step of a constructed attempt.
+    #[derive(Clone)]
+    #[allow(clippy::large_enum_variant)] // Test-only constructed sequences.
+    enum Step {
+        Answer(u16),
+        Record(CommandRecord),
+        Event(ObservedEvent),
+    }
+
+    fn run(steps: &[Step]) -> SubmitAttempt {
+        let mut ledger = SubmitLedger::default();
+        {
+            let mut observer = ledger.begin("start", None, "cflx-client-key", 1, I);
+            for step in steps {
+                match step {
+                    Step::Answer(status) => observer.on_post_answer(*status),
+                    Step::Record(record) => observer.on_record(record),
+                    Step::Event(event) => observer.on_event(*event),
+                }
+            }
+        }
+        ledger.attempts()[0].clone()
+    }
+
+    fn classify(
+        attempt: &SubmitAttempt,
+    ) -> Option<(EffectCertainty, Option<usize>, Option<String>)> {
+        classify_attempt(&ClassifierInputs {
+            expected_instance: &attempt.expected_instance,
+            handle: attempt.handle.as_ref(),
+            post: attempt.post,
+            admission: attempt.admission,
+            initial_state: attempt.initial_state,
+            initial_error_code: attempt.initial_error_code,
+            readbacks: &attempt.readbacks,
+            boundary: attempt.boundary,
+        })
+    }
+
+    fn running_a() -> Step {
+        Step::Record(record(A, I, CommandState::Running, None))
+    }
+
+    /// One row of design.md 2.1 (and 9.3): its steps, truth, deciding event,
+    /// and the legacy kind the delivered combination returns for it.
+    /// One P1 row: name, steps, truth, deciding event, delivered legacy kind.
+    type Row = (
+        &'static str,
+        Vec<Step>,
+        EffectCertainty,
+        Option<usize>,
+        LegacyKind,
+    );
+
+    fn rows() -> Vec<Row> {
+        use EffectCertainty as E;
+        use UnknownStage as U;
+        let mut rows = vec![
+            (
+                "not encodable",
+                vec![Step::Event(ObservedEvent::PostNotSent(
+                    NotSentReason::NotEncodable,
+                ))],
+                E::NotSubmitted,
+                None,
+                LegacyKind::Failed,
+            ),
+            (
+                "not listening",
+                vec![Step::Event(ObservedEvent::PostNotSent(
+                    NotSentReason::NotListening,
+                ))],
+                E::NotSubmitted,
+                None,
+                LegacyKind::Transport,
+            ),
+            (
+                "auth 401",
+                vec![
+                    Step::Answer(401),
+                    Step::Event(ObservedEvent::PostAuthRefusal(401)),
+                ],
+                E::RefusedBeforeAdmission { code: None },
+                Some(0),
+                LegacyKind::Unauthenticated,
+            ),
+            (
+                "auth 403",
+                vec![
+                    Step::Answer(403),
+                    Step::Event(ObservedEvent::PostAuthRefusal(403)),
+                ],
+                E::RefusedBeforeAdmission { code: None },
+                Some(0),
+                LegacyKind::Unauthenticated,
+            ),
+            (
+                "typed stale",
+                vec![
+                    Step::Answer(409),
+                    Step::Event(ObservedEvent::PostTypedError {
+                        code: ErrorCode::StaleRevision,
+                        current_revision: Some(7),
+                    }),
+                ],
+                E::RefusedBeforeAdmission {
+                    code: Some(ErrorCode::StaleRevision),
+                },
+                Some(0),
+                LegacyKind::Stale,
+            ),
+            (
+                "typed executor",
+                vec![
+                    Step::Answer(409),
+                    Step::Event(ObservedEvent::PostTypedError {
+                        code: ErrorCode::CommandExecutorUnbound,
+                        current_revision: None,
+                    }),
+                ],
+                E::RefusedBeforeAdmission {
+                    code: Some(ErrorCode::CommandExecutorUnbound),
+                },
+                Some(0),
+                LegacyKind::ExecutorUnbound,
+            ),
+            (
+                "typed unmapped",
+                vec![
+                    Step::Answer(422),
+                    Step::Event(ObservedEvent::PostTypedError {
+                        code: ErrorCode::ValidationFailed,
+                        current_revision: None,
+                    }),
+                ],
+                E::Unknown(U::PostTypedUnmapped),
+                Some(0),
+                LegacyKind::Failed,
+            ),
+            (
+                "untyped",
+                vec![
+                    Step::Answer(500),
+                    Step::Event(ObservedEvent::PostUntyped(500)),
+                ],
+                E::Unknown(U::PostUntyped),
+                Some(0),
+                LegacyKind::Failed,
+            ),
+            (
+                "foreign initial",
+                vec![
+                    Step::Answer(202),
+                    Step::Record(record(A, O, CommandState::Running, None)),
+                ],
+                E::Unknown(U::ForeignInitialRecord),
+                Some(0),
+                LegacyKind::Restarted,
+            ),
+            (
+                "succeeded",
+                vec![
+                    Step::Answer(200),
+                    Step::Record(record(A, I, CommandState::Succeeded, None)),
+                ],
+                E::SettledSuccess { no_op: false },
+                Some(0),
+                LegacyKind::Ok,
+            ),
+            (
+                "no_op",
+                vec![
+                    Step::Answer(200),
+                    Step::Record(record(A, I, CommandState::NoOp, None)),
+                ],
+                E::SettledSuccess { no_op: true },
+                Some(0),
+                LegacyKind::Ok,
+            ),
+            (
+                "record stale",
+                vec![
+                    Step::Answer(409),
+                    Step::Record(record(
+                        A,
+                        I,
+                        CommandState::Failed,
+                        Some(ErrorCode::StaleRevision),
+                    )),
+                ],
+                E::SettledFailure {
+                    code: Some(ErrorCode::StaleRevision),
+                },
+                Some(0),
+                LegacyKind::Stale,
+            ),
+            (
+                "record refused",
+                vec![
+                    Step::Answer(409),
+                    Step::Record(record(
+                        A,
+                        I,
+                        CommandState::Failed,
+                        Some(ErrorCode::RefreshRefused),
+                    )),
+                ],
+                E::SettledFailure {
+                    code: Some(ErrorCode::RefreshRefused),
+                },
+                Some(0),
+                LegacyKind::Refused,
+            ),
+            (
+                "record executor",
+                vec![
+                    Step::Answer(409),
+                    Step::Record(record(
+                        A,
+                        I,
+                        CommandState::Failed,
+                        Some(ErrorCode::CommandExecutorUnbound),
+                    )),
+                ],
+                E::SettledFailure {
+                    code: Some(ErrorCode::CommandExecutorUnbound),
+                },
+                Some(0),
+                LegacyKind::ExecutorUnbound,
+            ),
+            (
+                "record uncoded",
+                vec![
+                    Step::Answer(409),
+                    Step::Record(record(A, I, CommandState::Failed, None)),
+                ],
+                E::SettledFailure { code: None },
+                Some(0),
+                LegacyKind::Failed,
+            ),
+            (
+                "readback stale",
+                vec![
+                    Step::Answer(202),
+                    running_a(),
+                    Step::Record(record(
+                        A,
+                        I,
+                        CommandState::Failed,
+                        Some(ErrorCode::StaleRevision),
+                    )),
+                ],
+                E::SettledFailure {
+                    code: Some(ErrorCode::StaleRevision),
+                },
+                Some(1),
+                LegacyKind::Stale,
+            ),
+            (
+                "deadline",
+                vec![
+                    Step::Answer(202),
+                    running_a(),
+                    running_a(),
+                    Step::Event(ObservedEvent::RunningAtDeadline),
+                ],
+                E::Unknown(U::RunningAtDeadline),
+                Some(1),
+                LegacyKind::Failed,
+            ),
+            (
+                "readback 404",
+                vec![
+                    Step::Answer(202),
+                    running_a(),
+                    Step::Event(ObservedEvent::ReadbackStatus(404)),
+                ],
+                E::Unknown(U::ReadbackStatus(404)),
+                Some(1),
+                LegacyKind::Failed,
+            ),
+            (
+                "readback malformed",
+                vec![
+                    Step::Answer(202),
+                    running_a(),
+                    Step::Event(ObservedEvent::ReadbackMalformed),
+                ],
+                E::Unknown(U::ReadbackMalformed),
+                Some(1),
+                LegacyKind::Failed,
+            ),
+            (
+                "readback transport",
+                vec![
+                    Step::Answer(202),
+                    running_a(),
+                    Step::Event(ObservedEvent::ReadbackTransport(TransportKind::Io)),
+                ],
+                E::Unknown(U::ReadbackTransport),
+                Some(1),
+                LegacyKind::Transport,
+            ),
+            (
+                "readback other incarnation",
+                vec![
+                    Step::Answer(202),
+                    running_a(),
+                    Step::Record(record(B, O, CommandState::Succeeded, None)),
+                ],
+                E::Unknown(U::ReadbackForeignIncarnation),
+                Some(1),
+                LegacyKind::Restarted,
+            ),
+        ];
+        for kind in [
+            TransportKind::Timeout,
+            TransportKind::Io,
+            TransportKind::Protocol,
+            TransportKind::TooLarge,
+        ] {
+            rows.push((
+                "post transport",
+                vec![Step::Event(ObservedEvent::PostNoUsableAnswer(kind))],
+                E::Unknown(U::PostNoUsableAnswer),
+                Some(0),
+                LegacyKind::Transport,
+            ));
+        }
+        for code in [
+            ErrorCode::LifecycleConflict,
+            ErrorCode::TargetIneligible,
+            ErrorCode::RootBusy,
+            ErrorCode::NotFound,
+        ] {
+            rows.push((
+                "typed eligibility",
+                vec![
+                    Step::Answer(409),
+                    Step::Event(ObservedEvent::PostTypedError {
+                        code,
+                        current_revision: None,
+                    }),
+                ],
+                E::RefusedBeforeAdmission { code: Some(code) },
+                Some(0),
+                LegacyKind::Ineligible,
+            ));
+        }
+        for code in [
+            ErrorCode::LifecycleConflict,
+            ErrorCode::TargetIneligible,
+            ErrorCode::RootBusy,
+        ] {
+            rows.push((
+                "record eligibility",
+                vec![
+                    Step::Answer(409),
+                    Step::Record(record(A, I, CommandState::Failed, Some(code))),
+                ],
+                E::SettledFailure { code: Some(code) },
+                Some(0),
+                LegacyKind::Ineligible,
+            ));
+        }
+        // Every foreign-ID state of design.md 9.3 on the expected incarnation.
+        for (state, code) in [
+            (CommandState::Running, None),
+            (CommandState::Succeeded, None),
+            (CommandState::NoOp, None),
+            (CommandState::Failed, Some(ErrorCode::StaleRevision)),
+            (CommandState::Failed, Some(ErrorCode::RefreshRefused)),
+            (CommandState::Failed, Some(ErrorCode::TargetIneligible)),
+            (
+                CommandState::Failed,
+                Some(ErrorCode::CommandExecutorUnbound),
+            ),
+            (CommandState::Failed, Some(ErrorCode::InternalError)),
+            (CommandState::Failed, None),
+        ] {
+            rows.push((
+                "foreign id",
+                vec![
+                    Step::Answer(202),
+                    running_a(),
+                    Step::Record(record(B, I, state, code)),
+                ],
+                E::Unknown(U::ReadbackIdentityMismatch),
+                Some(1),
+                LegacyKind::Failed,
+            ));
+        }
+        rows
+    }
+
+    /// P1: totality, the latch, agreement with the delivered legacy kind, and
+    /// the structural absence of any control value.
+    #[test]
+    fn p1_classification_is_total_latched_and_agrees_with_the_legacy_kind() {
+        use EffectCertainty as E;
+        for (name, steps, truth, event, legacy) in rows() {
+            let attempt = run(&steps);
+            assert_eq!(attempt.certainty, Some(truth), "P1 {name}: truth");
+            assert_eq!(attempt.truth_event, event, "P1 {name}: deciding event");
+            let classified = classify(&attempt).expect("a decisive sequence");
+            assert_eq!(
+                classified.0, truth,
+                "P1 {name}: pure classifier equals the observer"
+            );
+            assert_eq!(classified.1, event, "P1 {name}: pure event index");
+            let stale = matches!(
+                truth,
+                E::RefusedBeforeAdmission {
+                    code: Some(ErrorCode::StaleRevision)
+                } | E::SettledFailure {
+                    code: Some(ErrorCode::StaleRevision)
+                }
+            );
+            assert_eq!(
+                legacy == LegacyKind::Stale,
+                stale,
+                "P1 {name}: Stale ⇔ definitive stale"
+            );
+            assert_eq!(
+                legacy == LegacyKind::Ok,
+                matches!(truth, E::SettledSuccess { .. }),
+                "P1 {name}: Ok ⇔ SettledSuccess"
+            );
+            if name == "deadline" {
+                assert_eq!(
+                    attempt.readbacks.len(),
+                    1,
+                    "P1: the deadline adds no readback"
+                );
+            }
+            // Latch: later events never rewrite the truth.
+            if truth != E::NotSubmitted && attempt.handle.is_some() {
+                let mut later = steps.clone();
+                later.push(Step::Record(record(A, I, CommandState::Succeeded, None)));
+                later.push(Step::Record(record(A, O, CommandState::Succeeded, None)));
+                later.push(Step::Event(ObservedEvent::ReadbackStatus(500)));
+                let latched = run(&later);
+                assert_eq!(
+                    latched.certainty, attempt.certainty,
+                    "P1 {name}: latched truth"
+                );
+                assert_eq!(
+                    latched.truth_event, attempt.truth_event,
+                    "P1 {name}: latched event"
+                );
+                assert_eq!(
+                    latched.truth_incarnation, attempt.truth_incarnation,
+                    "P1 {name}: latched incarnation"
+                );
+                assert_eq!(
+                    latched.observed_instance.as_deref(),
+                    Some(O),
+                    "P1 {name}: observed later"
+                );
+                assert_eq!(
+                    latched.handle, attempt.handle,
+                    "P1 {name}: handle immutable"
+                );
+            }
+        }
+        // An empty or identity-matching Running prefix is private pending.
+        assert_eq!(run(&[]).certainty, None, "P1: nothing recorded");
+        assert_eq!(
+            run(&[Step::Answer(202)]).certainty,
+            None,
+            "P1: an answer without a body"
+        );
+        let pending = run(&[Step::Answer(202), running_a(), running_a()]);
+        assert_eq!(
+            pending.certainty, None,
+            "P1: a matching Running prefix decides nothing"
+        );
+        assert_eq!(classify(&pending), None);
+        // A record differing in both identities is a foreign incarnation.
+        let both = run(&[
+            Step::Answer(202),
+            running_a(),
+            Step::Record(record(B, O, CommandState::Running, None)),
+        ]);
+        assert_eq!(
+            both.certainty,
+            Some(E::Unknown(UnknownStage::ReadbackForeignIncarnation))
+        );
+        assert_eq!(both.truth_incarnation.as_deref(), Some(O));
+        // Structural: every observer method returns `()`.
+        let mut ledger = SubmitLedger::default();
+        let mut observer = ledger.begin("start", None, "k", 1, I);
+        let _: () = observer.on_post_answer(202);
+        let _: () = observer.on_record(&record(A, I, CommandState::Running, None));
+        let _: () = observer.on_event(ObservedEvent::RunningAtDeadline);
+        let _: () = observer.on_end(LegacyBasis {
+            kind: LegacyKind::Failed,
+            message: String::new(),
+        });
+    }
+
+    /// P2: the audit cross-check projections over handle, no handle, handle.
+    #[test]
+    fn p2_legacy_audit_and_its_complement() {
+        let mut ledger = SubmitLedger::default();
+        for (id, admitted) in [("c1", true), ("", false), ("c3", true)] {
+            let mut observer = ledger.begin("set_execution_mark", Some("alpha"), "k", 1, I);
+            if admitted {
+                observer.on_post_answer(200);
+                observer.on_record(&record(id, I, CommandState::Succeeded, None));
+            } else {
+                observer.on_event(ObservedEvent::PostNoUsableAnswer(TransportKind::Io));
+            }
+        }
+        let entry = |id: &str| serde_json::json!({"change_id": "alpha", "command": "set_execution_mark", "command_id": id});
+        assert_eq!(
+            ledger.legacy_audit(AuditScope::LastAttempt),
+            vec![entry("c3")]
+        );
+        assert_eq!(
+            ledger.legacy_audit(AuditScope::Invocation),
+            vec![entry("c1"), entry("c3")]
+        );
+        let dropped = ledger.dropped_by_legacy(AuditScope::LastAttempt);
+        assert_eq!(
+            dropped,
+            vec![CommandHandle {
+                command_id: "c1".to_string(),
+                issued_by: I.to_string()
+            }],
+            "P2: the complement of LastAttempt"
+        );
+        assert!(ledger.dropped_by_legacy(AuditScope::Invocation).is_empty());
+    }
+}

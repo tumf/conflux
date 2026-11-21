@@ -8196,3 +8196,938 @@ pub(crate) mod client_guardcfg_base {
         .await;
     }
 }
+
+/// Typed rows of gate T in `control.rs` (acceptance-matrix sections 5,
+/// 5.1, 5.3): P4, the core rows C01–C32, and the typed caller rows.
+#[cfg(test)]
+mod client_submit_typed {
+    use super::certainty_harness::*;
+    use super::foreign_id_fixture::{self as fx, ScriptStep, GUARD_INSTALLED};
+    use super::*;
+    use crate::client::certainty::{
+        AdmissionEvidence, CommandHandle, EffectCertainty, PostStage, ReadbackEvent, SubmitAttempt,
+        UnknownStage,
+    };
+    use crate::web::remote_control_api::dto::{CommandState, ErrorCode};
+    use std::time::Duration;
+
+    // ── Core rows C01–C32 ───────────────────────────────────────────────────
+
+    /// How a core row's peer is scripted.
+    #[derive(Clone)]
+    enum Script {
+        Owner(Owner),
+        Steps(&'static [ScriptStep]),
+        /// Nothing listens at the socket under this row-owned root.
+        Absent(std::path::PathBuf),
+    }
+
+    /// The bound every core row runs under; the deadline row uses `SHORT`.
+    const CORE_BOUND: Duration = Duration::from_secs(2);
+
+    /// Run one `start` submission against a fresh peer through either entry
+    /// point and return the rendered result, the audit, the capture, and the
+    /// ledger the typed entry point filled (empty for the legacy one).
+    async fn submit_once(
+        script: &Script,
+        bound: Duration,
+        typed: bool,
+    ) -> (
+        String,
+        Result<CommandRecord, SubmitFailure>,
+        Vec<serde_json::Value>,
+        Vec<Captured>,
+        SubmitLedger,
+    ) {
+        let (peer, connection) = match script {
+            Script::Owner(owner) => {
+                let peer = Peer::start(owner.clone().script());
+                let connection = peer.connection();
+                (Some(peer), connection)
+            }
+            Script::Steps(steps) => {
+                let peer = Peer::steps(steps);
+                let connection = peer.connection();
+                (Some(peer), connection)
+            }
+            Script::Absent(socket) => (
+                None,
+                crate::client::session::connection_with_token_for_test(socket.clone(), TOKEN),
+            ),
+        };
+        let mut audit = Vec::new();
+        let mut ledger = SubmitLedger::default();
+        let result = if typed {
+            guarded(submit_recorded(
+                &connection,
+                CommandSpec::Start,
+                "start",
+                None,
+                1,
+                I,
+                bound,
+                &mut audit,
+                &mut ledger,
+            ))
+            .await
+        } else {
+            guarded(submit_and_settle_within(
+                &connection,
+                CommandSpec::Start,
+                "start",
+                None,
+                1,
+                I,
+                &mut audit,
+                bound,
+            ))
+            .await
+        };
+        let captured = match peer {
+            Some(peer) => peer.finish().await,
+            None => Vec::new(),
+        };
+        (render(&result), result, audit, captured, ledger)
+    }
+
+    /// The prerequisite's rendering of the helper's return value.
+    fn render(result: &Result<CommandRecord, SubmitFailure>) -> String {
+        match result {
+            Ok(record) => format!(
+                "ok {} {} {}",
+                serde_json::to_value(record.state)
+                    .unwrap()
+                    .as_str()
+                    .unwrap(),
+                record.command_id,
+                record.instance_id
+            ),
+            Err(SubmitFailure::Stale { current }) => format!("stale {current:?}"),
+            Err(SubmitFailure::ExecutorUnbound(message)) => format!("executor_unbound: {message}"),
+            Err(SubmitFailure::Ineligible(message)) => format!("ineligible: {message}"),
+            Err(SubmitFailure::Failed(message)) => format!("failed: {message}"),
+            Err(SubmitFailure::Restarted(observed)) => format!("restarted: {observed}"),
+            Err(SubmitFailure::Unauthenticated(message)) => format!("unauthenticated: {message}"),
+            Err(SubmitFailure::Transport(message)) => format!("transport: {message}"),
+            Err(SubmitFailure::Refused(record)) => {
+                let result_detail = match &record.result {
+                    Some(crate::web::remote_control_api::dto::CommandResult::RefreshProposal(
+                        result,
+                    )) => result.detail.clone().unwrap_or_default(),
+                    _ => String::new(),
+                };
+                format!(
+                    "refused: {} detail={} result={result_detail}",
+                    record.command_id,
+                    record.detail.clone().unwrap_or_default()
+                )
+            }
+        }
+    }
+
+    /// The legacy kind a returned value has.
+    fn kind_of(
+        result: &Result<CommandRecord, SubmitFailure>,
+    ) -> crate::client::certainty::LegacyKind {
+        use crate::client::certainty::LegacyKind as K;
+        match result {
+            Ok(_) => K::Ok,
+            Err(SubmitFailure::Stale { .. }) => K::Stale,
+            Err(SubmitFailure::ExecutorUnbound(_)) => K::ExecutorUnbound,
+            Err(SubmitFailure::Ineligible(_)) => K::Ineligible,
+            Err(SubmitFailure::Failed(_)) => K::Failed,
+            Err(SubmitFailure::Restarted(_)) => K::Restarted,
+            Err(SubmitFailure::Unauthenticated(_)) => K::Unauthenticated,
+            Err(SubmitFailure::Transport(_)) => K::Transport,
+            Err(SubmitFailure::Refused(_)) => K::Refused,
+        }
+    }
+
+    /// Assertions every typed attempt shares (acceptance-matrix section 3).
+    pub(super) fn assert_finalized(
+        row: &str,
+        attempt: &SubmitAttempt,
+        result: &Result<CommandRecord, SubmitFailure>,
+    ) {
+        assert!(attempt.post.is_some(), "{row}: post stage finalized");
+        assert!(attempt.certainty.is_some(), "{row}: truth finalized");
+        assert_eq!(attempt.ends, 1, "{row}: exactly one outer on_end");
+        let legacy = attempt
+            .legacy
+            .as_ref()
+            .expect("{row}: legacy basis recorded");
+        assert_eq!(
+            legacy.kind,
+            kind_of(result),
+            "{row}: legacy kind is the returned value's"
+        );
+        assert_eq!(
+            legacy.message,
+            match result {
+                Ok(_) => String::new(),
+                Err(failure) => failure.message(),
+            },
+            "{row}: legacy message is the returned value's"
+        );
+        assert_eq!(
+            attempt.handle.is_some(),
+            attempt.admission == AdmissionEvidence::Record,
+            "{row}: handle ⇔ record admission"
+        );
+    }
+
+    struct CoreRow {
+        id: &'static str,
+        script: Script,
+        bound: Duration,
+        truth: EffectCertainty,
+        /// `None`: the deciding index depends on timing (the deadline row).
+        event: Option<Option<usize>>,
+        legacy: crate::client::certainty::LegacyKind,
+    }
+
+    async fn core_row(row: CoreRow) -> (SubmitAttempt, Vec<Captured>, String) {
+        let id = row.id;
+        let (typed_render, typed_result, typed_audit, typed_captured, ledger) =
+            submit_once(&row.script, row.bound, true).await;
+        let (legacy_render, _legacy_result, legacy_audit, legacy_captured, _) =
+            submit_once(&row.script, row.bound, false).await;
+        assert_eq!(ledger.attempts().len(), 1, "{id}: one attempt");
+        let attempt = ledger.attempts()[0].clone();
+        assert_finalized(id, &attempt, &typed_result);
+        assert_eq!(attempt.certainty, Some(row.truth), "{id}: truth");
+        if let Some(event) = row.event {
+            assert_eq!(attempt.truth_event, event, "{id}: deciding event");
+        }
+        assert_eq!(
+            attempt.legacy.as_ref().unwrap().kind,
+            row.legacy,
+            "{id}: legacy column"
+        );
+        assert_eq!(
+            typed_render, legacy_render,
+            "{id}: both entry points return the same value"
+        );
+        assert_eq!(
+            typed_audit, legacy_audit,
+            "{id}: both entry points push the same audit"
+        );
+        if id != "C04" && id != "C23" {
+            assert_eq!(
+                trace(&typed_captured),
+                trace(&legacy_captured),
+                "{id}: both entry points send the same requests"
+            );
+        }
+        assert_eq!(
+            attempt.legacy_audit_entry().into_iter().collect::<Vec<_>>(),
+            typed_audit,
+            "{id}: the pushed audit equals the attempt's entry"
+        );
+        if let Some(post) = posts(&typed_captured).first() {
+            assert_eq!(
+                attempt.idempotency_key, post.idempotency_key,
+                "{id}: key retained"
+            );
+        }
+        assert_eq!(attempt.expected_revision, 1, "{id}: expected revision");
+        let debug = format!("{ledger:?}");
+        assert!(
+            !debug.contains(TOKEN),
+            "{id}: the client token is not in the ledger"
+        );
+        assert_common(id, &typed_render, &typed_captured);
+        (attempt, typed_captured, typed_render)
+    }
+
+    fn get_reply(reply: Reply) -> Vec<Reply> {
+        vec![reply]
+    }
+
+    fn running_owner(get: Vec<Reply>) -> Owner {
+        Owner::new(Vec::new(), vec![running(A, I, "start")]).get(A, get)
+    }
+
+    #[tokio::test]
+    async fn c01_succeeded() {
+        let (attempt, ..) = core_row(CoreRow {
+            id: "C01",
+            script: Script::Owner(Owner::new(Vec::new(), vec![settled_ok(A, "start", 2)])),
+            bound: CORE_BOUND,
+            truth: EffectCertainty::SettledSuccess { no_op: false },
+            event: Some(Some(0)),
+            legacy: crate::client::certainty::LegacyKind::Ok,
+        })
+        .await;
+        assert_eq!(
+            attempt.handle,
+            Some(CommandHandle {
+                command_id: A.to_string(),
+                issued_by: I.to_string()
+            })
+        );
+        assert!(attempt.record.is_some(), "C01: the deciding record is kept");
+    }
+
+    #[tokio::test]
+    async fn c02_no_op() {
+        core_row(CoreRow {
+            id: "C02",
+            script: Script::Owner(Owner::new(Vec::new(), vec![no_op(A, "start")])),
+            bound: CORE_BOUND,
+            truth: EffectCertainty::SettledSuccess { no_op: true },
+            event: Some(Some(0)),
+            legacy: crate::client::certainty::LegacyKind::Ok,
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn c03_running_then_internal_error() {
+        let (attempt, ..) = core_row(CoreRow {
+            id: "C03",
+            script: Script::Owner(running_owner(get_reply(readback(failed(
+                A,
+                "start",
+                ErrorCode::InternalError,
+            ))))),
+            bound: CORE_BOUND,
+            truth: EffectCertainty::SettledFailure {
+                code: Some(ErrorCode::InternalError),
+            },
+            event: Some(Some(1)),
+            legacy: crate::client::certainty::LegacyKind::Failed,
+        })
+        .await;
+        assert_eq!(attempt.readbacks.len(), 1, "C03: one readback");
+    }
+
+    #[tokio::test]
+    async fn c04_running_deadline() {
+        let (attempt, captured, _) = core_row(CoreRow {
+            id: "C04",
+            script: Script::Owner(
+                running_owner(get_reply(readback(running(A, I, "start")))).repeating(),
+            ),
+            bound: SHORT,
+            truth: EffectCertainty::Unknown(UnknownStage::RunningAtDeadline),
+            event: None,
+            legacy: crate::client::certainty::LegacyKind::Failed,
+        })
+        .await;
+        assert!(
+            !attempt.readbacks.is_empty(),
+            "C04: at least one GET before the result"
+        );
+        assert_eq!(
+            attempt.truth_event,
+            Some(attempt.readbacks.len()),
+            "C04: the deadline uses the readback count"
+        );
+        assert_trace(
+            "C04",
+            &captured,
+            &[
+                "POST /api/v2/commands start rev=1",
+                "GET /api/v2/commands/c0ffee00000000000000000000000c01 *",
+            ],
+        );
+        assert_eq!(
+            attempt.readbacks.len(),
+            captured.len() - 1,
+            "C04: one event per GET, none for the deadline"
+        );
+    }
+
+    #[tokio::test]
+    async fn c05_readback_404() {
+        let (attempt, ..) = core_row(CoreRow {
+            id: "C05",
+            script: Script::Owner(running_owner(get_reply(refusal(
+                404,
+                ErrorCode::NotFound,
+                None,
+            )))),
+            bound: CORE_BOUND,
+            truth: EffectCertainty::Unknown(UnknownStage::ReadbackStatus(404)),
+            event: Some(Some(1)),
+            legacy: crate::client::certainty::LegacyKind::Failed,
+        })
+        .await;
+        assert_eq!(
+            attempt.observed_instance, None,
+            "C05: a status proves no incarnation"
+        );
+    }
+
+    #[tokio::test]
+    async fn c06_readback_malformed() {
+        core_row(CoreRow {
+            id: "C06",
+            script: Script::Owner(running_owner(get_reply(Reply::Respond(
+                200,
+                "not json".to_string(),
+            )))),
+            bound: CORE_BOUND,
+            truth: EffectCertainty::Unknown(UnknownStage::ReadbackMalformed),
+            event: Some(Some(1)),
+            legacy: crate::client::certainty::LegacyKind::Failed,
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn c07_readback_transport() {
+        core_row(CoreRow {
+            id: "C07",
+            script: Script::Owner(running_owner(get_reply(Reply::Drop))),
+            bound: CORE_BOUND,
+            truth: EffectCertainty::Unknown(UnknownStage::ReadbackTransport),
+            event: Some(Some(1)),
+            legacy: crate::client::certainty::LegacyKind::Transport,
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn c08_post_lost() {
+        let (attempt, captured, _) = core_row(CoreRow {
+            id: "C08",
+            script: Script::Owner(Owner::new(Vec::new(), vec![Reply::Drop])),
+            bound: CORE_BOUND,
+            truth: EffectCertainty::Unknown(UnknownStage::PostNoUsableAnswer),
+            event: Some(Some(0)),
+            legacy: crate::client::certainty::LegacyKind::Transport,
+        })
+        .await;
+        assert!(
+            matches!(
+                attempt.post,
+                Some(PostStage::SendAttemptedNoUsableAnswer { .. })
+            ),
+            "C08: post stage"
+        );
+        assert_eq!(attempt.admission, AdmissionEvidence::None);
+        assert_eq!(attempt.handle, None);
+        assert_eq!(
+            attempt.idempotency_key,
+            posts(&captured)[0].idempotency_key,
+            "C08: key retained"
+        );
+    }
+
+    #[tokio::test]
+    async fn c09_nothing_listens() {
+        let root = tempfile::tempdir().unwrap();
+        let (attempt, captured, _) = core_row(CoreRow {
+            id: "C09",
+            script: Script::Absent(root.path().join("absent.sock")),
+            bound: CORE_BOUND,
+            truth: EffectCertainty::NotSubmitted,
+            event: Some(None),
+            legacy: crate::client::certainty::LegacyKind::Transport,
+        })
+        .await;
+        assert!(
+            matches!(attempt.post, Some(PostStage::NotSent { .. })),
+            "C09: not sent"
+        );
+        assert!(captured.is_empty(), "C09: no peer observed a request");
+    }
+
+    #[tokio::test]
+    async fn c10_foreign_initial_record() {
+        let (attempt, captured, _) = core_row(CoreRow {
+            id: "C10",
+            script: Script::Owner(Owner::new(Vec::new(), vec![running(A, O, "start")])),
+            bound: CORE_BOUND,
+            truth: EffectCertainty::Unknown(UnknownStage::ForeignInitialRecord),
+            event: Some(Some(0)),
+            legacy: crate::client::certainty::LegacyKind::Restarted,
+        })
+        .await;
+        assert_eq!(
+            attempt.handle,
+            Some(CommandHandle {
+                command_id: A.to_string(),
+                issued_by: O.to_string()
+            })
+        );
+        assert_eq!(attempt.observed_instance.as_deref(), Some(O));
+        assert_eq!(
+            captured.len(),
+            1,
+            "C10: the foreign record is never read back"
+        );
+    }
+
+    #[tokio::test]
+    async fn c11_foreign_readback() {
+        let (attempt, ..) = core_row(CoreRow {
+            id: "C11",
+            script: Script::Owner(running_owner(get_reply(readback(running(A, O, "start"))))),
+            bound: CORE_BOUND,
+            truth: EffectCertainty::Unknown(UnknownStage::ReadbackForeignIncarnation),
+            event: Some(Some(1)),
+            legacy: crate::client::certainty::LegacyKind::Restarted,
+        })
+        .await;
+        assert_eq!(attempt.handle.as_ref().unwrap().issued_by, I);
+        assert_eq!(attempt.observed_instance.as_deref(), Some(O));
+    }
+
+    #[tokio::test]
+    async fn c12_pre_admission_refusal() {
+        let (attempt, ..) = core_row(CoreRow {
+            id: "C12",
+            script: Script::Owner(Owner::new(
+                Vec::new(),
+                vec![refusal(409, ErrorCode::TargetIneligible, None)],
+            )),
+            bound: CORE_BOUND,
+            truth: EffectCertainty::RefusedBeforeAdmission {
+                code: Some(ErrorCode::TargetIneligible),
+            },
+            event: Some(Some(0)),
+            legacy: crate::client::certainty::LegacyKind::Ineligible,
+        })
+        .await;
+        assert_eq!(attempt.handle, None);
+    }
+
+    #[tokio::test]
+    async fn c13_typed_stale_with_current_revision() {
+        let (attempt, _, rendered) = core_row(CoreRow {
+            id: "C13",
+            script: Script::Owner(Owner::new(
+                Vec::new(),
+                vec![refusal(409, ErrorCode::StaleRevision, Some(7))],
+            )),
+            bound: CORE_BOUND,
+            truth: EffectCertainty::RefusedBeforeAdmission {
+                code: Some(ErrorCode::StaleRevision),
+            },
+            event: Some(Some(0)),
+            legacy: crate::client::certainty::LegacyKind::Stale,
+        })
+        .await;
+        assert!(matches!(
+            attempt.admission,
+            AdmissionEvidence::TypedRefusal {
+                current_revision: Some(7),
+                mapped: true,
+                ..
+            }
+        ));
+        assert_eq!(rendered, "stale Some(7)");
+    }
+
+    #[tokio::test]
+    async fn c14_record_stale() {
+        let (attempt, _, rendered) = core_row(CoreRow {
+            id: "C14",
+            script: Script::Owner(Owner::new(
+                Vec::new(),
+                vec![failed(A, "start", ErrorCode::StaleRevision)],
+            )),
+            bound: CORE_BOUND,
+            truth: EffectCertainty::SettledFailure {
+                code: Some(ErrorCode::StaleRevision),
+            },
+            event: Some(Some(0)),
+            legacy: crate::client::certainty::LegacyKind::Stale,
+        })
+        .await;
+        assert!(attempt.handle.is_some());
+        assert_eq!(rendered, "stale None");
+    }
+
+    #[tokio::test]
+    async fn c15_admitted_typed_failure() {
+        core_row(CoreRow {
+            id: "C15",
+            script: Script::Owner(Owner::new(
+                Vec::new(),
+                vec![failed(A, "start", ErrorCode::TargetIneligible)],
+            )),
+            bound: CORE_BOUND,
+            truth: EffectCertainty::SettledFailure {
+                code: Some(ErrorCode::TargetIneligible),
+            },
+            event: Some(Some(0)),
+            legacy: crate::client::certainty::LegacyKind::Ineligible,
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn c16_untyped_post_answer() {
+        let (attempt, ..) = core_row(CoreRow {
+            id: "C16",
+            script: Script::Owner(Owner::new(
+                Vec::new(),
+                vec![Reply::Respond(500, "<html>no</html>".to_string())],
+            )),
+            bound: CORE_BOUND,
+            truth: EffectCertainty::Unknown(UnknownStage::PostUntyped),
+            event: Some(Some(0)),
+            legacy: crate::client::certainty::LegacyKind::Failed,
+        })
+        .await;
+        assert_eq!(
+            attempt.admission,
+            AdmissionEvidence::UntypedAnswer { status: 500 }
+        );
+    }
+
+    #[tokio::test]
+    async fn c17_unmapped_typed() {
+        core_row(CoreRow {
+            id: "C17",
+            script: Script::Owner(Owner::new(
+                Vec::new(),
+                vec![refusal(422, ErrorCode::ValidationFailed, None)],
+            )),
+            bound: CORE_BOUND,
+            truth: EffectCertainty::Unknown(UnknownStage::PostTypedUnmapped),
+            event: Some(Some(0)),
+            legacy: crate::client::certainty::LegacyKind::Failed,
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn c18_readback_401() {
+        core_row(CoreRow {
+            id: "C18",
+            script: Script::Owner(running_owner(get_reply(refusal(
+                401,
+                ErrorCode::Unauthorized,
+                None,
+            )))),
+            bound: CORE_BOUND,
+            truth: EffectCertainty::Unknown(UnknownStage::ReadbackStatus(401)),
+            event: Some(Some(1)),
+            legacy: crate::client::certainty::LegacyKind::Failed,
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn c19_post_401() {
+        let (attempt, ..) = core_row(CoreRow {
+            id: "C19",
+            script: Script::Owner(Owner::new(
+                Vec::new(),
+                vec![refusal(401, ErrorCode::Unauthorized, None)],
+            )),
+            bound: CORE_BOUND,
+            truth: EffectCertainty::RefusedBeforeAdmission { code: None },
+            event: Some(Some(0)),
+            legacy: crate::client::certainty::LegacyKind::Unauthenticated,
+        })
+        .await;
+        assert_eq!(
+            attempt.admission,
+            AdmissionEvidence::AuthRefusal { status: 401 }
+        );
+    }
+
+    #[tokio::test]
+    async fn c20_readback_stale() {
+        let (attempt, ..) = core_row(CoreRow {
+            id: "C20",
+            script: Script::Owner(running_owner(get_reply(readback(failed(
+                A,
+                "start",
+                ErrorCode::StaleRevision,
+            ))))),
+            bound: CORE_BOUND,
+            truth: EffectCertainty::SettledFailure {
+                code: Some(ErrorCode::StaleRevision),
+            },
+            event: Some(Some(1)),
+            legacy: crate::client::certainty::LegacyKind::Stale,
+        })
+        .await;
+        assert_eq!(attempt.readbacks.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn c21_typed_executor_unbound() {
+        core_row(CoreRow {
+            id: "C21",
+            script: Script::Owner(Owner::new(
+                Vec::new(),
+                vec![refusal(409, ErrorCode::CommandExecutorUnbound, None)],
+            )),
+            bound: CORE_BOUND,
+            truth: EffectCertainty::RefusedBeforeAdmission {
+                code: Some(ErrorCode::CommandExecutorUnbound),
+            },
+            event: Some(Some(0)),
+            legacy: crate::client::certainty::LegacyKind::ExecutorUnbound,
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn c22_record_refresh_refused() {
+        let (attempt, ..) = core_row(CoreRow {
+            id: "C22",
+            script: Script::Owner(Owner::new(
+                Vec::new(),
+                vec![Reply::Respond(
+                    409,
+                    record_with(
+                        A,
+                        I,
+                        "start",
+                        CommandState::Failed,
+                        Some(ErrorCode::RefreshRefused),
+                        None,
+                        Some(refresh_refusal_result()),
+                    ),
+                )],
+            )),
+            bound: CORE_BOUND,
+            truth: EffectCertainty::SettledFailure {
+                code: Some(ErrorCode::RefreshRefused),
+            },
+            event: Some(Some(0)),
+            legacy: crate::client::certainty::LegacyKind::Refused,
+        })
+        .await;
+        assert!(
+            attempt
+                .record
+                .as_ref()
+                .and_then(|r| r.result.as_ref())
+                .is_some(),
+            "C22: the record with its effects is kept"
+        );
+    }
+
+    /// C23: the typed entry point sends the base request shape in the base
+    /// order, and every GET addresses the original ID.
+    #[tokio::test]
+    async fn c23_request_shape_is_unchanged() {
+        let script =
+            Script::Owner(running_owner(get_reply(readback(running(A, I, "start")))).repeating());
+        let (_, _, _, typed, _) = submit_once(&script, SHORT, true).await;
+        let (_, _, _, legacy, _) = submit_once(&script, SHORT, false).await;
+        let keys = |captured: &[Captured]| -> std::collections::BTreeSet<String> {
+            let body: serde_json::Value = serde_json::from_str(&captured[0].body).unwrap();
+            body.as_object().unwrap().keys().cloned().collect()
+        };
+        let headers = |captured: &[Captured]| -> Vec<String> {
+            captured[0]
+                .head
+                .split("\r\n")
+                .skip(1)
+                .filter_map(|line| {
+                    line.split_once(':')
+                        .map(|(name, _)| name.trim().to_ascii_lowercase())
+                })
+                .collect()
+        };
+        assert_eq!(keys(&typed), keys(&legacy), "C23: body key set");
+        assert_eq!(headers(&typed), headers(&legacy), "C23: header names");
+        assert_eq!(typed[0].method, "POST");
+        for request in &typed[1..] {
+            assert_eq!(
+                request.path,
+                format!("/api/v2/commands/{A}"),
+                "C23: GET path"
+            );
+        }
+    }
+
+    // C24–C32: every foreign-ID readback state (FG01–FG09).
+
+    const MISMATCH: &str = "failed: command 'c0ffee00000000000000000000000a01' readback named a \
+                            different command; its effect is unknown and no second command was \
+                            submitted";
+
+    async fn foreign_row(
+        id: &str,
+        script: &'static [ScriptStep],
+        withdrawn_legacy: crate::client::certainty::LegacyKind,
+        withdrawn_render: &'static str,
+    ) {
+        use crate::client::certainty::LegacyKind as K;
+        let (legacy, expected_render) = column(
+            id,
+            (K::Failed, MISMATCH),
+            (withdrawn_legacy, withdrawn_render),
+        );
+        let row = CoreRow {
+            id: "C24+",
+            script: Script::Steps(script),
+            bound: CORE_BOUND,
+            truth: EffectCertainty::Unknown(UnknownStage::ReadbackIdentityMismatch),
+            event: Some(Some(1)),
+            legacy,
+        };
+        let (attempt, captured, rendered) = core_row(row).await;
+        assert_eq!(rendered, expected_render, "{id}: the BC literal");
+        assert_eq!(
+            attempt.handle,
+            Some(CommandHandle {
+                command_id: fx::ORIGINAL_ID.to_string(),
+                issued_by: I.to_string()
+            }),
+            "{id}: handle"
+        );
+        assert!(
+            matches!(
+                attempt.readbacks[0],
+                ReadbackEvent::Record {
+                    command_id_matches: false,
+                    ..
+                }
+            ),
+            "{id}: the mismatch event"
+        );
+        assert!(
+            attempt.record.is_none(),
+            "{id}: no foreign record is kept as this command's"
+        );
+        if GUARD_INSTALLED {
+            assert_eq!(attempt.readbacks.len(), 1, "{id}: nothing after the guard");
+            assert!(
+                captured.iter().all(|r| !r.path.contains(fx::FOREIGN_ID)),
+                "{id}: no GET for B"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn c24_foreign_running() {
+        foreign_row(
+            "C24",
+            fx::FG01[0],
+            crate::client::certainty::LegacyKind::Ok,
+            "ok succeeded badd0000000000000000000000000b01 i-test",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn c25_foreign_succeeded() {
+        foreign_row(
+            "C25",
+            fx::FG02[0],
+            crate::client::certainty::LegacyKind::Ok,
+            "ok succeeded badd0000000000000000000000000b01 i-test",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn c26_foreign_no_op() {
+        foreign_row(
+            "C26",
+            fx::FG03[0],
+            crate::client::certainty::LegacyKind::Ok,
+            "ok no_op badd0000000000000000000000000b01 i-test",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn c27_foreign_stale() {
+        foreign_row(
+            "C27",
+            fx::FG04[0],
+            crate::client::certainty::LegacyKind::Stale,
+            "stale None",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn c28_foreign_refresh_refused() {
+        foreign_row("C28", fx::FG05[0], crate::client::certainty::LegacyKind::Refused, "refused: badd0000000000000000000000000b01 detail=FOREIGN-DETAIL-SENTINEL result=FOREIGN-RESULT-SENTINEL").await;
+    }
+
+    #[tokio::test]
+    async fn c29_foreign_target_ineligible() {
+        foreign_row(
+            "C29",
+            fx::FG06[0],
+            crate::client::certainty::LegacyKind::Ineligible,
+            "ineligible: foreign eligibility detail",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn c30_foreign_executor_unbound() {
+        foreign_row(
+            "C30",
+            fx::FG07[0],
+            crate::client::certainty::LegacyKind::ExecutorUnbound,
+            "executor_unbound: foreign executor detail",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn c31_foreign_internal_error() {
+        foreign_row(
+            "C31",
+            fx::FG08[0],
+            crate::client::certainty::LegacyKind::Failed,
+            "failed: FOREIGN-FREE-TEXT (internal_error)",
+        )
+        .await;
+    }
+
+    /// C32: incarnation precedence; one column.
+    #[tokio::test]
+    async fn c32_foreign_incarnation_and_id() {
+        let (attempt, _, rendered) = core_row(CoreRow {
+            id: "C32",
+            script: Script::Steps(fx::FG09[1]),
+            bound: CORE_BOUND,
+            truth: EffectCertainty::Unknown(UnknownStage::ReadbackForeignIncarnation),
+            event: Some(Some(1)),
+            legacy: crate::client::certainty::LegacyKind::Restarted,
+        })
+        .await;
+        assert_eq!(
+            rendered, "restarted: i-replacement",
+            "C32: the BC32 literal"
+        );
+        assert_eq!(
+            attempt.observed_instance.as_deref(),
+            Some(fx::OTHER_INSTANCE)
+        );
+        assert!(matches!(
+            attempt.readbacks[0],
+            ReadbackEvent::Record {
+                command_id_matches: false,
+                ..
+            }
+        ));
+    }
+
+    // ── P4 ──────────────────────────────────────────────────────────────────
+
+    #[test]
+    fn p4_production_bounds_are_the_base_constants() {
+        assert_eq!(
+            SettlementBounds::PRODUCTION,
+            SettlementBounds {
+                ordinary: std::time::Duration::from_secs(60),
+                refresh: std::time::Duration::from_secs(30 * 60),
+            }
+        );
+        assert_eq!(SettlementBounds::PRODUCTION.ordinary, SETTLEMENT_TIMEOUT);
+        assert_eq!(
+            SettlementBounds::PRODUCTION.refresh,
+            crate::client::refresh::REFRESH_SETTLEMENT_TIMEOUT
+        );
+    }
+}
