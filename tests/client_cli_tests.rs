@@ -7980,6 +7980,111 @@ mod enabled {
             (outputs, captured)
         }
 
+        /// Start `cflx client [route] mcp [startup]` against a row-owned peer
+        /// serving `steps`, write `frames` to its stdin, close stdin, and
+        /// return the child's output and every request the peer captured.
+        pub(super) async fn run_mcp(
+            steps: Vec<(&'static str, String, Answer)>,
+            route: Vec<String>,
+            startup: &[&str],
+            frames: Vec<serde_json::Value>,
+            remove_env: &[&str],
+        ) -> (Output, Vec<Seen>) {
+            let root = tempfile::Builder::new()
+                .prefix("cflx-sub-mcp-")
+                .tempdir()
+                .expect("a private socket root");
+            let socket = root.path().join("owner.sock");
+            let listener = tokio::net::UnixListener::bind(&socket).expect("binds the row socket");
+            let captured = Arc::new(Mutex::new(Vec::<Seen>::new()));
+            let log = Arc::clone(&captured);
+            let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+            let steps = Arc::new(steps);
+            let peer = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = &mut stop_rx => break,
+                        accepted = listener.accept() => {
+                            let Ok((mut stream, _)) = accepted else { break };
+                            let Some(request) = read_request(&mut stream).await else { continue };
+                            let index = {
+                                let mut log = log.lock().unwrap();
+                                log.push(request.clone());
+                                log.len() - 1
+                            };
+                            let answer = match steps.get(index) {
+                                Some((method, path, answer)) if *method == request.method && *path == request.path => answer,
+                                _ => &Answer::Respond(500, r#"{"scripted_peer":"unscripted request"}"#.to_string()),
+                            };
+                            match answer {
+                                Answer::Respond(status, body) => {
+                                    let raw = format!("HTTP/1.1 {status} Scripted\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                                    let _ = stream.write_all(raw.as_bytes()).await;
+                                    let _ = stream.shutdown().await;
+                                }
+                                Answer::Drop => drop(stream),
+                            }
+                        }
+                    }
+                }
+            });
+            let cwd = tempfile::tempdir().expect("temp dir");
+            let path = socket.display().to_string();
+            let startup: Vec<String> = startup.iter().map(|arg| arg.to_string()).collect();
+            let remove: Vec<String> = remove_env.iter().map(|name| name.to_string()).collect();
+            let child = tokio::task::spawn_blocking({
+                let cwd = cwd.path().to_path_buf();
+                move || {
+                    use std::io::Write;
+                    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_cflx"));
+                    command.arg("client");
+                    if route.is_empty() {
+                        command.args(["--unix-socket", &path]);
+                    } else {
+                        command.args(&route);
+                    }
+                    command
+                        .arg("mcp")
+                        .args(&startup)
+                        .current_dir(&cwd)
+                        .env_remove("CFLX_CLIENT_TEST_TOKEN")
+                        .stdin(std::process::Stdio::piped())
+                        .stdout(std::process::Stdio::piped())
+                        .stderr(std::process::Stdio::piped());
+                    for name in &remove {
+                        command.env_remove(name);
+                    }
+                    let mut child = command
+                        .spawn()
+                        .expect("the compiled cflx binary must be runnable");
+                    {
+                        let mut stdin = child.stdin.take().expect("a piped stdin");
+                        for frame in frames {
+                            writeln!(stdin, "{frame}").expect("the MCP child reads its stdin");
+                        }
+                    }
+                    // stdin is closed here; the session ends at EOF and the
+                    // child is waited for and reaped.
+                    child.wait_with_output().expect("the MCP child exits")
+                }
+            });
+            let output = tokio::time::timeout(Duration::from_secs(60), child)
+                .await
+                .expect("the MCP child must finish within its bound")
+                .expect("the MCP invocation must not panic");
+            let _ = stop_tx.send(());
+            tokio::time::timeout(Duration::from_secs(5), peer)
+                .await
+                .expect("the scripted peer must stop within its bound")
+                .expect("the scripted peer task joins cleanly");
+            drop(cwd);
+            let root_path = root.path().to_path_buf();
+            drop(root);
+            assert!(!root_path.exists(), "the socket root must be removed");
+            let captured = captured.lock().unwrap().clone();
+            (output, captured)
+        }
+
         /// `METHOD path` for every captured request.
         pub(super) fn trace(captured: &[Seen]) -> Vec<String> {
             captured
@@ -8734,6 +8839,440 @@ mod enabled {
         if !FOREIGN_ID_GUARD_INSTALLED {
             assert_eq!(listed[1]["certainty"], "settled_success");
         }
+    }
+
+    // ========================================================================
+    // client_submit_evidence_mcp_process (PM1–PM5) and client_guardcfg_mcp
+    // (WM1, WM2): real `cflx client mcp` processes over stdio
+    // (acceptance-matrix sections 12.2 and 13.3; gates PM and WM)
+    // ========================================================================
+
+    /// The D-m1 `initialize` result; `{VERSION}` is the crate version.
+    const DM1_INITIALIZE: &str = r#"{"capabilities":{"tools":{"listChanged":false}},"instructions":"Control client of the Conflux process that already owns this repository, with the operator's own verbs. cflx_control mark selects proposals — it preserves unrelated marks and claims no admission — and cflx_control start is the F5 equivalent that consumes the owner's authoritative mark set. Neither is completion. For asynchronous completion, register a callback explicitly with cflx_subscribe set; nothing is registered for you, and delivery notifies rather than resumes. There is no wait tool: use `cflx client wait` when a bounded synchronous observation is what you need. Branch on the envelope's `outcome` field, never on prose.","protocolVersion":"2025-06-18","serverInfo":{"name":"cflx-client","version":"{VERSION}"}}"#;
+    /// The D-m1 `tools/list` result.
+    const DM1_TOOLS_LIST: &str = r#"{"tools":[{"description":"Read one coherent snapshot of the Conflux process that owns this repository: owner incarnation, application mode, scheduler and activity state, per-proposal status, execution marks, queue intent, and execution episodes. Mutates nothing and submits no command.","inputSchema":{"additionalProperties":false,"properties":{"auth_token_env":{"description":"Name of an environment variable holding the bearer token. A token value is never accepted.","type":"string"},"project_dir":{"description":"Absolute directory inside the project whose owner to talk to. The normal selector: it names the project rather than one owner incarnation's transport, so a single server process can serve several projects by passing a different directory per call. A linked worktree, a submodule, or any directory below the working-tree root resolves. The owner socket and the repository that certifies completion both come from this project. Mutually exclusive with unix_socket in one call.","type":"string"},"unix_socket":{"description":"Low-level override: path to the owner's /api/v2 Unix socket, for diagnostics, tests, and non-repository transports. Prefer project_dir. Defaults to ${GIT_COMMON_DIR}/cflx-api.sock. Mutually exclusive with project_dir in one call.","type":"string"}},"type":"object"},"name":"cflx_status","title":"Read the existing Conflux owner"},{"description":"Do one of the six things a Conflux operator does at the TUI. 'mark' and 'unmark' set or clear the named proposals' execution marks: target-scoped desired-state writes that preserve every unrelated mark, submit no queue intent, start nothing, and return without waiting for admission — the owner's own settlement decides whether stable marked work later runs. 'start', 'stop', and 'force_stop' submit the shared lifecycle intents F5/'!' and the stop controls submit; 'start' consumes the marks the owner already holds and takes no target list. 'force_stop_change' names exactly one proposal in change_ids and kills that one: the owner SIGKILLs the managed process group it owns without the graceful SIGTERM window 'stop' gives it, waits for confirmed reaping, then dequeues it and clears its execution mark, leaving every unrelated change and the process-wide run mode untouched. It is never a way to stop everything — that is 'force_stop'. Branch on the envelope's `outcome`: marked, unmarked, unchanged, stopped, and accepted are the successes.","inputSchema":{"additionalProperties":false,"properties":{"action":{"description":"Which operator control to use.","enum":["mark","unmark","start","stop","force_stop","force_stop_change"],"type":"string"},"auth_token_env":{"description":"Name of an environment variable holding the bearer token. A token value is never accepted.","type":"string"},"change_ids":{"description":"Proposals this call addresses. mark and unmark take 1 through 64 distinct proposals. force_stop_change takes exactly one — zero, several, duplicate, or blank targets are refused before anything is contacted. start, stop, and force_stop take none: they consume the owner's authoritative mark set.","items":{"type":"string"},"maxItems":64,"minItems":1,"type":"array"},"project_dir":{"description":"Absolute directory inside the project whose owner to talk to. The normal selector: it names the project rather than one owner incarnation's transport, so a single server process can serve several projects by passing a different directory per call. A linked worktree, a submodule, or any directory below the working-tree root resolves. The owner socket and the repository that certifies completion both come from this project. Mutually exclusive with unix_socket in one call.","type":"string"},"unix_socket":{"description":"Low-level override: path to the owner's /api/v2 Unix socket, for diagnostics, tests, and non-repository transports. Prefer project_dir. Defaults to ${GIT_COMMON_DIR}/cflx-api.sock. Mutually exclusive with project_dir in one call.","type":"string"}},"required":["action"],"type":"object"},"name":"cflx_control","title":"Control the owner exactly as an operator does"},{"description":"Register, read, or remove completion callbacks for named proposals. A subscription is keyed by the proposal, so it can be registered before the owner admits anything; whenever a subscribed proposal enters a new execution episode the owner binds it and delivers that episode's first terminal classification — completed, failed, or stopped — once. Re-admission after a retry is a distinct episode and a distinct notification. Registering after the latest episode already settled delivers that event immediately, and never again. Delivery is notification only: Conflux runs the registered argv and does not start, resume, or message an agent, and the callback's exit status changes no workflow outcome. Registering mutates no workflow state, creates no command record, and advances no revision. Subscriptions are process-local: an owner restart invalidates all of them.","inputSchema":{"additionalProperties":false,"properties":{"action":{"description":"Register or replace, inspect, or remove.","enum":["set","get","clear"],"type":"string"},"auth_token_env":{"description":"Name of an environment variable holding the bearer token. A token value is never accepted.","type":"string"},"change_ids":{"description":"Proposals to address: 1 through 64, all distinct. There is no list-all.","items":{"type":"string"},"maxItems":64,"minItems":1,"type":"array"},"command":{"description":"Callback argv, required by 'set' and refused by 'get' and 'clear'. Element 0 is the program; no shell interpretation is applied. Accepted only over the owner's Unix socket.","items":{"type":"string"},"type":"array"},"instance_id":{"description":"Owner incarnation cflx_status reported. Supplying it turns an owner restart into a typed owner_restarted refusal instead of a silent registration against a process that never saw your work.","type":"string"},"notify_blocked":{"description":"Also deliver the non-terminal blocked attention edge. Terminal events are always delivered and cannot be disabled.","type":"boolean"},"project_dir":{"description":"Absolute directory inside the project whose owner to talk to. The normal selector: it names the project rather than one owner incarnation's transport, so a single server process can serve several projects by passing a different directory per call. A linked worktree, a submodule, or any directory below the working-tree root resolves. The owner socket and the repository that certifies completion both come from this project. Mutually exclusive with unix_socket in one call.","type":"string"},"unix_socket":{"description":"Low-level override: path to the owner's /api/v2 Unix socket, for diagnostics, tests, and non-repository transports. Prefer project_dir. Defaults to ${GIT_COMMON_DIR}/cflx-api.sock. Mutually exclusive with project_dir in one call.","type":"string"}},"required":["action","change_ids"],"type":"object"},"name":"cflx_subscribe","title":"Ask to be told when named proposals finish"}]}"#;
+    /// The fixed advertisement sentence.
+    const ADVERTISEMENT: &str = " Command evidence version 1 is enabled in \
+                                          command_evidence; unknown effects do not authorize \
+                                          resubmission.";
+
+    fn initialize_frame() -> serde_json::Value {
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18", "capabilities": {}}})
+    }
+
+    fn control_frame(id: u64, arguments: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": "cflx_control", "arguments": arguments}})
+    }
+
+    /// The response frames, one JSON object per stdout line, by `id`.
+    fn responses(output: &Output) -> Vec<serde_json::Value> {
+        stdout_of(output)
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("stdout carries JSON-RPC frames only"))
+            .collect()
+    }
+
+    fn tool_result(frames: &[serde_json::Value], id: u64) -> serde_json::Value {
+        frames
+            .iter()
+            .find(|frame| frame["id"] == id)
+            .unwrap_or_else(|| panic!("a response for {id}: {frames:#?}"))["result"]
+            .clone()
+    }
+
+    /// Both copies of a tool result are identical; returns `structuredContent`.
+    fn both_copies(result: &serde_json::Value) -> serde_json::Value {
+        let text: serde_json::Value =
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            text, result["structuredContent"],
+            "the text copy reparses equal"
+        );
+        result["structuredContent"].clone()
+    }
+
+    /// The crate version the binary was built with.
+    fn version() -> String {
+        env!("CARGO_PKG_VERSION").to_string()
+    }
+
+    fn post_lost_steps() -> Vec<(&'static str, String, scripted_submit_peer::Answer)> {
+        use scripted_submit_peer::*;
+        script(
+            state(Vec::new()),
+            vec![("POST", "/api/v2/commands".to_string(), Answer::Drop)],
+        )
+    }
+
+    #[tokio::test]
+    #[cfg_attr(not(feature = "heavy-tests"), ignore)]
+    async fn client_submit_evidence_mcp_process_pm1_default_surface() {
+        use scripted_submit_peer::*;
+        let frames = vec![
+            initialize_frame(),
+            serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+            control_frame(3, serde_json::json!({"action": "start"})),
+        ];
+        let (output, seen) = run_mcp(post_lost_steps(), Vec::new(), &[], frames, &[]).await;
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "PM1: the session ends cleanly"
+        );
+        let frames = responses(&output);
+        assert_eq!(
+            serde_json::to_string(&frames[0]["result"]).unwrap(),
+            DM1_INITIALIZE.replace("{VERSION}", &version()),
+            "PM1: initialize"
+        );
+        assert_eq!(
+            serde_json::to_string(&frames[1]["result"]).unwrap(),
+            DM1_TOOLS_LIST,
+            "PM1: tools/list"
+        );
+        let result = tool_result(&frames, 3);
+        let content = both_copies(&result);
+        assert!(
+            content.get("command_evidence").is_none(),
+            "PM1: no evidence"
+        );
+        assert_eq!(result["isError"], true);
+        assert_eq!(content["outcome"], "transport_error");
+        assert_eq!(
+            seen.iter().filter(|r| r.method == "POST").count(),
+            1,
+            "PM1: one POST"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg_attr(not(feature = "heavy-tests"), ignore)]
+    async fn client_submit_evidence_mcp_process_pm2_startup_opt_in() {
+        use scripted_submit_peer::*;
+        let frames = vec![
+            initialize_frame(),
+            serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+            control_frame(3, serde_json::json!({"action": "start"})),
+        ];
+        let (output, seen) = run_mcp(
+            post_lost_steps(),
+            Vec::new(),
+            &["--command-evidence"],
+            frames,
+            &[],
+        )
+        .await;
+        let frames = responses(&output);
+        let base_init: serde_json::Value =
+            serde_json::from_str(&DM1_INITIALIZE.replace("{VERSION}", &version())).unwrap();
+        assert_eq!(
+            frames[0]["result"]["instructions"].as_str().unwrap(),
+            format!(
+                "{}{ADVERTISEMENT}",
+                base_init["instructions"].as_str().unwrap()
+            ),
+            "PM2: instructions"
+        );
+        let base_list: serde_json::Value = serde_json::from_str(DM1_TOOLS_LIST).unwrap();
+        for (tool, base) in frames[1]["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(base_list["tools"].as_array().unwrap())
+        {
+            assert_eq!(
+                tool["inputSchema"], base["inputSchema"],
+                "PM2: input schemas"
+            );
+            if tool["name"] == "cflx_control" {
+                assert!(
+                    tool["description"]
+                        .as_str()
+                        .unwrap()
+                        .ends_with(ADVERTISEMENT),
+                    "PM2: description"
+                );
+            }
+        }
+        let result = tool_result(&frames, 3);
+        let content = both_copies(&result);
+        assert_eq!(result["isError"], true);
+        let attempts = content["command_evidence"]["attempts"].as_array().unwrap();
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0]["unknown_reason"], "post_no_usable_answer");
+        assert_eq!(
+            seen.iter().filter(|r| r.method == "POST").count(),
+            1,
+            "PM2: no replay"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg_attr(not(feature = "heavy-tests"), ignore)]
+    async fn client_submit_evidence_mcp_process_pm3_evidence_is_per_call() {
+        use scripted_submit_peer::*;
+        let mut steps = observe("i-test", &state(Vec::new()));
+        steps.push((
+            "POST",
+            "/api/v2/commands".to_string(),
+            Answer::Respond(
+                409,
+                record_full(A, "i-test", "start", "failed", Some("stale_revision")),
+            ),
+        ));
+        steps.extend(observe("i-replacement", &state(Vec::new())));
+        steps.extend(observe(
+            "i-test",
+            &state(vec![change("alpha", "select", "not queued")]),
+        ));
+        steps.push((
+            "POST",
+            "/api/v2/commands".to_string(),
+            Answer::Respond(
+                200,
+                record_full(
+                    "c0ffee00000000000000000000000e0c",
+                    "i-test",
+                    "set_execution_mark",
+                    "succeeded",
+                    None,
+                ),
+            ),
+        ));
+        let frames = vec![
+            initialize_frame(),
+            control_frame(2, serde_json::json!({"action": "start"})),
+            control_frame(
+                3,
+                serde_json::json!({"action": "mark", "change_ids": ["alpha"]}),
+            ),
+        ];
+        let (output, _) = run_mcp(steps, Vec::new(), &["--command-evidence"], frames, &[]).await;
+        let frames = responses(&output);
+        let first = both_copies(&tool_result(&frames, 2));
+        assert_eq!(first["outcome"], "owner_restarted");
+        assert_eq!(
+            first["command_evidence"]["attempts"][0]["command_id"], A,
+            "PM3: the admitted ID"
+        );
+        let second = both_copies(&tool_result(&frames, 3));
+        let attempts = second["command_evidence"]["attempts"].as_array().unwrap();
+        assert_eq!(attempts.len(), 1, "PM3: one attempt");
+        assert_eq!(attempts[0]["seq"], 0);
+        assert_eq!(
+            attempts[0]["command_id"],
+            "c0ffee00000000000000000000000e0c"
+        );
+        assert!(
+            !second.to_string().contains(A),
+            "PM3: not the previous call's ID"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg_attr(not(feature = "heavy-tests"), ignore)]
+    async fn client_submit_evidence_mcp_process_pm4_owner_partial_intent() {
+        use scripted_submit_peer::*;
+        let spy = SpyExecutor::new();
+        spy.script(vec![
+            Ok(ExecutionSummary::changed("marked alpha")),
+            Err(CommandFailure::new(
+                ErrorCode::TargetIneligible,
+                "beta cannot be marked right now",
+            )),
+        ]);
+        let api = ApiSpy::new();
+        let owner = Owner::start_intercepted(Some(spy.clone()), None, api.clone()).await;
+        owner.publish(snapshot(
+            "select",
+            vec![
+                change("alpha", "select", "not queued"),
+                change("beta", "select", "not queued"),
+                change("gamma", "select", "not queued"),
+            ],
+        ));
+        let frames = vec![
+            initialize_frame(),
+            control_frame(
+                2,
+                serde_json::json!({"action": "mark", "change_ids": ["alpha", "beta", "gamma"]}),
+            ),
+        ];
+        let route = vec!["--unix-socket".to_string(), owner.socket()];
+        let (output, _) = run_mcp(Vec::new(), route, &["--command-evidence"], frames, &[]).await;
+        let frames = responses(&output);
+        let result = tool_result(&frames, 2);
+        let content = both_copies(&result);
+        assert_eq!(content["outcome"], "partial_intent");
+        assert_eq!(result["isError"], true);
+        let evidence = &content["command_evidence"];
+        let audit = content["detail"]["commands_submitted"].as_array().unwrap();
+        let attempts = evidence["attempts"].as_array().unwrap();
+        assert_eq!(attempts.len(), 2, "PM4: two attempts");
+        for (attempt, entry) in attempts.iter().zip(audit) {
+            assert_eq!(
+                attempt["command_id"], entry["command_id"],
+                "PM4: owner-issued IDs"
+            );
+        }
+        let statuses: Vec<&str> = evidence["targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["status"].as_str().unwrap())
+            .collect();
+        assert_eq!(statuses, ["settled", "not_settled", "not_attempted"]);
+        assert_eq!(api.exchanges().len(), 2, "PM4: no exchange for gamma");
+        retire("PM4", owner).await;
+    }
+
+    #[tokio::test]
+    #[cfg_attr(not(feature = "heavy-tests"), ignore)]
+    async fn client_submit_evidence_mcp_process_pm5_pre_operation_refusals() {
+        use scripted_submit_peer::*;
+        const VAR: &str = "CFLX_PM5_ABSENT_TOKEN";
+        let frames = || {
+            vec![
+                initialize_frame(),
+                control_frame(
+                    2,
+                    serde_json::json!({"action": "start", "auth_token_env": VAR}),
+                ),
+                control_frame(
+                    3,
+                    serde_json::json!({"action": "mark", "change_ids": ["alpha", "alpha"]}),
+                ),
+            ]
+        };
+        let (off, off_seen) = run_mcp(Vec::new(), Vec::new(), &[], frames(), &[VAR]).await;
+        let (on, on_seen) = run_mcp(
+            Vec::new(),
+            Vec::new(),
+            &["--command-evidence"],
+            frames(),
+            &[VAR],
+        )
+        .await;
+        let off_frames = responses(&off);
+        let on_frames = responses(&on);
+        for id in [2, 3] {
+            let off_result = tool_result(&off_frames, id);
+            let on_result = tool_result(&on_frames, id);
+            assert_eq!(
+                off_result, on_result,
+                "PM5 {id}: identical objects and text copies"
+            );
+            assert_eq!(on_result["isError"], true);
+            assert!(
+                !on_result.to_string().contains("command_evidence"),
+                "PM5 {id}: no evidence"
+            );
+        }
+        assert_eq!(
+            both_copies(&tool_result(&on_frames, 2))["outcome"],
+            "authentication_failed"
+        );
+        assert_eq!(
+            both_copies(&tool_result(&on_frames, 3))["outcome"],
+            "usage_error"
+        );
+        assert!(
+            off_seen.is_empty() && on_seen.is_empty(),
+            "PM5: zero requests"
+        );
+    }
+
+    fn fg16_mark_frames() -> Vec<serde_json::Value> {
+        vec![
+            initialize_frame(),
+            serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+            control_frame(
+                3,
+                serde_json::json!({"action": "mark", "change_ids": ["alpha", "beta", "gamma"]}),
+            ),
+        ]
+    }
+
+    #[tokio::test]
+    #[cfg_attr(not(feature = "heavy-tests"), ignore)]
+    async fn client_guardcfg_mcp_wm1_default_surface() {
+        use scripted_submit_peer::*;
+        let (output, seen) = run_mcp(fg16_steps(), Vec::new(), &[], fg16_mark_frames(), &[]).await;
+        let frames = responses(&output);
+        assert_eq!(
+            serde_json::to_string(&frames[0]["result"]).unwrap(),
+            DM1_INITIALIZE.replace("{VERSION}", &version()),
+            "WM1: initialize"
+        );
+        assert_eq!(
+            serde_json::to_string(&frames[1]["result"]).unwrap(),
+            DM1_TOOLS_LIST,
+            "WM1: tools/list"
+        );
+        let result = tool_result(&frames, 3);
+        let content = both_copies(&result);
+        assert!(
+            content.get("command_evidence").is_none(),
+            "WM1: no evidence"
+        );
+        let (literal, is_error, posts) = if FOREIGN_ID_GUARD_INSTALLED {
+            (FG16_AFTER, true, 2)
+        } else {
+            (FG16_BEFORE, false, 3)
+        };
+        assert_eq!(
+            content,
+            serde_json::from_str::<serde_json::Value>(literal).unwrap(),
+            "WM1: the FG16 default literal"
+        );
+        assert_eq!(result["isError"], is_error);
+        assert_eq!(
+            seen.iter().filter(|r| r.method == "POST").count(),
+            posts,
+            "WM1: POSTs"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg_attr(not(feature = "heavy-tests"), ignore)]
+    async fn client_guardcfg_mcp_wm2_startup_opt_in() {
+        use scripted_submit_peer::*;
+        let (output, _) = run_mcp(
+            fg16_steps(),
+            Vec::new(),
+            &["--command-evidence"],
+            fg16_mark_frames(),
+            &[],
+        )
+        .await;
+        let frames = responses(&output);
+        let result = tool_result(&frames, 3);
+        let mut content = both_copies(&result);
+        let evidence = content
+            .as_object_mut()
+            .unwrap()
+            .remove("command_evidence")
+            .expect("WM2: evidence");
+        let (literal, is_error, statuses) = if FOREIGN_ID_GUARD_INSTALLED {
+            (FG16_AFTER, true, ["settled", "unknown", "not_attempted"])
+        } else {
+            (FG16_BEFORE, false, ["settled", "unknown", "settled"])
+        };
+        assert_eq!(
+            content,
+            serde_json::from_str::<serde_json::Value>(literal).unwrap(),
+            "WM2: default keys equal WM1's"
+        );
+        assert_eq!(result["isError"], is_error);
+        let got: Vec<&str> = evidence["targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["status"].as_str().unwrap())
+            .collect();
+        assert_eq!(got, statuses, "WM2: evidence as WC1");
     }
 
     const Q6_STDOUT: &str = r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"command_failed","instance_id":"i-test","change_id":"alpha","message":"no such command (not_found)","detail":{"action":"mark","commands_submitted":[{"change_id":"alpha","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000e01"}],"targets":[]}}"#;

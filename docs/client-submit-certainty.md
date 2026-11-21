@@ -423,22 +423,22 @@ Typed caller rows share the ID of the base row whose script they reuse.
 | WT5 | WB/WT | scripted-uds-caller | implemented |
 | WC1 | WC | real-cli-scripted | implemented |
 | WC2 | WC | real-cli-scripted | implemented |
-| MV1 | M | mcp-fake-host | planned until task 23 |
-| MV2 | M | mcp-fake-host | planned until task 23 |
-| MV3 | M | mcp-fake-host | planned until task 23 |
-| MV4 | M | mcp-fake-host | planned until task 23 |
-| MV5 | M | mcp-fake-host | planned until task 23 |
-| MV6 | M | mcp-fake-host | planned until task 23 |
-| MV7 | M | mcp-fake-host | planned until task 23 |
-| MV8 | M | mcp-fake-host | planned until task 23 |
-| MV9 | M | mcp-fake-host | planned until task 23 |
-| MV10 | M | mcp-fake-host | planned until task 23 |
-| MV11 | M | mcp-fake-host | planned until task 23 |
-| MV12 | M | mcp-fake-host | planned until task 23 |
-| PM1 | PM | real-mcp-scripted | planned until task 23 |
-| PM2 | PM | real-mcp-scripted | planned until task 23 |
-| PM3 | PM | real-mcp-scripted | planned until task 23 |
-| PM5 | PM | real-mcp-scripted | planned until task 23 |
-| PM4 | PM | real-mcp-owner | planned until task 23 |
-| WM1 | WM | real-mcp-scripted | planned until task 23 |
-| WM2 | WM | real-mcp-scripted | planned until task 23 |
+| MV1 | M | mcp-fake-host | implemented |
+| MV2 | M | mcp-fake-host | implemented |
+| MV3 | M | mcp-fake-host | implemented |
+| MV4 | M | mcp-fake-host | implemented |
+| MV5 | M | mcp-fake-host | implemented |
+| MV6 | M | mcp-fake-host | implemented |
+| MV7 | M | mcp-fake-host | implemented |
+| MV8 | M | mcp-fake-host | implemented |
+| MV9 | M | mcp-fake-host | implemented |
+| MV10 | M | mcp-fake-host | implemented |
+| MV11 | M | mcp-fake-host | implemented |
+| MV12 | M | mcp-fake-host | implemented |
+| PM1 | PM | real-mcp-scripted | implemented |
+| PM2 | PM | real-mcp-scripted | implemented |
+| PM3 | PM | real-mcp-scripted | implemented |
+| PM5 | PM | real-mcp-scripted | implemented |
+| PM4 | PM | real-mcp-owner | implemented |
+| WM1 | WM | real-mcp-scripted | implemented |
+| WM2 | WM | real-mcp-scripted | implemented |
