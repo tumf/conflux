@@ -1172,3 +1172,190 @@ mod tests {
         assert!(!envelope.ok);
     }
 }
+
+/// Parse rows EV-A1–EV-A5 (acceptance-matrix section 9.1; gate E).
+///
+/// They parse argument vectors and read the parsed opt-in; nothing here
+/// opens a socket, builds a `Connection`, or resolves a token.
+#[cfg(all(test, feature = "web-monitoring"))]
+mod client_submit_evidence {
+    use super::*;
+    use crate::cli::{Cli, Commands};
+    use clap::Parser;
+
+    fn argv(args: &[&str]) -> Vec<OsString> {
+        std::iter::once("cflx")
+            .chain(args.iter().copied())
+            .map(OsString::from)
+            .collect()
+    }
+
+    fn client(args: &[&str]) -> Result<ClientArgs, clap::Error> {
+        match Cli::try_parse_from(argv(args))?.command {
+            Some(Commands::Client(client)) => Ok(client),
+            other => panic!("not a client invocation: {other:?}"),
+        }
+    }
+
+    const MUTATING: [&[&str]; 7] = [
+        &["client", "mark", "alpha"],
+        &["client", "unmark", "alpha"],
+        &["client", "start"],
+        &["client", "stop"],
+        &["client", "force-stop"],
+        &["client", "force-stop-change", "alpha"],
+        &[
+            "client",
+            "refresh-proposal",
+            "alpha",
+            "--source-ref",
+            "develop",
+            "--expected-source",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "--expected-head",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        ],
+    ];
+
+    fn with(base: &[&str], extra: &[&str]) -> Vec<String> {
+        base.iter()
+            .chain(extra.iter())
+            .map(|arg| arg.to_string())
+            .collect()
+    }
+
+    fn strs(args: &[String]) -> Vec<&str> {
+        args.iter().map(String::as_str).collect()
+    }
+
+    /// EV-A1: the mutating verbs accept the flag with `--json`.
+    #[test]
+    fn evidence_flag_is_accepted_on_mutating_verbs_with_json() {
+        for verb in MUTATING {
+            let args = with(verb, &["--json", "--command-evidence"]);
+            let parsed = client(&strs(&args)).unwrap_or_else(|e| panic!("EV-A1 {verb:?}: {e}"));
+            assert!(wants_evidence(&parsed.command), "EV-A1 {verb:?}: requested");
+        }
+    }
+
+    /// EV-A2: without `--json` the flag is the existing usage refusal.
+    #[test]
+    fn evidence_flag_without_json_is_a_usage_error() {
+        for verb in MUTATING {
+            let args = with(verb, &["--command-evidence"]);
+            let error = client(&strs(&args)).expect_err("EV-A2: refused at parsing");
+            assert!(
+                is_usage_failure(error.kind()),
+                "EV-A2 {verb:?}: {:?}",
+                error.kind()
+            );
+            let envelope = usage_error_envelope(&error, Operation::ControlStart);
+            assert_eq!(envelope.outcome, Outcome::UsageError, "EV-A2 {verb:?}");
+            assert_eq!(envelope.exit_code(), Outcome::UsageError.exit_code());
+            assert!(!envelope.to_json_line().contains("command_evidence"));
+        }
+    }
+
+    /// EV-A3: `--dry-run` refuses the flag, as a dry-run operation.
+    #[test]
+    fn evidence_flag_with_refresh_dry_run_is_a_usage_error() {
+        let args = [
+            "client",
+            "refresh-proposal",
+            "alpha",
+            "--source-ref",
+            "develop",
+            "--dry-run",
+            "--json",
+            "--command-evidence",
+        ];
+        let error = client(&args).expect_err("EV-A3: refused at parsing");
+        assert!(is_usage_failure(error.kind()), "EV-A3: {:?}", error.kind());
+        assert_eq!(
+            json_usage_operation(&argv(&args)),
+            Some(Operation::RefreshProposalPreview),
+            "EV-A3: the operation the parser reports for a dry-run"
+        );
+        let envelope = usage_error_envelope(&error, Operation::RefreshProposalPreview);
+        assert_eq!(envelope.outcome, Outcome::UsageError);
+        assert!(!envelope.to_json_line().contains("command_evidence"));
+    }
+
+    /// EV-A4: the non-mutating verbs do not define the flag.
+    #[test]
+    fn evidence_flag_is_undefined_on_non_mutating_verbs() {
+        let verbs: [&[&str]; 5] = [
+            &["client", "status"],
+            &["client", "wait", "alpha"],
+            &[
+                "client",
+                "subscribe",
+                "set",
+                "alpha",
+                "--instance-id",
+                "i",
+                "--json",
+                "--command-evidence",
+                "--",
+                "/bin/true",
+            ],
+            &["client", "subscribe", "get", "alpha", "--instance-id", "i"],
+            &[
+                "client",
+                "subscribe",
+                "clear",
+                "alpha",
+                "--instance-id",
+                "i",
+            ],
+        ];
+        for verb in verbs {
+            let args = if verb.contains(&"--command-evidence") {
+                verb.iter().map(|arg| arg.to_string()).collect()
+            } else {
+                with(verb, &["--json", "--command-evidence"])
+            };
+            let error = client(&strs(&args)).expect_err("EV-A4: refused at parsing");
+            assert!(
+                is_usage_failure(error.kind()),
+                "EV-A4 {verb:?}: {:?}",
+                error.kind()
+            );
+            let operation = json_usage_operation(&argv(&strs(&args)))
+                .unwrap_or_else(|| panic!("EV-A4 {verb:?}: a JSON usage envelope"));
+            let envelope = usage_error_envelope(&error, operation);
+            assert_eq!(envelope.outcome, Outcome::UsageError);
+            assert!(!envelope.to_json_line().contains("command_evidence"));
+        }
+    }
+
+    /// EV-A5: evidence is off unless requested, for every verb and for `mcp`.
+    #[test]
+    fn evidence_is_off_by_default() {
+        for verb in MUTATING {
+            let args = with(verb, &["--json"]);
+            let parsed = client(&strs(&args)).unwrap();
+            assert!(!wants_evidence(&parsed.command), "EV-A5 {verb:?}");
+        }
+        for verb in [
+            vec!["client", "status", "--json"],
+            vec!["client", "wait", "alpha", "--json"],
+        ] {
+            assert!(
+                !wants_evidence(&client(&verb).unwrap().command),
+                "EV-A5 {verb:?}"
+            );
+        }
+        match client(&["client", "mcp"]).unwrap().command {
+            ClientCommands::Mcp(mcp) => assert!(!mcp.command_evidence, "EV-A5: mcp"),
+            _ => unreachable!(),
+        }
+        match client(&["client", "mcp", "--command-evidence"])
+            .unwrap()
+            .command
+        {
+            ClientCommands::Mcp(mcp) => assert!(mcp.command_evidence, "EV-A5: mcp opt-in parses"),
+            _ => unreachable!(),
+        }
+    }
+}

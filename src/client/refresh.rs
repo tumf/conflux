@@ -1975,3 +1975,225 @@ mod client_submit_typed {
         );
     }
 }
+
+/// Evidence caller rows of the refresh apply (acceptance-matrix section 9.3;
+/// gates E and R).
+#[cfg(test)]
+mod client_submit_evidence {
+    use super::client_submit_base::apply_form;
+    use super::*;
+    use crate::client::control::certainty_harness::*;
+    use crate::client::control::evidence_check::check;
+    use crate::client::control::foreign_id_fixture::{self as fx};
+    use crate::client::envelope::foreign_id_fixture as pairs;
+    use crate::web::remote_control_api::dto::{CommandState, ErrorCode};
+    use std::time::Duration;
+
+    async fn refresh_once(
+        owner: Owner,
+        bounds: SettlementBounds,
+    ) -> (ControlReport, Vec<Captured>) {
+        let peer = Peer::start(owner.script());
+        let connection = peer.connection();
+        let report = guarded(run_reported(
+            &connection,
+            "alpha",
+            "develop",
+            apply_form(),
+            bounds,
+        ))
+        .await;
+        let captured = peer.finish().await;
+        (report, captured)
+    }
+
+    async fn refresh_steps() -> (ControlReport, Vec<Captured>) {
+        let peer = Peer::steps(fx::FG17[0]);
+        let connection = peer.connection();
+        let bounds = SettlementBounds {
+            ordinary: Duration::from_secs(2),
+            refresh: Duration::from_secs(2),
+        };
+        let report = guarded(run_reported(
+            &connection,
+            "alpha",
+            "develop",
+            apply_form(),
+            bounds,
+        ))
+        .await;
+        let captured = peer.finish().await;
+        (report, captured)
+    }
+
+    /// E-R11: a foreign refresh refusal; B and its result are absent.
+    #[tokio::test]
+    async fn refresh_evidence_foreign_id_readback() {
+        let (literal, evidence) = column(
+            "E-R11",
+            (
+                pairs::FG17.after,
+                r#"{"version": 1, "collection_scope": "this_invocation_before_final_emit", "expected_instance_id": "i-test", "attempts": [{"seq": 0, "command": "refresh_proposal", "change_id": "alpha", "post": "answered", "post_status": 202, "admission": "record", "code": null, "command_id": "c0ffee00000000000000000000000a01", "issued_by": "i-test", "certainty": "unknown", "unknown_reason": "readback_identity_mismatch", "readback_count": 1, "readback_status": null, "observed_instance_id": null}], "targets": []}"#,
+            ),
+            (
+                pairs::FG17.before,
+                r#"{"version": 1, "collection_scope": "this_invocation_before_final_emit", "expected_instance_id": "i-test", "attempts": [{"seq": 0, "command": "refresh_proposal", "change_id": "alpha", "post": "answered", "post_status": 202, "admission": "record", "code": null, "command_id": "c0ffee00000000000000000000000a01", "issued_by": "i-test", "certainty": "unknown", "unknown_reason": "readback_identity_mismatch", "readback_count": 1, "readback_status": null, "observed_instance_id": null}], "targets": []}"#,
+            ),
+        );
+        check(
+            "E-R11",
+            Box::new(|| Box::pin(refresh_steps())),
+            &[
+                "OBSERVE",
+                "POST /api/v2/commands refresh_proposal alpha rev=1",
+                "GET /api/v2/commands/c0ffee00000000000000000000000a01",
+            ],
+            Some(literal),
+            evidence,
+        )
+        .await;
+    }
+
+    /// E-R1: `refresh_evidence_success`.
+    #[tokio::test]
+    async fn refresh_evidence_success() {
+        check(
+            "E-R1",
+            Box::new(|| Box::pin(refresh_once(Owner::new(vec![Obs::refresh()], vec![settled_ok(A, "refresh_proposal", 2)]), short_bounds()))),
+            &["OBSERVE", "POST /api/v2/commands refresh_proposal alpha rev=1"],
+            Some(r#"{"schema_version":1,"ok":true,"operation":"control_refresh_proposal","outcome":"refreshed","instance_id":"i-test","message":"","detail":{"command_state":"succeeded","commands_submitted":[{"change_id":"alpha","command":"refresh_proposal","command_id":"c0ffee00000000000000000000000c01"}],"result_revision":2}}"#),
+            r#"{"version": 1, "collection_scope": "this_invocation_before_final_emit", "expected_instance_id": "i-test", "attempts": [{"seq": 0, "command": "refresh_proposal", "change_id": "alpha", "post": "answered", "post_status": 200, "admission": "record", "code": null, "command_id": "c0ffee00000000000000000000000c01", "issued_by": "i-test", "certainty": "settled_success", "unknown_reason": null, "readback_count": 0, "readback_status": null, "observed_instance_id": null}], "targets": []}"#,
+        )
+        .await;
+    }
+
+    /// E-R2: `refresh_evidence_no_op`.
+    #[tokio::test]
+    async fn refresh_evidence_no_op() {
+        check(
+            "E-R2",
+            Box::new(|| Box::pin(refresh_once(Owner::new(vec![Obs::refresh()], vec![no_op(A, "refresh_proposal")]), short_bounds()))),
+            &["OBSERVE", "POST /api/v2/commands refresh_proposal alpha rev=1"],
+            Some(r#"{"schema_version":1,"ok":true,"operation":"control_refresh_proposal","outcome":"unchanged","instance_id":"i-test","message":"","detail":{"command_state":"no_op","commands_submitted":[{"change_id":"alpha","command":"refresh_proposal","command_id":"c0ffee00000000000000000000000c01"}],"result_revision":1}}"#),
+            r#"{"version": 1, "collection_scope": "this_invocation_before_final_emit", "expected_instance_id": "i-test", "attempts": [{"seq": 0, "command": "refresh_proposal", "change_id": "alpha", "post": "answered", "post_status": 200, "admission": "record", "code": null, "command_id": "c0ffee00000000000000000000000c01", "issued_by": "i-test", "certainty": "settled_no_op", "unknown_reason": null, "readback_count": 0, "readback_status": null, "observed_instance_id": null}], "targets": []}"#,
+        )
+        .await;
+    }
+
+    /// E-R3: `refresh_evidence_refused_record`.
+    #[tokio::test]
+    async fn refresh_evidence_refused_record() {
+        check(
+            "E-R3",
+            Box::new(|| Box::pin(refresh_once(Owner::new(vec![Obs::refresh()], vec![Reply::Respond(409, record_with(A, I, "refresh_proposal", CommandState::Failed, Some(ErrorCode::RefreshRefused), None, Some(refresh_refusal_result())))]), short_bounds()))),
+            &["OBSERVE", "POST /api/v2/commands refresh_proposal alpha rev=1"],
+            Some(r#"{"schema_version":1,"ok":false,"operation":"control_refresh_proposal","outcome":"refresh_refused","instance_id":"i-test","message":"scripted failure detail","detail":{"candidate_blob_before":null,"candidate_head_after":null,"candidate_head_before":null,"change_id":"alpha","command_state":"failed","commands_submitted":[{"change_id":"alpha","command":"refresh_proposal","command_id":"c0ffee00000000000000000000000c01"}],"detail":"scripted refusal result","effects":{"clean_after":true,"committed":false,"file_written":false,"staged":false},"hook_output_tail":null,"outcome":null,"path":"openspec/changes/alpha/proposal.md","reason":"candidate_dirty","result_revision":null,"source_blob":null,"source_commit":null,"source_ref":"develop"}}"#),
+            r#"{"version": 1, "collection_scope": "this_invocation_before_final_emit", "expected_instance_id": "i-test", "attempts": [{"seq": 0, "command": "refresh_proposal", "change_id": "alpha", "post": "answered", "post_status": 409, "admission": "record", "code": "refresh_refused", "command_id": "c0ffee00000000000000000000000c01", "issued_by": "i-test", "certainty": "settled_failure", "unknown_reason": null, "readback_count": 0, "readback_status": null, "observed_instance_id": null}], "targets": []}"#,
+        )
+        .await;
+    }
+
+    /// E-R4: `refresh_evidence_unknown_without_id`.
+    #[tokio::test]
+    async fn refresh_evidence_unknown_without_id() {
+        check(
+            "E-R4",
+            Box::new(|| Box::pin(refresh_once(Owner::new(vec![Obs::refresh()], vec![Reply::Drop]), short_bounds()))),
+            &["OBSERVE", "POST /api/v2/commands refresh_proposal alpha rev=1"],
+            Some(r#"{"schema_version":1,"ok":false,"operation":"control_refresh_proposal","outcome":"transport_error","instance_id":"i-test","message":"the owner's response was not usable: the owner closed the connection without answering","detail":{"commands_submitted":[]}}"#),
+            r#"{"version": 1, "collection_scope": "this_invocation_before_final_emit", "expected_instance_id": "i-test", "attempts": [{"seq": 0, "command": "refresh_proposal", "change_id": "alpha", "post": "no_usable_answer", "post_status": null, "admission": "none", "code": null, "command_id": null, "issued_by": null, "certainty": "unknown", "unknown_reason": "post_no_usable_answer", "readback_count": 0, "readback_status": null, "observed_instance_id": null}], "targets": []}"#,
+        )
+        .await;
+    }
+
+    /// E-R5: `refresh_evidence_unknown_with_id_at_deadline`.
+    #[tokio::test]
+    async fn refresh_evidence_unknown_with_id_at_deadline() {
+        check(
+            "E-R5",
+            Box::new(|| Box::pin(refresh_once(Owner::new(vec![Obs::refresh()], vec![running(A, I, "refresh_proposal")]).get(A, vec![readback(running(A, I, "refresh_proposal"))]).repeating(), short_bounds()))),
+            &["OBSERVE", "POST /api/v2/commands refresh_proposal alpha rev=1", "GET /api/v2/commands/c0ffee00000000000000000000000c01 *"],
+            Some(r#"{"schema_version":1,"ok":false,"operation":"control_refresh_proposal","outcome":"command_failed","instance_id":"i-test","message":"command 'c0ffee00000000000000000000000c01' was still running after 60ms; its effect is unknown and no second command was submitted","detail":{"commands_submitted":[{"change_id":"alpha","command":"refresh_proposal","command_id":"c0ffee00000000000000000000000c01"}]}}"#),
+            r#"{"version": 1, "collection_scope": "this_invocation_before_final_emit", "expected_instance_id": "i-test", "attempts": [{"seq": 0, "command": "refresh_proposal", "change_id": "alpha", "post": "answered", "post_status": 202, "admission": "record", "code": null, "command_id": "c0ffee00000000000000000000000c01", "issued_by": "i-test", "certainty": "unknown", "unknown_reason": "running_at_deadline", "readback_count": "*", "readback_status": null, "observed_instance_id": null}], "targets": []}"#,
+        )
+        .await;
+    }
+
+    /// E-R6: `refresh_evidence_admitted_stale_exhaustion`.
+    #[tokio::test]
+    async fn refresh_evidence_admitted_stale_exhaustion() {
+        check(
+            "E-R6",
+            Box::new(|| Box::pin(refresh_once(Owner::new(vec![Obs::refresh(), Obs::refresh(), Obs::refresh()], vec![failed(A, "refresh_proposal", ErrorCode::StaleRevision), failed(A2, "refresh_proposal", ErrorCode::StaleRevision), failed(A3, "refresh_proposal", ErrorCode::StaleRevision)]), short_bounds()))),
+            &["OBSERVE", "POST /api/v2/commands refresh_proposal alpha rev=1", "OBSERVE", "POST /api/v2/commands refresh_proposal alpha rev=1", "OBSERVE", "POST /api/v2/commands refresh_proposal alpha rev=1"],
+            Some(r#"{"schema_version":1,"ok":false,"operation":"control_refresh_proposal","outcome":"revision_conflict","instance_id":"i-test","message":"the owner's state advanced past every observation this client made; 3 bounded recomputations were exhausted without a settled command","detail":{}}"#),
+            r#"{"version": 1, "collection_scope": "this_invocation_before_final_emit", "expected_instance_id": "i-test", "attempts": [{"seq": 0, "command": "refresh_proposal", "change_id": "alpha", "post": "answered", "post_status": 409, "admission": "record", "code": "stale_revision", "command_id": "c0ffee00000000000000000000000c01", "issued_by": "i-test", "certainty": "settled_failure", "unknown_reason": null, "readback_count": 0, "readback_status": null, "observed_instance_id": null}, {"seq": 1, "command": "refresh_proposal", "change_id": "alpha", "post": "answered", "post_status": 409, "admission": "record", "code": "stale_revision", "command_id": "c0ffee00000000000000000000000c02", "issued_by": "i-test", "certainty": "settled_failure", "unknown_reason": null, "readback_count": 0, "readback_status": null, "observed_instance_id": null}, {"seq": 2, "command": "refresh_proposal", "change_id": "alpha", "post": "answered", "post_status": 409, "admission": "record", "code": "stale_revision", "command_id": "c0ffee00000000000000000000000c03", "issued_by": "i-test", "certainty": "settled_failure", "unknown_reason": null, "readback_count": 0, "readback_status": null, "observed_instance_id": null}], "targets": []}"#,
+        )
+        .await;
+    }
+
+    /// E-R7: `refresh_evidence_stale_then_success`.
+    #[tokio::test]
+    async fn refresh_evidence_stale_then_success() {
+        check(
+            "E-R7",
+            Box::new(|| Box::pin(refresh_once(Owner::new(vec![Obs::refresh(), Obs::refresh()], vec![failed(A, "refresh_proposal", ErrorCode::StaleRevision), settled_ok(A2, "refresh_proposal", 2)]), short_bounds()))),
+            &["OBSERVE", "POST /api/v2/commands refresh_proposal alpha rev=1", "OBSERVE", "POST /api/v2/commands refresh_proposal alpha rev=1"],
+            Some(r#"{"schema_version":1,"ok":true,"operation":"control_refresh_proposal","outcome":"refreshed","instance_id":"i-test","message":"","detail":{"command_state":"succeeded","commands_submitted":[{"change_id":"alpha","command":"refresh_proposal","command_id":"c0ffee00000000000000000000000c02"}],"result_revision":2}}"#),
+            r#"{"version": 1, "collection_scope": "this_invocation_before_final_emit", "expected_instance_id": "i-test", "attempts": [{"seq": 0, "command": "refresh_proposal", "change_id": "alpha", "post": "answered", "post_status": 409, "admission": "record", "code": "stale_revision", "command_id": "c0ffee00000000000000000000000c01", "issued_by": "i-test", "certainty": "settled_failure", "unknown_reason": null, "readback_count": 0, "readback_status": null, "observed_instance_id": null}, {"seq": 1, "command": "refresh_proposal", "change_id": "alpha", "post": "answered", "post_status": 200, "admission": "record", "code": null, "command_id": "c0ffee00000000000000000000000c02", "issued_by": "i-test", "certainty": "settled_success", "unknown_reason": null, "readback_count": 0, "readback_status": null, "observed_instance_id": null}], "targets": []}"#,
+        )
+        .await;
+    }
+
+    /// E-R8: `refresh_evidence_restart_at_reobservation`.
+    #[tokio::test]
+    async fn refresh_evidence_restart_at_reobservation() {
+        check(
+            "E-R8",
+            Box::new(|| Box::pin(refresh_once(Owner::new(vec![Obs::refresh(), Obs::refresh().on(O)], vec![failed(A, "refresh_proposal", ErrorCode::StaleRevision)]), short_bounds()))),
+            &["OBSERVE", "POST /api/v2/commands refresh_proposal alpha rev=1", "OBSERVE"],
+            Some(r#"{"schema_version":1,"ok":false,"operation":"control_refresh_proposal","outcome":"owner_restarted","instance_id":"i-replacement","message":"the socket began serving a different owner incarnation, which cannot prove whether a command submitted to the previous one settled","detail":{"expected_instance_id":"i-test","observed_instance_id":"i-replacement"}}"#),
+            r#"{"version": 1, "collection_scope": "this_invocation_before_final_emit", "expected_instance_id": "i-test", "attempts": [{"seq": 0, "command": "refresh_proposal", "change_id": "alpha", "post": "answered", "post_status": 409, "admission": "record", "code": "stale_revision", "command_id": "c0ffee00000000000000000000000c01", "issued_by": "i-test", "certainty": "settled_failure", "unknown_reason": null, "readback_count": 0, "readback_status": null, "observed_instance_id": null}], "targets": []}"#,
+        )
+        .await;
+    }
+
+    /// E-R9: `refresh_evidence_not_capable_at_reobservation`.
+    #[tokio::test]
+    async fn refresh_evidence_not_capable_at_reobservation() {
+        check(
+            "E-R9",
+            Box::new(|| Box::pin(refresh_once(Owner::new(vec![Obs::refresh(), Obs::refresh().not_capable()], vec![failed(A, "refresh_proposal", ErrorCode::StaleRevision)]), short_bounds()))),
+            &["OBSERVE", "POST /api/v2/commands refresh_proposal alpha rev=1", "OBSERVE"],
+            Some(r#"{"schema_version":1,"ok":false,"operation":"control_refresh_proposal","outcome":"owner_not_command_capable","instance_id":"i-test","message":"this owner serves reads but has no command executor bound, so it can run no control command. A headless `cflx run` is read-only for control purposes","detail":{}}"#),
+            r#"{"version": 1, "collection_scope": "this_invocation_before_final_emit", "expected_instance_id": "i-test", "attempts": [{"seq": 0, "command": "refresh_proposal", "change_id": "alpha", "post": "answered", "post_status": 409, "admission": "record", "code": "stale_revision", "command_id": "c0ffee00000000000000000000000c01", "issued_by": "i-test", "certainty": "settled_failure", "unknown_reason": null, "readback_count": 0, "readback_status": null, "observed_instance_id": null}], "targets": []}"#,
+        )
+        .await;
+    }
+
+    /// E-R10: `refresh_evidence_observe_error_at_reobservation`.
+    #[tokio::test]
+    async fn refresh_evidence_observe_error_at_reobservation() {
+        check(
+            "E-R10",
+            Box::new(|| Box::pin(refresh_once(Owner::new(vec![Obs::refresh(), Obs::refresh().failing_state()], vec![failed(A, "refresh_proposal", ErrorCode::StaleRevision)]), short_bounds()))),
+            &["OBSERVE", "POST /api/v2/commands refresh_proposal alpha rev=1", "OBSERVE"],
+            Some(r#"{"schema_version":1,"ok":false,"operation":"control_refresh_proposal","outcome":"transport_error","message":"'/api/v2/state' returned unexpected status 500","detail":{}}"#),
+            r#"{"version": 1, "collection_scope": "this_invocation_before_final_emit", "expected_instance_id": "i-test", "attempts": [{"seq": 0, "command": "refresh_proposal", "change_id": "alpha", "post": "answered", "post_status": 409, "admission": "record", "code": "stale_revision", "command_id": "c0ffee00000000000000000000000c01", "issued_by": "i-test", "certainty": "settled_failure", "unknown_reason": null, "readback_count": 0, "readback_status": null, "observed_instance_id": null}], "targets": []}"#,
+        )
+        .await;
+    }
+
+    /// E-R12: `refresh_evidence_empty_attempts`.
+    #[tokio::test]
+    async fn refresh_evidence_empty_attempts() {
+        check(
+            "E-R12",
+            Box::new(|| Box::pin(refresh_once(Owner::new(vec![Obs::refresh().not_capable()], Vec::new()), short_bounds()))),
+            &["OBSERVE"],
+            None,
+            r#"{"version": 1, "collection_scope": "this_invocation_before_final_emit", "expected_instance_id": "i-test", "attempts": [], "targets": []}"#,
+        )
+        .await;
+    }
+}

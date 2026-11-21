@@ -1978,3 +1978,589 @@ pub(crate) mod client_submit_legacy {
         }
     }
 }
+
+/// Pure evidence rows EV-S1–EV-S8 (acceptance-matrix section 9.1; gate E).
+///
+/// They build ledgers through the real observer and call the projection; no
+/// I/O.
+#[cfg(all(test, feature = "web-monitoring"))]
+mod client_submit_evidence {
+    use super::client_submit_legacy::{FrozenEnvelope, FIXTURES};
+    use super::*;
+    use crate::client::certainty::client_submit_typed::{record, rows, Step};
+    use crate::client::certainty::{
+        self as certainty, AdmissionEvidence, EffectCertainty, MarkProgress, NotSentReason,
+        ObservedEvent, PostStage, SubmitLedger, TransportKind, UnknownStage,
+    };
+    use crate::web::remote_control_api::dto::{CommandState, ErrorCode};
+
+    const I: &str = "i-test";
+    const O: &str = "i-replacement";
+
+    /// Record one attempt of `steps` into `ledger`.
+    fn record_into(ledger: &mut SubmitLedger, change_id: Option<&str>, key: &str, steps: &[Step]) {
+        let mut observer = ledger.begin("set_execution_mark", change_id, key, 1, I);
+        for step in steps {
+            match step {
+                Step::Answer(status) => observer.on_post_answer(*status),
+                Step::Record(record) => observer.on_record(record),
+                Step::Event(event) => observer.on_event(*event),
+            }
+        }
+        observer.on_end(certainty::LegacyBasis {
+            kind: certainty::LegacyKind::Failed,
+            message: String::new(),
+        });
+    }
+
+    fn every_token_report() -> CommandEvidence {
+        let mut ledger = SubmitLedger::default();
+        for (name, steps, ..) in rows() {
+            record_into(&mut ledger, Some(name), "k", &steps);
+        }
+        let mut progress = MarkProgress::default();
+        progress.record_requested(&[
+            "foreign id".to_string(),
+            "succeeded".to_string(),
+            "record stale".to_string(),
+            "never".to_string(),
+            "satisfied".to_string(),
+        ]);
+        progress.record_no_post_needed("satisfied", ledger.len());
+        certainty::project(Operation::ControlMark, &ledger, Some(&progress), Some(I))
+    }
+
+    /// A strict, frozen copy of the version 1 schema at all three levels.
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct FrozenEvidence {
+        version: u32,
+        collection_scope: String,
+        expected_instance_id: Option<String>,
+        attempts: Vec<FrozenAttempt>,
+        targets: Vec<FrozenTarget>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct FrozenAttempt {
+        seq: usize,
+        command: String,
+        change_id: Option<String>,
+        post: String,
+        post_status: Option<u16>,
+        admission: String,
+        code: Option<String>,
+        command_id: Option<String>,
+        issued_by: Option<String>,
+        certainty: String,
+        unknown_reason: Option<String>,
+        readback_count: usize,
+        readback_status: Option<u16>,
+        observed_instance_id: Option<String>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct FrozenTarget {
+        change_id: String,
+        status: String,
+        attempts: Vec<usize>,
+    }
+
+    fn keys(value: &serde_json::Value) -> Vec<&str> {
+        value
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect()
+    }
+
+    /// EV-S1: the version 1 schema is closed and every key is present.
+    #[test]
+    fn evidence_schema_v1_is_closed() {
+        let value = serde_json::to_value(every_token_report()).unwrap();
+        serde_json::from_value::<FrozenEvidence>(value.clone()).expect("EV-S1: frozen decode");
+        let mut top = keys(&value);
+        top.sort();
+        assert_eq!(
+            top,
+            [
+                "attempts",
+                "collection_scope",
+                "expected_instance_id",
+                "targets",
+                "version"
+            ]
+        );
+        let mut attempt = keys(&value["attempts"][0]);
+        attempt.sort();
+        assert_eq!(
+            attempt,
+            [
+                "admission",
+                "change_id",
+                "code",
+                "command",
+                "command_id",
+                "certainty",
+                "issued_by",
+                "observed_instance_id",
+                "post",
+                "post_status",
+                "readback_count",
+                "readback_status",
+                "seq",
+                "unknown_reason",
+            ]
+            .iter()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>()
+        );
+        let mut target = keys(&value["targets"][0]);
+        target.sort();
+        assert_eq!(target, ["attempts", "change_id", "status"]);
+        assert_eq!(value["version"], 1);
+        assert_eq!(value["collection_scope"], COLLECTION_SCOPE);
+        let rendered = value.to_string();
+        assert!(!rendered.contains("next_step") && !rendered.contains("\"complete\""));
+        let mut extra = value.clone();
+        extra["attempts"][0]["next_step"] = serde_json::json!("resend");
+        assert!(
+            serde_json::from_value::<FrozenEvidence>(extra).is_err(),
+            "EV-S1: unknown keys denied"
+        );
+    }
+
+    /// EV-S2: the token sets are the version 1 lists, by enumeration.
+    #[test]
+    fn evidence_tokens_are_the_v1_lists() {
+        let posts: Vec<&str> = [
+            PostStage::NotSent {
+                reason: NotSentReason::NotEncodable,
+            },
+            PostStage::SendAttemptedNoUsableAnswer {
+                transport: TransportKind::Io,
+            },
+            PostStage::Answered { status: 200 },
+        ]
+        .into_iter()
+        .map(certainty::post_token)
+        .collect();
+        assert_eq!(posts, ["not_sent", "no_usable_answer", "answered"]);
+        let admissions: Vec<&str> = [
+            AdmissionEvidence::None,
+            AdmissionEvidence::AuthRefusal { status: 401 },
+            AdmissionEvidence::TypedRefusal {
+                code: ErrorCode::StaleRevision,
+                current_revision: None,
+                mapped: true,
+            },
+            AdmissionEvidence::TypedRefusal {
+                code: ErrorCode::ValidationFailed,
+                current_revision: None,
+                mapped: false,
+            },
+            AdmissionEvidence::UntypedAnswer { status: 500 },
+            AdmissionEvidence::Record,
+        ]
+        .into_iter()
+        .map(certainty::admission_token)
+        .collect();
+        assert_eq!(
+            admissions,
+            [
+                "none",
+                "auth_refusal",
+                "typed_refusal",
+                "typed_unmapped",
+                "untyped_answer",
+                "record"
+            ]
+        );
+        let certainties: Vec<&str> = [
+            EffectCertainty::NotSubmitted,
+            EffectCertainty::RefusedBeforeAdmission { code: None },
+            EffectCertainty::SettledSuccess { no_op: false },
+            EffectCertainty::SettledSuccess { no_op: true },
+            EffectCertainty::SettledFailure { code: None },
+            EffectCertainty::Unknown(UnknownStage::PostUntyped),
+        ]
+        .into_iter()
+        .map(certainty::certainty_token)
+        .collect();
+        assert_eq!(
+            certainties,
+            [
+                "not_submitted",
+                "refused_before_admission",
+                "settled_success",
+                "settled_no_op",
+                "settled_failure",
+                "unknown"
+            ]
+        );
+        let reasons: Vec<&str> = [
+            UnknownStage::PostNoUsableAnswer,
+            UnknownStage::PostUntyped,
+            UnknownStage::PostTypedUnmapped,
+            UnknownStage::ForeignInitialRecord,
+            UnknownStage::RunningAtDeadline,
+            UnknownStage::ReadbackStatus(404),
+            UnknownStage::ReadbackMalformed,
+            UnknownStage::ReadbackTransport,
+            UnknownStage::ReadbackForeignIncarnation,
+            UnknownStage::ReadbackIdentityMismatch,
+        ]
+        .into_iter()
+        .map(certainty::unknown_token)
+        .collect();
+        assert_eq!(
+            reasons,
+            [
+                "post_no_usable_answer",
+                "post_untyped",
+                "post_typed_unmapped",
+                "foreign_initial_record",
+                "running_at_deadline",
+                "readback_status",
+                "readback_malformed",
+                "readback_transport",
+                "readback_foreign_incarnation",
+                "readback_identity_mismatch",
+            ]
+        );
+        // Target statuses: every one of the five appears in a constructed report.
+        let mut ledger = SubmitLedger::default();
+        record_into(
+            &mut ledger,
+            Some("u"),
+            "k0",
+            &[Step::Event(ObservedEvent::PostNoUsableAnswer(
+                TransportKind::Io,
+            ))],
+        );
+        record_into(
+            &mut ledger,
+            Some("s"),
+            "k1",
+            &[
+                Step::Answer(200),
+                Step::Record(record("c1", I, CommandState::Succeeded, None)),
+            ],
+        );
+        record_into(
+            &mut ledger,
+            Some("n"),
+            "k2",
+            &[Step::Event(ObservedEvent::PostNotSent(
+                NotSentReason::NotListening,
+            ))],
+        );
+        let mut progress = MarkProgress::default();
+        progress.record_requested(&["u", "s", "p", "n", "x"].map(str::to_string));
+        progress.record_no_post_needed("p", ledger.len());
+        let evidence =
+            certainty::project(Operation::ControlMark, &ledger, Some(&progress), Some(I));
+        let statuses: Vec<&str> = evidence.targets.iter().map(|t| t.status.as_str()).collect();
+        assert_eq!(
+            statuses,
+            [
+                "unknown",
+                "settled",
+                "no_post_needed",
+                "not_settled",
+                "not_attempted"
+            ]
+        );
+    }
+
+    /// EV-S3: per classification row, the projected tokens and nullability.
+    #[test]
+    fn evidence_classification_and_nullability() {
+        for (name, steps, truth, ..) in rows() {
+            let mut ledger = SubmitLedger::default();
+            record_into(&mut ledger, None, "k", &steps);
+            let evidence = certainty::project(Operation::ControlStart, &ledger, None, Some(I));
+            let attempt = &evidence.attempts[0];
+            assert_eq!(
+                attempt.certainty,
+                certainty::certainty_token(truth),
+                "EV-S3 {name}"
+            );
+            assert_eq!(
+                attempt.command_id.is_some(),
+                attempt.admission == "record",
+                "EV-S3 {name}: id ⇔ record"
+            );
+            assert_eq!(
+                attempt.issued_by.is_some(),
+                attempt.admission == "record",
+                "EV-S3 {name}: issuer ⇔ record"
+            );
+            assert_eq!(
+                attempt.unknown_reason.is_some(),
+                attempt.certainty == "unknown",
+                "EV-S3 {name}: reason ⇔ unknown"
+            );
+            assert_eq!(
+                attempt.post_status.is_some(),
+                attempt.post == "answered",
+                "EV-S3 {name}: status ⇔ answered"
+            );
+            assert_eq!(
+                attempt.readback_status.is_some(),
+                attempt.unknown_reason.as_deref() == Some("readback_status"),
+                "EV-S3 {name}: readback status"
+            );
+            if let EffectCertainty::Unknown(stage) = truth {
+                assert_eq!(
+                    attempt.unknown_reason.as_deref(),
+                    Some(certainty::unknown_token(stage)),
+                    "EV-S3 {name}"
+                );
+            }
+            if attempt.admission == "typed_refusal" {
+                assert_eq!(
+                    attempt.certainty, "refused_before_admission",
+                    "EV-S3 {name}: mapped"
+                );
+            }
+            if attempt.admission == "typed_unmapped" {
+                assert_eq!(
+                    attempt.unknown_reason.as_deref(),
+                    Some("post_typed_unmapped"),
+                    "EV-S3 {name}: unmapped"
+                );
+            }
+            if attempt.post == "not_sent" {
+                assert_eq!(attempt.certainty, "not_submitted", "EV-S3 {name}");
+                assert_eq!(attempt.command_id, None, "EV-S3 {name}");
+                assert_eq!(
+                    evidence.attempts.len(),
+                    1,
+                    "EV-S3 {name}: one retained attempt"
+                );
+            }
+        }
+    }
+
+    /// EV-S4: no idempotency key, credential, path, owner free text, or
+    /// foreign ID reaches the evidence; an owner-supplied command ID does.
+    #[test]
+    fn evidence_omits_keys_owner_text_and_client_secrets() {
+        let mut ledger = SubmitLedger::default();
+        let mut own = record("OWNER-ID-SENTINEL", I, CommandState::Running, None);
+        own.detail = Some("DETAIL-SENTINEL".to_string());
+        let mut foreign = record(
+            "FOREIGN-ID-SENTINEL",
+            I,
+            CommandState::Failed,
+            Some(ErrorCode::RefreshRefused),
+        );
+        foreign.detail = Some("FOREIGN-DETAIL-SENTINEL".to_string());
+        foreign.result = Some(serde_json::from_str(r#"{"kind":"refresh_proposal","change_id":"alpha","outcome":null,"reason":"candidate_dirty","source_ref":"develop","source_commit":null,"source_blob":null,"candidate_head_before":null,"candidate_head_after":null,"candidate_blob_before":null,"path":"/tmp/SOCKET-PATH-SENTINEL","effects":{"file_written":false,"staged":false,"committed":false,"clean_after":true},"hook_output_tail":null,"detail":"RESULT-SENTINEL"}"#).unwrap());
+        record_into(
+            &mut ledger,
+            Some("alpha"),
+            "KEY-SENTINEL",
+            &[Step::Answer(202), Step::Record(own), Step::Record(foreign)],
+        );
+        record_into(
+            &mut ledger,
+            Some("alpha"),
+            "KEY2-SENTINEL",
+            &[
+                Step::Answer(409),
+                Step::Event(ObservedEvent::PostTypedError {
+                    code: ErrorCode::TargetIneligible,
+                    current_revision: None,
+                }),
+            ],
+        );
+        let rendered = serde_json::to_string(&certainty::project(
+            Operation::ControlStart,
+            &ledger,
+            None,
+            Some(I),
+        ))
+        .unwrap();
+        for sentinel in [
+            "KEY-SENTINEL",
+            "KEY2-SENTINEL",
+            "DETAIL-SENTINEL",
+            "FOREIGN-ID-SENTINEL",
+            "RESULT-SENTINEL",
+            "SOCKET-PATH-SENTINEL",
+            "Bearer",
+            "Authorization",
+            "scripted refusal",
+        ] {
+            assert!(!rendered.contains(sentinel), "EV-S4: {sentinel} absent");
+        }
+        assert!(
+            rendered.contains("OWNER-ID-SENTINEL"),
+            "EV-S4: the limit — an owner ID is passed through"
+        );
+    }
+
+    fn sample_evidence() -> CommandEvidence {
+        let mut ledger = SubmitLedger::default();
+        record_into(
+            &mut ledger,
+            Some("alpha"),
+            "k",
+            &[
+                Step::Answer(200),
+                Step::Record(record("c1", I, CommandState::Succeeded, None)),
+            ],
+        );
+        certainty::project(Operation::ControlStart, &ledger, None, Some(I))
+    }
+
+    /// EV-S5: the opted-in object is the default literal plus one last key.
+    #[test]
+    fn evidence_is_one_appended_key() {
+        let evidence = sample_evidence();
+        let suffix = format!(
+            ",\"command_evidence\":{}}}",
+            serde_json::to_string(&evidence).unwrap()
+        );
+        for fixture in FIXTURES {
+            let envelope: ResultEnvelope = serde_json::from_str(fixture.literal).unwrap();
+            assert_eq!(
+                envelope.to_json_line(),
+                fixture.literal,
+                "EV-S5 {}",
+                fixture.row
+            );
+            let line = EvidencedEnvelope {
+                envelope: &envelope,
+                command_evidence: &evidence,
+            }
+            .to_json_line();
+            assert!(line.ends_with(&suffix), "EV-S5 {}: last key", fixture.row);
+            assert_eq!(
+                format!("{}}}", &line[..line.len() - suffix.len()]),
+                fixture.literal,
+                "EV-S5 {}",
+                fixture.row
+            );
+            let value: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(value["schema_version"], 1);
+        }
+    }
+
+    /// EV-S6: the opted-in object does not decode under the frozen base copy.
+    #[test]
+    fn evidenced_envelope_is_not_base_decodable() {
+        let evidence = sample_evidence();
+        let envelope: ResultEnvelope = serde_json::from_str(FIXTURES[0].literal).unwrap();
+        let line = EvidencedEnvelope {
+            envelope: &envelope,
+            command_evidence: &evidence,
+        }
+        .to_json_line();
+        let error = serde_json::from_str::<FrozenEnvelope>(&line).expect_err("EV-S6: refused");
+        assert!(
+            error.to_string().contains("command_evidence"),
+            "EV-S6: {error}"
+        );
+        let mut value: serde_json::Value = serde_json::from_str(&line).unwrap();
+        value.as_object_mut().unwrap().remove("command_evidence");
+        serde_json::from_value::<FrozenEnvelope>(value).expect("EV-S6: decodes without the key");
+    }
+
+    /// EV-S7: evidence never changes the exit status.
+    #[test]
+    fn evidence_does_not_change_the_exit_status() {
+        let evidence = sample_evidence();
+        for fixture in FIXTURES {
+            let envelope: ResultEnvelope = serde_json::from_str(fixture.literal).unwrap();
+            assert_eq!(
+                crate::client::emit_evidenced(&envelope, &evidence),
+                envelope.exit_code(),
+                "EV-S7 {}",
+                fixture.row
+            );
+        }
+    }
+
+    /// EV-S8: owner IDs pass through unchecked; order and history hold.
+    #[test]
+    fn evidence_passes_owner_ids_through_unchecked() {
+        let odd = ["", "x".repeat(4096).leak(), "命令-ü-🚀", "not-hex at all"];
+        let mut ledger = SubmitLedger::default();
+        for id in odd {
+            let mut rec = record(id, I, CommandState::Succeeded, None);
+            rec.instance_id = I.to_string();
+            record_into(
+                &mut ledger,
+                Some("t1"),
+                "k",
+                &[Step::Answer(200), Step::Record(rec)],
+            );
+        }
+        let evidence = certainty::project(Operation::ControlStart, &ledger, None, Some(I));
+        for (attempt, id) in evidence.attempts.iter().zip(odd) {
+            assert_eq!(attempt.command_id.as_deref(), Some(id), "EV-S8: unchanged");
+        }
+        // Five targets with interleaved recomputation; a definitive stale then
+        // a no-post observation keeps the earlier attempt.
+        let mut ledger = SubmitLedger::default();
+        let ok = |id: &str| {
+            vec![
+                Step::Answer(200),
+                Step::Record(record(id, I, CommandState::Succeeded, None)),
+            ]
+        };
+        let stale = |id: &str| {
+            vec![
+                Step::Answer(409),
+                Step::Record(record(
+                    id,
+                    I,
+                    CommandState::Failed,
+                    Some(ErrorCode::StaleRevision),
+                )),
+            ]
+        };
+        record_into(&mut ledger, Some("t1"), "k0", &ok("a"));
+        record_into(&mut ledger, Some("t2"), "k1", &stale("b"));
+        record_into(&mut ledger, Some("t2"), "k2", &ok("c"));
+        record_into(&mut ledger, Some("t3"), "k3", &stale("d"));
+        let mut progress = MarkProgress::default();
+        progress.record_requested(&["t1", "t2", "t3", "t4", "t5"].map(str::to_string));
+        progress.record_no_post_needed("t3", ledger.len());
+        record_into(&mut ledger, Some("t4"), "k4", &ok("e"));
+        let evidence =
+            certainty::project(Operation::ControlMark, &ledger, Some(&progress), Some(O));
+        let seqs: Vec<usize> = evidence.attempts.iter().map(|a| a.seq).collect();
+        assert_eq!(seqs, [0, 1, 2, 3, 4], "EV-S8: seq equals the index");
+        let order: Vec<&str> = evidence
+            .targets
+            .iter()
+            .map(|t| t.change_id.as_str())
+            .collect();
+        assert_eq!(
+            order,
+            ["t1", "t2", "t3", "t4", "t5"],
+            "EV-S8: request order"
+        );
+        assert_eq!(evidence.targets[1].attempts, [1, 2]);
+        assert_eq!(evidence.targets[2].status, "no_post_needed");
+        assert_eq!(
+            evidence.targets[2].attempts,
+            [3],
+            "EV-S8: the earlier stale attempt stays listed"
+        );
+        assert_eq!(evidence.targets[4].status, "not_attempted");
+        assert_eq!(evidence.expected_instance_id.as_deref(), Some(O));
+    }
+}

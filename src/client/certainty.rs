@@ -682,7 +682,7 @@ impl MarkProgress {
 
 // ── Projection ──────────────────────────────────────────────────────────────
 
-fn post_token(post: PostStage) -> &'static str {
+pub(crate) fn post_token(post: PostStage) -> &'static str {
     match post {
         PostStage::NotSent { .. } => "not_sent",
         PostStage::SendAttemptedNoUsableAnswer { .. } => "no_usable_answer",
@@ -690,7 +690,7 @@ fn post_token(post: PostStage) -> &'static str {
     }
 }
 
-fn admission_token(admission: AdmissionEvidence) -> &'static str {
+pub(crate) fn admission_token(admission: AdmissionEvidence) -> &'static str {
     match admission {
         AdmissionEvidence::None => "none",
         AdmissionEvidence::AuthRefusal { .. } => "auth_refusal",
@@ -701,7 +701,7 @@ fn admission_token(admission: AdmissionEvidence) -> &'static str {
     }
 }
 
-fn certainty_token(certainty: EffectCertainty) -> &'static str {
+pub(crate) fn certainty_token(certainty: EffectCertainty) -> &'static str {
     match certainty {
         EffectCertainty::NotSubmitted => "not_submitted",
         EffectCertainty::RefusedBeforeAdmission { .. } => "refused_before_admission",
@@ -712,7 +712,7 @@ fn certainty_token(certainty: EffectCertainty) -> &'static str {
     }
 }
 
-fn unknown_token(stage: UnknownStage) -> &'static str {
+pub(crate) fn unknown_token(stage: UnknownStage) -> &'static str {
     match stage {
         UnknownStage::PostNoUsableAnswer => "post_no_usable_answer",
         UnknownStage::PostUntyped => "post_untyped",
@@ -862,7 +862,7 @@ pub(crate) fn project(
 
 /// Pure typed rows P1 and P2 (acceptance-matrix section 5.3; gate T).
 #[cfg(test)]
-mod client_submit_typed {
+pub(crate) mod client_submit_typed {
     use super::*;
 
     const I: &str = "i-test";
@@ -870,7 +870,7 @@ mod client_submit_typed {
     const A: &str = "c0ffee00000000000000000000000c01";
     const B: &str = "badd0000000000000000000000000b01";
 
-    fn record(
+    pub(crate) fn record(
         id: &str,
         instance: &str,
         state: CommandState,
@@ -896,7 +896,7 @@ mod client_submit_typed {
     /// One recorded step of a constructed attempt.
     #[derive(Clone)]
     #[allow(clippy::large_enum_variant)] // Test-only constructed sequences.
-    enum Step {
+    pub(crate) enum Step {
         Answer(u16),
         Record(CommandRecord),
         Event(ObservedEvent),
@@ -939,7 +939,7 @@ mod client_submit_typed {
     /// One row of design.md 2.1 (and 9.3): its steps, truth, deciding event,
     /// and the legacy kind the delivered combination returns for it.
     /// One P1 row: name, steps, truth, deciding event, delivered legacy kind.
-    type Row = (
+    pub(crate) type Row = (
         &'static str,
         Vec<Step>,
         EffectCertainty,
@@ -947,7 +947,7 @@ mod client_submit_typed {
         LegacyKind,
     );
 
-    fn rows() -> Vec<Row> {
+    pub(crate) fn rows() -> Vec<Row> {
         use EffectCertainty as E;
         use UnknownStage as U;
         let mut rows = vec![

@@ -11888,3 +11888,819 @@ pub(crate) mod client_submit_typed {
 pub(crate) mod typed_check {
     pub(crate) use super::client_submit_typed::{check_keys, check_typed};
 }
+
+/// Shared driver of the evidence caller rows (acceptance-matrix section 9.2).
+#[cfg(test)]
+pub(crate) mod evidence_check {
+    use super::certainty_harness::*;
+    use super::*;
+    use crate::client::envelope::EvidencedEnvelope;
+
+    /// What one evidence row runs: a caller against a fresh peer, returning
+    /// its report and the capture.
+    pub(crate) type Drive<'a> = Box<
+        dyn Fn() -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = (ControlReport, Vec<Captured>)> + 'a>,
+            > + 'a,
+    >;
+
+    /// Run a control caller once against a fresh peer for `owner`.
+    pub(crate) async fn control_once(
+        owner: Owner,
+        action: Action,
+        targets: Vec<String>,
+        bounds: SettlementBounds,
+    ) -> (ControlReport, Vec<Captured>) {
+        let peer = Peer::start(owner.script());
+        let connection = peer.connection();
+        let report = guarded(run_reported(&connection, action, &targets, bounds)).await;
+        let captured = peer.finish().await;
+        (report, captured)
+    }
+
+    /// Run a control caller once against a fresh peer for imported steps.
+    pub(crate) async fn control_steps(
+        steps: &'static [super::foreign_id_fixture::ScriptStep],
+        action: Action,
+        targets: Vec<String>,
+        bounds: SettlementBounds,
+    ) -> (ControlReport, Vec<Captured>) {
+        let peer = Peer::steps(steps);
+        let connection = peer.connection();
+        let report = guarded(run_reported(&connection, action, &targets, bounds)).await;
+        let captured = peer.finish().await;
+        (report, captured)
+    }
+
+    /// POST bodies with the client-generated values normalized.
+    fn normalized_posts(captured: &[Captured]) -> Vec<serde_json::Value> {
+        captured
+            .iter()
+            .filter(|request| request.method == "POST")
+            .map(|request| {
+                let mut body: serde_json::Value = serde_json::from_str(&request.body).unwrap();
+                body["idempotency_key"] = serde_json::json!("<key>");
+                body["correlation_id"] = serde_json::json!("<correlation>");
+                body
+            })
+            .collect()
+    }
+
+    /// The section 9.2 assertions for one row. `expected` is the full
+    /// `command_evidence` value; an attempt whose `readback_count` is the
+    /// string `"*"` expects the number of command GETs actually captured.
+    pub(crate) async fn check(
+        row: &str,
+        drive: Drive<'_>,
+        trace: &[&str],
+        base_literal: Option<&str>,
+        expected: &str,
+    ) {
+        let (off, off_captured) = drive().await;
+        let (on, on_captured) = drive().await;
+        let off_line = off.envelope.to_json_line();
+        if let Some(literal) = base_literal {
+            assert_eq!(
+                off_line, literal,
+                "{row}: off equals the base row's envelope"
+            );
+        }
+        assert!(
+            !off_line.contains("command_evidence"),
+            "{row}: off carries no evidence"
+        );
+        let evidence = on.evidence();
+        let on_line = EvidencedEnvelope {
+            envelope: &on.envelope,
+            command_evidence: &evidence,
+        }
+        .to_json_line();
+        let suffix = format!(
+            ",\"command_evidence\":{}}}",
+            serde_json::to_string(&evidence).unwrap()
+        );
+        assert!(
+            on_line.ends_with(&suffix),
+            "{row}: command_evidence is the last key"
+        );
+        let stripped = format!("{}}}", &on_line[..on_line.len() - suffix.len()]);
+        assert_eq!(
+            stripped, off_line,
+            "{row}: removing the key yields the off bytes"
+        );
+        assert_eq!(
+            on.envelope.exit_code(),
+            off.envelope.exit_code(),
+            "{row}: exit unchanged"
+        );
+        assert_trace(row, &off_captured, trace);
+        assert_trace(row, &on_captured, trace);
+        assert_eq!(
+            trace_of(&off_captured),
+            trace_of(&on_captured),
+            "{row}: same requests"
+        );
+        assert_eq!(
+            normalized_posts(&off_captured),
+            normalized_posts(&on_captured),
+            "{row}: same POST bodies"
+        );
+        let mut keys: Vec<String> = posts(&off_captured)
+            .into_iter()
+            .chain(posts(&on_captured))
+            .map(|post| post.idempotency_key)
+            .collect();
+        let total = keys.len();
+        keys.sort();
+        keys.dedup();
+        assert_eq!(
+            keys.len(),
+            total,
+            "{row}: keys distinct within and across runs"
+        );
+        let mut want: serde_json::Value = serde_json::from_str(expected).unwrap();
+        let gets = on_captured
+            .iter()
+            .filter(|request| {
+                request.method == "GET" && request.path.starts_with("/api/v2/commands/")
+            })
+            .count();
+        if let Some(attempts) = want["attempts"].as_array_mut() {
+            for attempt in attempts {
+                if attempt["readback_count"] == "*" {
+                    attempt["readback_count"] = serde_json::json!(gets);
+                }
+            }
+        }
+        assert_eq!(
+            serde_json::to_value(&evidence).unwrap(),
+            want,
+            "{row}: command_evidence in full"
+        );
+        for line in [&off_line, &on_line] {
+            assert!(!line.contains(TOKEN), "{row}: no token");
+            assert!(!line.contains("cflx-sub-"), "{row}: no socket path");
+            for key in &keys {
+                assert!(!line.contains(key.as_str()), "{row}: no idempotency key");
+            }
+        }
+        assert_common(row, &on_line, &on_captured);
+    }
+
+    fn trace_of(captured: &[Captured]) -> Vec<String> {
+        trace(captured)
+    }
+}
+
+/// Evidence caller rows of `control` (acceptance-matrix section 9.3; gate E).
+#[cfg(test)]
+mod client_submit_evidence {
+    use super::certainty_harness::*;
+    use super::client_submit_base::force_stop_result;
+    use super::evidence_check::{check, control_once, control_steps};
+    use super::foreign_id_fixture::{self as fx};
+    use super::*;
+    use crate::client::envelope::foreign_id_fixture as pairs;
+    use crate::web::remote_control_api::dto::ErrorCode;
+    use std::time::Duration;
+
+    const FX_BOUNDS: SettlementBounds = SettlementBounds {
+        ordinary: Duration::from_secs(2),
+        refresh: Duration::from_secs(2),
+    };
+    const FX_POST_START: &str = "POST /api/v2/commands start rev=1";
+    const FX_GET_A: &str = "GET /api/v2/commands/c0ffee00000000000000000000000a01";
+
+    /// E-L11: a foreign-ID readback; B is absent from the whole result.
+    #[tokio::test]
+    async fn lifecycle_evidence_foreign_id_readback() {
+        let (literal, evidence) = column(
+            "E-L11",
+            (
+                pairs::FG12.after,
+                r#"{"version": 1, "collection_scope": "this_invocation_before_final_emit", "expected_instance_id": "i-test", "attempts": [{"seq": 0, "command": "start", "change_id": null, "post": "answered", "post_status": 202, "admission": "record", "code": null, "command_id": "c0ffee00000000000000000000000a01", "issued_by": "i-test", "certainty": "unknown", "unknown_reason": "readback_identity_mismatch", "readback_count": 1, "readback_status": null, "observed_instance_id": null}], "targets": []}"#,
+            ),
+            (
+                pairs::FG12.before,
+                r#"{"version": 1, "collection_scope": "this_invocation_before_final_emit", "expected_instance_id": "i-test", "attempts": [{"seq": 0, "command": "start", "change_id": null, "post": "answered", "post_status": 202, "admission": "record", "code": null, "command_id": "c0ffee00000000000000000000000a01", "issued_by": "i-test", "certainty": "unknown", "unknown_reason": "readback_identity_mismatch", "readback_count": 1, "readback_status": null, "observed_instance_id": null}], "targets": []}"#,
+            ),
+        );
+        check(
+            "E-L11",
+            Box::new(|| {
+                Box::pin(control_steps(
+                    fx::FG12[0],
+                    Action::Start,
+                    Vec::new(),
+                    FX_BOUNDS,
+                ))
+            }),
+            &["OBSERVE", FX_POST_START, FX_GET_A],
+            Some(literal),
+            evidence,
+        )
+        .await;
+    }
+
+    /// E-S10: a foreign-ID readback for `force-stop-change alpha`.
+    #[tokio::test]
+    async fn single_evidence_foreign_id_readback() {
+        let (literal, evidence) = column(
+            "E-S10",
+            (
+                pairs::FG15.after,
+                r#"{"version": 1, "collection_scope": "this_invocation_before_final_emit", "expected_instance_id": "i-test", "attempts": [{"seq": 0, "command": "force_stop_change", "change_id": "alpha", "post": "answered", "post_status": 202, "admission": "record", "code": null, "command_id": "c0ffee00000000000000000000000a01", "issued_by": "i-test", "certainty": "unknown", "unknown_reason": "readback_identity_mismatch", "readback_count": 1, "readback_status": null, "observed_instance_id": null}], "targets": []}"#,
+            ),
+            (
+                pairs::FG15.before,
+                r#"{"version": 1, "collection_scope": "this_invocation_before_final_emit", "expected_instance_id": "i-test", "attempts": [{"seq": 0, "command": "force_stop_change", "change_id": "alpha", "post": "answered", "post_status": 202, "admission": "record", "code": null, "command_id": "c0ffee00000000000000000000000a01", "issued_by": "i-test", "certainty": "unknown", "unknown_reason": "readback_identity_mismatch", "readback_count": 1, "readback_status": null, "observed_instance_id": null}], "targets": []}"#,
+            ),
+        );
+        check(
+            "E-S10",
+            Box::new(|| {
+                Box::pin(control_steps(
+                    fx::FG15[0],
+                    Action::ForceStopChange,
+                    vec!["alpha".to_string()],
+                    FX_BOUNDS,
+                ))
+            }),
+            &[
+                "OBSERVE",
+                "POST /api/v2/commands force_stop_change alpha rev=1",
+                FX_GET_A,
+            ],
+            Some(literal),
+            evidence,
+        )
+        .await;
+    }
+
+    /// E-M13: beta's foreign-ID success; gamma is never submitted guarded.
+    #[tokio::test]
+    async fn marks_evidence_foreign_id_readback() {
+        const GUARDED: &[&str] = &[
+            "OBSERVE",
+            "POST /api/v2/commands set_execution_mark alpha rev=1",
+            "POST /api/v2/commands set_execution_mark beta rev=2",
+            "GET /api/v2/commands/c0ffee00000000000000000000000a12",
+        ];
+        const WITHDRAWN: &[&str] = &[
+            "OBSERVE",
+            "POST /api/v2/commands set_execution_mark alpha rev=1",
+            "POST /api/v2/commands set_execution_mark beta rev=2",
+            "GET /api/v2/commands/c0ffee00000000000000000000000a12",
+            "POST /api/v2/commands set_execution_mark gamma rev=2",
+        ];
+        let (literal, evidence, trace) = column(
+            "E-M13",
+            (
+                pairs::FG16.after,
+                r#"{"version": 1, "collection_scope": "this_invocation_before_final_emit", "expected_instance_id": "i-test", "attempts": [{"seq": 0, "command": "set_execution_mark", "change_id": "alpha", "post": "answered", "post_status": 200, "admission": "record", "code": null, "command_id": "c0ffee00000000000000000000000a11", "issued_by": "i-test", "certainty": "settled_success", "unknown_reason": null, "readback_count": 0, "readback_status": null, "observed_instance_id": null}, {"seq": 1, "command": "set_execution_mark", "change_id": "beta", "post": "answered", "post_status": 202, "admission": "record", "code": null, "command_id": "c0ffee00000000000000000000000a12", "issued_by": "i-test", "certainty": "unknown", "unknown_reason": "readback_identity_mismatch", "readback_count": 1, "readback_status": null, "observed_instance_id": null}], "targets": [{"change_id": "alpha", "status": "settled", "attempts": [0]}, {"change_id": "beta", "status": "unknown", "attempts": [1]}, {"change_id": "gamma", "status": "not_attempted", "attempts": []}]}"#,
+                GUARDED,
+            ),
+            (
+                pairs::FG16.before,
+                r#"{"version": 1, "collection_scope": "this_invocation_before_final_emit", "expected_instance_id": "i-test", "attempts": [{"seq": 0, "command": "set_execution_mark", "change_id": "alpha", "post": "answered", "post_status": 200, "admission": "record", "code": null, "command_id": "c0ffee00000000000000000000000a11", "issued_by": "i-test", "certainty": "settled_success", "unknown_reason": null, "readback_count": 0, "readback_status": null, "observed_instance_id": null}, {"seq": 1, "command": "set_execution_mark", "change_id": "beta", "post": "answered", "post_status": 202, "admission": "record", "code": null, "command_id": "c0ffee00000000000000000000000a12", "issued_by": "i-test", "certainty": "unknown", "unknown_reason": "readback_identity_mismatch", "readback_count": 1, "readback_status": null, "observed_instance_id": null}, {"seq": 2, "command": "set_execution_mark", "change_id": "gamma", "post": "answered", "post_status": 200, "admission": "record", "code": null, "command_id": "c0ffee00000000000000000000000a13", "issued_by": "i-test", "certainty": "settled_success", "unknown_reason": null, "readback_count": 0, "readback_status": null, "observed_instance_id": null}], "targets": [{"change_id": "alpha", "status": "settled", "attempts": [0]}, {"change_id": "beta", "status": "unknown", "attempts": [1]}, {"change_id": "gamma", "status": "settled", "attempts": [2]}]}"#,
+                WITHDRAWN,
+            ),
+        );
+        let targets = vec!["alpha".to_string(), "beta".to_string(), "gamma".to_string()];
+        check(
+            "E-M13",
+            Box::new(move || {
+                Box::pin(control_steps(
+                    fx::FG16[0],
+                    Action::Mark,
+                    targets.clone(),
+                    FX_BOUNDS,
+                ))
+            }),
+            trace,
+            Some(literal),
+            evidence,
+        )
+        .await;
+    }
+
+    /// E-L1: `lifecycle_evidence_success`.
+    #[tokio::test]
+    async fn lifecycle_evidence_success() {
+        check(
+            "E-L1",
+            Box::new(|| Box::pin(control_once(Owner::new(vec![Obs::lifecycle()], vec![settled_ok(A, "start", 2)]), Action::Start, vec![], short_bounds()))),
+            &["OBSERVE", "POST /api/v2/commands start rev=1"],
+            Some(r#"{"schema_version":1,"ok":true,"operation":"control_start","outcome":"accepted","instance_id":"i-test","message":"the owner accepted the shared 'start' intent","detail":{"action":"start","command_state":"succeeded","commands_submitted":[{"command":"start","command_id":"c0ffee00000000000000000000000c01"}],"detail":null,"result_revision":2}}"#),
+            r#"{"version": 1, "collection_scope": "this_invocation_before_final_emit", "expected_instance_id": "i-test", "attempts": [{"seq": 0, "command": "start", "change_id": null, "post": "answered", "post_status": 200, "admission": "record", "code": null, "command_id": "c0ffee00000000000000000000000c01", "issued_by": "i-test", "certainty": "settled_success", "unknown_reason": null, "readback_count": 0, "readback_status": null, "observed_instance_id": null}], "targets": []}"#,
+        )
+        .await;
+    }
+
+    /// E-L2: `lifecycle_evidence_known_refusal`.
+    #[tokio::test]
+    async fn lifecycle_evidence_known_refusal() {
+        check(
+            "E-L2",
+            Box::new(|| Box::pin(control_once(Owner::new(vec![Obs::lifecycle()], vec![refusal(409, ErrorCode::TargetIneligible, None)]), Action::Start, vec![], short_bounds()))),
+            &["OBSERVE", "POST /api/v2/commands start rev=1"],
+            Some(r#"{"schema_version":1,"ok":false,"operation":"control_start","outcome":"target_ineligible","instance_id":"i-test","message":"scripted refusal","detail":{"action":"start","commands_submitted":[]}}"#),
+            r#"{"version": 1, "collection_scope": "this_invocation_before_final_emit", "expected_instance_id": "i-test", "attempts": [{"seq": 0, "command": "start", "change_id": null, "post": "answered", "post_status": 409, "admission": "typed_refusal", "code": "target_ineligible", "command_id": null, "issued_by": null, "certainty": "refused_before_admission", "unknown_reason": null, "readback_count": 0, "readback_status": null, "observed_instance_id": null}], "targets": []}"#,
+        )
+        .await;
+    }
+
+    /// E-L3: `lifecycle_evidence_unknown_without_id`.
+    #[tokio::test]
+    async fn lifecycle_evidence_unknown_without_id() {
+        check(
+            "E-L3",
+            Box::new(|| Box::pin(control_once(Owner::new(vec![Obs::lifecycle()], vec![Reply::Drop]), Action::Start, vec![], short_bounds()))),
+            &["OBSERVE", "POST /api/v2/commands start rev=1"],
+            Some(r#"{"schema_version":1,"ok":false,"operation":"control_start","outcome":"transport_error","instance_id":"i-test","message":"the owner's response was not usable: the owner closed the connection without answering","detail":{"action":"start","commands_submitted":[]}}"#),
+            r#"{"version": 1, "collection_scope": "this_invocation_before_final_emit", "expected_instance_id": "i-test", "attempts": [{"seq": 0, "command": "start", "change_id": null, "post": "no_usable_answer", "post_status": null, "admission": "none", "code": null, "command_id": null, "issued_by": null, "certainty": "unknown", "unknown_reason": "post_no_usable_answer", "readback_count": 0, "readback_status": null, "observed_instance_id": null}], "targets": []}"#,
+        )
+        .await;
+    }
+
+    /// E-L4: `lifecycle_evidence_unknown_with_id_at_deadline`.
+    #[tokio::test]
+    async fn lifecycle_evidence_unknown_with_id_at_deadline() {
+        check(
+            "E-L4",
+            Box::new(|| Box::pin(control_once(Owner::new(vec![Obs::lifecycle()], vec![running(A, I, "start")]).get(A, vec![readback(running(A, I, "start"))]).repeating(), Action::Start, vec![], short_bounds()))),
+            &["OBSERVE", "POST /api/v2/commands start rev=1", "GET /api/v2/commands/c0ffee00000000000000000000000c01 *"],
+            Some(r#"{"schema_version":1,"ok":false,"operation":"control_start","outcome":"command_failed","instance_id":"i-test","message":"command 'c0ffee00000000000000000000000c01' was still running after 60ms; its effect is unknown and no second command was submitted","detail":{"action":"start","commands_submitted":[{"command":"start","command_id":"c0ffee00000000000000000000000c01"}]}}"#),
+            r#"{"version": 1, "collection_scope": "this_invocation_before_final_emit", "expected_instance_id": "i-test", "attempts": [{"seq": 0, "command": "start", "change_id": null, "post": "answered", "post_status": 202, "admission": "record", "code": null, "command_id": "c0ffee00000000000000000000000c01", "issued_by": "i-test", "certainty": "unknown", "unknown_reason": "running_at_deadline", "readback_count": "*", "readback_status": null, "observed_instance_id": null}], "targets": []}"#,
+        )
+        .await;
+    }
+
+    /// E-L5: `lifecycle_evidence_unmapped_typed_is_unknown`.
+    #[tokio::test]
+    async fn lifecycle_evidence_unmapped_typed_is_unknown() {
+        check(
+            "E-L5",
+            Box::new(|| Box::pin(control_once(Owner::new(vec![Obs::lifecycle()], vec![refusal(422, ErrorCode::ValidationFailed, None)]), Action::Start, vec![], short_bounds()))),
+            &["OBSERVE", "POST /api/v2/commands start rev=1"],
+            Some(r#"{"schema_version":1,"ok":false,"operation":"control_start","outcome":"command_failed","instance_id":"i-test","message":"scripted refusal (validation_failed)","detail":{"action":"start","commands_submitted":[]}}"#),
+            r#"{"version": 1, "collection_scope": "this_invocation_before_final_emit", "expected_instance_id": "i-test", "attempts": [{"seq": 0, "command": "start", "change_id": null, "post": "answered", "post_status": 422, "admission": "typed_unmapped", "code": "validation_failed", "command_id": null, "issued_by": null, "certainty": "unknown", "unknown_reason": "post_typed_unmapped", "readback_count": 0, "readback_status": null, "observed_instance_id": null}], "targets": []}"#,
+        )
+        .await;
+    }
+
+    /// E-L6: `lifecycle_evidence_admitted_stale_exhaustion`.
+    #[tokio::test]
+    async fn lifecycle_evidence_admitted_stale_exhaustion() {
+        check(
+            "E-L6",
+            Box::new(|| Box::pin(control_once(Owner::new(vec![Obs::lifecycle(), Obs::lifecycle(), Obs::lifecycle()], vec![failed(A, "start", ErrorCode::StaleRevision), failed(A2, "start", ErrorCode::StaleRevision), failed(A3, "start", ErrorCode::StaleRevision)]), Action::Start, vec![], short_bounds()))),
+            &["OBSERVE", "POST /api/v2/commands start rev=1", "OBSERVE", "POST /api/v2/commands start rev=1", "OBSERVE", "POST /api/v2/commands start rev=1"],
+            None,
+            r#"{"version": 1, "collection_scope": "this_invocation_before_final_emit", "expected_instance_id": "i-test", "attempts": [{"seq": 0, "command": "start", "change_id": null, "post": "answered", "post_status": 409, "admission": "record", "code": "stale_revision", "command_id": "c0ffee00000000000000000000000c01", "issued_by": "i-test", "certainty": "settled_failure", "unknown_reason": null, "readback_count": 0, "readback_status": null, "observed_instance_id": null}, {"seq": 1, "command": "start", "change_id": null, "post": "answered", "post_status": 409, "admission": "record", "code": "stale_revision", "command_id": "c0ffee00000000000000000000000c02", "issued_by": "i-test", "certainty": "settled_failure", "unknown_reason": null, "readback_count": 0, "readback_status": null, "observed_instance_id": null}, {"seq": 2, "command": "start", "change_id": null, "post": "answered", "post_status": 409, "admission": "record", "code": "stale_revision", "command_id": "c0ffee00000000000000000000000c03", "issued_by": "i-test", "certainty": "settled_failure", "unknown_reason": null, "readback_count": 0, "readback_status": null, "observed_instance_id": null}], "targets": []}"#,
+        )
+        .await;
+    }
+
+    /// E-L7: `lifecycle_evidence_stale_then_success`.
+    #[tokio::test]
+    async fn lifecycle_evidence_stale_then_success() {
+        check(
+            "E-L7",
+            Box::new(|| Box::pin(control_once(Owner::new(vec![Obs::lifecycle(), Obs::lifecycle()], vec![failed(A, "start", ErrorCode::StaleRevision), settled_ok(A2, "start", 2)]), Action::Start, vec![], short_bounds()))),
+            &["OBSERVE", "POST /api/v2/commands start rev=1", "OBSERVE", "POST /api/v2/commands start rev=1"],
+            Some(r#"{"schema_version":1,"ok":true,"operation":"control_start","outcome":"accepted","instance_id":"i-test","message":"the owner accepted the shared 'start' intent","detail":{"action":"start","command_state":"succeeded","commands_submitted":[{"command":"start","command_id":"c0ffee00000000000000000000000c02"}],"detail":null,"result_revision":2}}"#),
+            r#"{"version": 1, "collection_scope": "this_invocation_before_final_emit", "expected_instance_id": "i-test", "attempts": [{"seq": 0, "command": "start", "change_id": null, "post": "answered", "post_status": 409, "admission": "record", "code": "stale_revision", "command_id": "c0ffee00000000000000000000000c01", "issued_by": "i-test", "certainty": "settled_failure", "unknown_reason": null, "readback_count": 0, "readback_status": null, "observed_instance_id": null}, {"seq": 1, "command": "start", "change_id": null, "post": "answered", "post_status": 200, "admission": "record", "code": null, "command_id": "c0ffee00000000000000000000000c02", "issued_by": "i-test", "certainty": "settled_success", "unknown_reason": null, "readback_count": 0, "readback_status": null, "observed_instance_id": null}], "targets": []}"#,
+        )
+        .await;
+    }
+
+    /// E-L8: `lifecycle_evidence_restart_at_reobservation`.
+    #[tokio::test]
+    async fn lifecycle_evidence_restart_at_reobservation() {
+        check(
+            "E-L8",
+            Box::new(|| Box::pin(control_once(Owner::new(vec![Obs::lifecycle(), Obs::lifecycle().on(O)], vec![failed(A, "start", ErrorCode::StaleRevision)]), Action::Start, vec![], short_bounds()))),
+            &["OBSERVE", "POST /api/v2/commands start rev=1", "OBSERVE"],
+            Some(r#"{"schema_version":1,"ok":false,"operation":"control_start","outcome":"owner_restarted","instance_id":"i-replacement","message":"the socket began serving a different owner incarnation, which cannot prove whether a command submitted to the previous one settled","detail":{"expected_instance_id":"i-test","observed_instance_id":"i-replacement"}}"#),
+            r#"{"version": 1, "collection_scope": "this_invocation_before_final_emit", "expected_instance_id": "i-test", "attempts": [{"seq": 0, "command": "start", "change_id": null, "post": "answered", "post_status": 409, "admission": "record", "code": "stale_revision", "command_id": "c0ffee00000000000000000000000c01", "issued_by": "i-test", "certainty": "settled_failure", "unknown_reason": null, "readback_count": 0, "readback_status": null, "observed_instance_id": null}], "targets": []}"#,
+        )
+        .await;
+    }
+
+    /// E-L9: `lifecycle_evidence_not_capable_at_reobservation`.
+    #[tokio::test]
+    async fn lifecycle_evidence_not_capable_at_reobservation() {
+        check(
+            "E-L9",
+            Box::new(|| Box::pin(control_once(Owner::new(vec![Obs::lifecycle(), Obs::lifecycle().not_capable()], vec![failed(A, "start", ErrorCode::StaleRevision)]), Action::Start, vec![], short_bounds()))),
+            &["OBSERVE", "POST /api/v2/commands start rev=1", "OBSERVE"],
+            Some(r#"{"schema_version":1,"ok":false,"operation":"control_start","outcome":"owner_not_command_capable","instance_id":"i-test","message":"this owner serves reads but has no command executor bound, so it can run no control command. A headless `cflx run` is read-only for control purposes","detail":{}}"#),
+            r#"{"version": 1, "collection_scope": "this_invocation_before_final_emit", "expected_instance_id": "i-test", "attempts": [{"seq": 0, "command": "start", "change_id": null, "post": "answered", "post_status": 409, "admission": "record", "code": "stale_revision", "command_id": "c0ffee00000000000000000000000c01", "issued_by": "i-test", "certainty": "settled_failure", "unknown_reason": null, "readback_count": 0, "readback_status": null, "observed_instance_id": null}], "targets": []}"#,
+        )
+        .await;
+    }
+
+    /// E-L10: `lifecycle_evidence_observe_error_at_reobservation`.
+    #[tokio::test]
+    async fn lifecycle_evidence_observe_error_at_reobservation() {
+        check(
+            "E-L10",
+            Box::new(|| Box::pin(control_once(Owner::new(vec![Obs::lifecycle(), Obs::lifecycle().failing_state()], vec![failed(A, "start", ErrorCode::StaleRevision)]), Action::Start, vec![], short_bounds()))),
+            &["OBSERVE", "POST /api/v2/commands start rev=1", "OBSERVE"],
+            Some(r#"{"schema_version":1,"ok":false,"operation":"control_start","outcome":"transport_error","message":"'/api/v2/state' returned unexpected status 500","detail":{}}"#),
+            r#"{"version": 1, "collection_scope": "this_invocation_before_final_emit", "expected_instance_id": "i-test", "attempts": [{"seq": 0, "command": "start", "change_id": null, "post": "answered", "post_status": 409, "admission": "record", "code": "stale_revision", "command_id": "c0ffee00000000000000000000000c01", "issued_by": "i-test", "certainty": "settled_failure", "unknown_reason": null, "readback_count": 0, "readback_status": null, "observed_instance_id": null}], "targets": []}"#,
+        )
+        .await;
+    }
+
+    /// E-L12: `lifecycle_evidence_empty_attempts`.
+    #[tokio::test]
+    async fn lifecycle_evidence_empty_attempts() {
+        check(
+            "E-L12",
+            Box::new(|| Box::pin(control_once(Owner::new(vec![Obs::lifecycle().not_capable()], Vec::new()), Action::Start, vec![], short_bounds()))),
+            &["OBSERVE"],
+            None,
+            r#"{"version": 1, "collection_scope": "this_invocation_before_final_emit", "expected_instance_id": "i-test", "attempts": [], "targets": []}"#,
+        )
+        .await;
+    }
+
+    /// E-L13: `lifecycle_evidence_readback_404_keeps_id`.
+    #[tokio::test]
+    async fn lifecycle_evidence_readback_404_keeps_id() {
+        check(
+            "E-L13",
+            Box::new(|| Box::pin(control_once(Owner::new(vec![Obs::lifecycle()], vec![running(A, I, "start")]).get(A, vec![refusal(404, ErrorCode::NotFound, None)]), Action::Start, vec![], short_bounds()))),
+            &["OBSERVE", "POST /api/v2/commands start rev=1", "GET /api/v2/commands/c0ffee00000000000000000000000c01"],
+            Some(r#"{"schema_version":1,"ok":false,"operation":"control_start","outcome":"command_failed","instance_id":"i-test","message":"scripted refusal (not_found)","detail":{"action":"start","commands_submitted":[{"command":"start","command_id":"c0ffee00000000000000000000000c01"}]}}"#),
+            r#"{"version": 1, "collection_scope": "this_invocation_before_final_emit", "expected_instance_id": "i-test", "attempts": [{"seq": 0, "command": "start", "change_id": null, "post": "answered", "post_status": 202, "admission": "record", "code": null, "command_id": "c0ffee00000000000000000000000c01", "issued_by": "i-test", "certainty": "unknown", "unknown_reason": "readback_status", "readback_count": 1, "readback_status": 404, "observed_instance_id": null}], "targets": []}"#,
+        )
+        .await;
+    }
+
+    /// E-L14: `lifecycle_evidence_foreign_initial_record`.
+    #[tokio::test]
+    async fn lifecycle_evidence_foreign_initial_record() {
+        check(
+            "E-L14",
+            Box::new(|| Box::pin(control_once(Owner::new(vec![Obs::lifecycle()], vec![running(A, O, "start")]), Action::Start, vec![], short_bounds()))),
+            &["OBSERVE", "POST /api/v2/commands start rev=1"],
+            None,
+            r#"{"version": 1, "collection_scope": "this_invocation_before_final_emit", "expected_instance_id": "i-test", "attempts": [{"seq": 0, "command": "start", "change_id": null, "post": "answered", "post_status": 202, "admission": "record", "code": null, "command_id": "c0ffee00000000000000000000000c01", "issued_by": "i-replacement", "certainty": "unknown", "unknown_reason": "foreign_initial_record", "readback_count": 0, "readback_status": null, "observed_instance_id": "i-replacement"}], "targets": []}"#,
+        )
+        .await;
+    }
+
+    /// E-S1: `single_evidence_success`.
+    #[tokio::test]
+    async fn single_evidence_success() {
+        check(
+            "E-S1",
+            Box::new(|| Box::pin(control_once(Owner::new(vec![Obs::single()], vec![Reply::Respond(200, record_with(A, I, "force_stop_change", CommandState::Succeeded, None, Some(2), Some(force_stop_result())))]), Action::ForceStopChange, vec!["alpha".to_string()], short_bounds()))),
+            &["OBSERVE", "POST /api/v2/commands force_stop_change alpha rev=1"],
+            Some(r#"{"schema_version":1,"ok":true,"operation":"control_force_stop_change","outcome":"stopped","instance_id":"i-test","change_id":"alpha","message":"'alpha' was force-stopped and dequeued; completed worktree effects were not rolled back","detail":{"action":"force_stop_change","command_state":"succeeded","commands_submitted":[{"change_id":"alpha","command":"force_stop_change","command_id":"c0ffee00000000000000000000000c01"}],"detail":null,"result":{"apply_commit":{"oid":null,"present":false},"cancelled_phase":"apply","change_id":"alpha","effects_rolled_back":false,"execution_id":"exec-scripted","kind":"force_stop_change","last_completed_phase":null,"terminated":true},"result_revision":2}}"#),
+            r#"{"version": 1, "collection_scope": "this_invocation_before_final_emit", "expected_instance_id": "i-test", "attempts": [{"seq": 0, "command": "force_stop_change", "change_id": "alpha", "post": "answered", "post_status": 200, "admission": "record", "code": null, "command_id": "c0ffee00000000000000000000000c01", "issued_by": "i-test", "certainty": "settled_success", "unknown_reason": null, "readback_count": 0, "readback_status": null, "observed_instance_id": null}], "targets": []}"#,
+        )
+        .await;
+    }
+
+    /// E-S2: `single_evidence_known_refusal`.
+    #[tokio::test]
+    async fn single_evidence_known_refusal() {
+        check(
+            "E-S2",
+            Box::new(|| Box::pin(control_once(Owner::new(vec![Obs::single()], vec![refusal(409, ErrorCode::TargetIneligible, None)]), Action::ForceStopChange, vec!["alpha".to_string()], short_bounds()))),
+            &["OBSERVE", "POST /api/v2/commands force_stop_change alpha rev=1"],
+            Some(r#"{"schema_version":1,"ok":false,"operation":"control_force_stop_change","outcome":"target_ineligible","instance_id":"i-test","change_id":"alpha","message":"scripted refusal","detail":{"action":"force_stop_change","commands_submitted":[]}}"#),
+            r#"{"version": 1, "collection_scope": "this_invocation_before_final_emit", "expected_instance_id": "i-test", "attempts": [{"seq": 0, "command": "force_stop_change", "change_id": "alpha", "post": "answered", "post_status": 409, "admission": "typed_refusal", "code": "target_ineligible", "command_id": null, "issued_by": null, "certainty": "refused_before_admission", "unknown_reason": null, "readback_count": 0, "readback_status": null, "observed_instance_id": null}], "targets": []}"#,
+        )
+        .await;
+    }
+
+    /// E-S3: `single_evidence_unknown_without_id`.
+    #[tokio::test]
+    async fn single_evidence_unknown_without_id() {
+        check(
+            "E-S3",
+            Box::new(|| Box::pin(control_once(Owner::new(vec![Obs::single()], vec![Reply::Drop]), Action::ForceStopChange, vec!["alpha".to_string()], short_bounds()))),
+            &["OBSERVE", "POST /api/v2/commands force_stop_change alpha rev=1"],
+            Some(r#"{"schema_version":1,"ok":false,"operation":"control_force_stop_change","outcome":"transport_error","instance_id":"i-test","change_id":"alpha","message":"the owner's response was not usable: the owner closed the connection without answering","detail":{"action":"force_stop_change","commands_submitted":[]}}"#),
+            r#"{"version": 1, "collection_scope": "this_invocation_before_final_emit", "expected_instance_id": "i-test", "attempts": [{"seq": 0, "command": "force_stop_change", "change_id": "alpha", "post": "no_usable_answer", "post_status": null, "admission": "none", "code": null, "command_id": null, "issued_by": null, "certainty": "unknown", "unknown_reason": "post_no_usable_answer", "readback_count": 0, "readback_status": null, "observed_instance_id": null}], "targets": []}"#,
+        )
+        .await;
+    }
+
+    /// E-S4: `single_evidence_unknown_with_id_at_deadline`.
+    #[tokio::test]
+    async fn single_evidence_unknown_with_id_at_deadline() {
+        check(
+            "E-S4",
+            Box::new(|| Box::pin(control_once(Owner::new(vec![Obs::single()], vec![running(A, I, "force_stop_change")]).get(A, vec![readback(running(A, I, "force_stop_change"))]).repeating(), Action::ForceStopChange, vec!["alpha".to_string()], short_bounds()))),
+            &["OBSERVE", "POST /api/v2/commands force_stop_change alpha rev=1", "GET /api/v2/commands/c0ffee00000000000000000000000c01 *"],
+            Some(r#"{"schema_version":1,"ok":false,"operation":"control_force_stop_change","outcome":"command_failed","instance_id":"i-test","change_id":"alpha","message":"command 'c0ffee00000000000000000000000c01' was still running after 60ms; its effect is unknown and no second command was submitted","detail":{"action":"force_stop_change","commands_submitted":[{"change_id":"alpha","command":"force_stop_change","command_id":"c0ffee00000000000000000000000c01"}]}}"#),
+            r#"{"version": 1, "collection_scope": "this_invocation_before_final_emit", "expected_instance_id": "i-test", "attempts": [{"seq": 0, "command": "force_stop_change", "change_id": "alpha", "post": "answered", "post_status": 202, "admission": "record", "code": null, "command_id": "c0ffee00000000000000000000000c01", "issued_by": "i-test", "certainty": "unknown", "unknown_reason": "running_at_deadline", "readback_count": "*", "readback_status": null, "observed_instance_id": null}], "targets": []}"#,
+        )
+        .await;
+    }
+
+    /// E-S5: `single_evidence_admitted_stale_exhaustion`.
+    #[tokio::test]
+    async fn single_evidence_admitted_stale_exhaustion() {
+        check(
+            "E-S5",
+            Box::new(|| Box::pin(control_once(Owner::new(vec![Obs::single(), Obs::single(), Obs::single()], vec![failed(A, "force_stop_change", ErrorCode::StaleRevision), failed(A2, "force_stop_change", ErrorCode::StaleRevision), failed(A3, "force_stop_change", ErrorCode::StaleRevision)]), Action::ForceStopChange, vec!["alpha".to_string()], short_bounds()))),
+            &["OBSERVE", "POST /api/v2/commands force_stop_change alpha rev=1", "OBSERVE", "POST /api/v2/commands force_stop_change alpha rev=1", "OBSERVE", "POST /api/v2/commands force_stop_change alpha rev=1"],
+            Some(r#"{"schema_version":1,"ok":false,"operation":"control_force_stop_change","outcome":"revision_conflict","instance_id":"i-test","message":"the owner's state advanced past every observation this client made; 3 bounded recomputations were exhausted without a settled command","detail":{}}"#),
+            r#"{"version": 1, "collection_scope": "this_invocation_before_final_emit", "expected_instance_id": "i-test", "attempts": [{"seq": 0, "command": "force_stop_change", "change_id": "alpha", "post": "answered", "post_status": 409, "admission": "record", "code": "stale_revision", "command_id": "c0ffee00000000000000000000000c01", "issued_by": "i-test", "certainty": "settled_failure", "unknown_reason": null, "readback_count": 0, "readback_status": null, "observed_instance_id": null}, {"seq": 1, "command": "force_stop_change", "change_id": "alpha", "post": "answered", "post_status": 409, "admission": "record", "code": "stale_revision", "command_id": "c0ffee00000000000000000000000c02", "issued_by": "i-test", "certainty": "settled_failure", "unknown_reason": null, "readback_count": 0, "readback_status": null, "observed_instance_id": null}, {"seq": 2, "command": "force_stop_change", "change_id": "alpha", "post": "answered", "post_status": 409, "admission": "record", "code": "stale_revision", "command_id": "c0ffee00000000000000000000000c03", "issued_by": "i-test", "certainty": "settled_failure", "unknown_reason": null, "readback_count": 0, "readback_status": null, "observed_instance_id": null}], "targets": []}"#,
+        )
+        .await;
+    }
+
+    /// E-S6: `single_evidence_stale_then_success`.
+    #[tokio::test]
+    async fn single_evidence_stale_then_success() {
+        check(
+            "E-S6",
+            Box::new(|| Box::pin(control_once(Owner::new(vec![Obs::single(), Obs::single()], vec![failed(A, "force_stop_change", ErrorCode::StaleRevision), settled_ok(A2, "force_stop_change", 2)]), Action::ForceStopChange, vec!["alpha".to_string()], short_bounds()))),
+            &["OBSERVE", "POST /api/v2/commands force_stop_change alpha rev=1", "OBSERVE", "POST /api/v2/commands force_stop_change alpha rev=1"],
+            Some(r#"{"schema_version":1,"ok":true,"operation":"control_force_stop_change","outcome":"stopped","instance_id":"i-test","change_id":"alpha","message":"'alpha' was force-stopped and dequeued; completed worktree effects were not rolled back","detail":{"action":"force_stop_change","command_state":"succeeded","commands_submitted":[{"change_id":"alpha","command":"force_stop_change","command_id":"c0ffee00000000000000000000000c02"}],"detail":null,"result":null,"result_revision":2}}"#),
+            r#"{"version": 1, "collection_scope": "this_invocation_before_final_emit", "expected_instance_id": "i-test", "attempts": [{"seq": 0, "command": "force_stop_change", "change_id": "alpha", "post": "answered", "post_status": 409, "admission": "record", "code": "stale_revision", "command_id": "c0ffee00000000000000000000000c01", "issued_by": "i-test", "certainty": "settled_failure", "unknown_reason": null, "readback_count": 0, "readback_status": null, "observed_instance_id": null}, {"seq": 1, "command": "force_stop_change", "change_id": "alpha", "post": "answered", "post_status": 200, "admission": "record", "code": null, "command_id": "c0ffee00000000000000000000000c02", "issued_by": "i-test", "certainty": "settled_success", "unknown_reason": null, "readback_count": 0, "readback_status": null, "observed_instance_id": null}], "targets": []}"#,
+        )
+        .await;
+    }
+
+    /// E-S7: `single_evidence_restart_at_reobservation`.
+    #[tokio::test]
+    async fn single_evidence_restart_at_reobservation() {
+        check(
+            "E-S7",
+            Box::new(|| Box::pin(control_once(Owner::new(vec![Obs::single(), Obs::single().on(O)], vec![failed(A, "force_stop_change", ErrorCode::StaleRevision)]), Action::ForceStopChange, vec!["alpha".to_string()], short_bounds()))),
+            &["OBSERVE", "POST /api/v2/commands force_stop_change alpha rev=1", "OBSERVE"],
+            Some(r#"{"schema_version":1,"ok":false,"operation":"control_force_stop_change","outcome":"owner_restarted","instance_id":"i-replacement","message":"the socket began serving a different owner incarnation, which cannot prove whether a command submitted to the previous one settled","detail":{"expected_instance_id":"i-test","observed_instance_id":"i-replacement"}}"#),
+            r#"{"version": 1, "collection_scope": "this_invocation_before_final_emit", "expected_instance_id": "i-test", "attempts": [{"seq": 0, "command": "force_stop_change", "change_id": "alpha", "post": "answered", "post_status": 409, "admission": "record", "code": "stale_revision", "command_id": "c0ffee00000000000000000000000c01", "issued_by": "i-test", "certainty": "settled_failure", "unknown_reason": null, "readback_count": 0, "readback_status": null, "observed_instance_id": null}], "targets": []}"#,
+        )
+        .await;
+    }
+
+    /// E-S8: `single_evidence_not_capable_at_reobservation`.
+    #[tokio::test]
+    async fn single_evidence_not_capable_at_reobservation() {
+        check(
+            "E-S8",
+            Box::new(|| Box::pin(control_once(Owner::new(vec![Obs::single(), Obs::single().not_capable()], vec![failed(A, "force_stop_change", ErrorCode::StaleRevision)]), Action::ForceStopChange, vec!["alpha".to_string()], short_bounds()))),
+            &["OBSERVE", "POST /api/v2/commands force_stop_change alpha rev=1", "OBSERVE"],
+            Some(r#"{"schema_version":1,"ok":false,"operation":"control_force_stop_change","outcome":"owner_not_command_capable","instance_id":"i-test","message":"this owner serves reads but has no command executor bound, so it can run no control command. A headless `cflx run` is read-only for control purposes","detail":{}}"#),
+            r#"{"version": 1, "collection_scope": "this_invocation_before_final_emit", "expected_instance_id": "i-test", "attempts": [{"seq": 0, "command": "force_stop_change", "change_id": "alpha", "post": "answered", "post_status": 409, "admission": "record", "code": "stale_revision", "command_id": "c0ffee00000000000000000000000c01", "issued_by": "i-test", "certainty": "settled_failure", "unknown_reason": null, "readback_count": 0, "readback_status": null, "observed_instance_id": null}], "targets": []}"#,
+        )
+        .await;
+    }
+
+    /// E-S9: `single_evidence_observe_error_at_reobservation`.
+    #[tokio::test]
+    async fn single_evidence_observe_error_at_reobservation() {
+        check(
+            "E-S9",
+            Box::new(|| Box::pin(control_once(Owner::new(vec![Obs::single(), Obs::single().failing_state()], vec![failed(A, "force_stop_change", ErrorCode::StaleRevision)]), Action::ForceStopChange, vec!["alpha".to_string()], short_bounds()))),
+            &["OBSERVE", "POST /api/v2/commands force_stop_change alpha rev=1", "OBSERVE"],
+            Some(r#"{"schema_version":1,"ok":false,"operation":"control_force_stop_change","outcome":"transport_error","message":"'/api/v2/state' returned unexpected status 500","detail":{}}"#),
+            r#"{"version": 1, "collection_scope": "this_invocation_before_final_emit", "expected_instance_id": "i-test", "attempts": [{"seq": 0, "command": "force_stop_change", "change_id": "alpha", "post": "answered", "post_status": 409, "admission": "record", "code": "stale_revision", "command_id": "c0ffee00000000000000000000000c01", "issued_by": "i-test", "certainty": "settled_failure", "unknown_reason": null, "readback_count": 0, "readback_status": null, "observed_instance_id": null}], "targets": []}"#,
+        )
+        .await;
+    }
+
+    /// E-S11: `single_evidence_empty_attempts`.
+    #[tokio::test]
+    async fn single_evidence_empty_attempts() {
+        check(
+            "E-S11",
+            Box::new(|| Box::pin(control_once(Owner::new(vec![Obs { changes: vec![change("alpha", "not queued", false)], ..Obs::lifecycle() }], Vec::new()), Action::ForceStopChange, vec!["alpha".to_string()], short_bounds()))),
+            &["OBSERVE"],
+            None,
+            r#"{"version": 1, "collection_scope": "this_invocation_before_final_emit", "expected_instance_id": "i-test", "attempts": [], "targets": []}"#,
+        )
+        .await;
+    }
+
+    /// E-M1: `marks_evidence_success`.
+    #[tokio::test]
+    async fn marks_evidence_success() {
+        check(
+            "E-M1",
+            Box::new(|| Box::pin(control_once(Owner::new(vec![Obs::marks(&["alpha", "beta", "gamma"])], vec![settled_ok(ALPHA_ID, "set_execution_mark", 2), settled_ok(BETA_ID, "set_execution_mark", 3), settled_ok(GAMMA_ID, "set_execution_mark", 4)]), Action::Mark, vec!["alpha".to_string(), "beta".to_string(), "gamma".to_string()], short_bounds()))),
+            &["OBSERVE", "POST /api/v2/commands set_execution_mark alpha rev=1", "POST /api/v2/commands set_execution_mark beta rev=2", "POST /api/v2/commands set_execution_mark gamma rev=3"],
+            Some(r#"{"schema_version":1,"ok":true,"operation":"control_mark","outcome":"marked","instance_id":"i-test","message":"3 of 3 named proposals changed; the owner's own settlement may later admit stable marked work, and nothing here waited for it","detail":{"action":"mark","commands_submitted":[{"change_id":"alpha","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d01"},{"change_id":"beta","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d02"},{"change_id":"gamma","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d03"}],"targets":[{"change_id":"alpha","changed":true,"reason":"the execution mark was updated"},{"change_id":"beta","changed":true,"reason":"the execution mark was updated"},{"change_id":"gamma","changed":true,"reason":"the execution mark was updated"}]}}"#),
+            r#"{"version": 1, "collection_scope": "this_invocation_before_final_emit", "expected_instance_id": "i-test", "attempts": [{"seq": 0, "command": "set_execution_mark", "change_id": "alpha", "post": "answered", "post_status": 200, "admission": "record", "code": null, "command_id": "c0ffee00000000000000000000000d01", "issued_by": "i-test", "certainty": "settled_success", "unknown_reason": null, "readback_count": 0, "readback_status": null, "observed_instance_id": null}, {"seq": 1, "command": "set_execution_mark", "change_id": "beta", "post": "answered", "post_status": 200, "admission": "record", "code": null, "command_id": "c0ffee00000000000000000000000d02", "issued_by": "i-test", "certainty": "settled_success", "unknown_reason": null, "readback_count": 0, "readback_status": null, "observed_instance_id": null}, {"seq": 2, "command": "set_execution_mark", "change_id": "gamma", "post": "answered", "post_status": 200, "admission": "record", "code": null, "command_id": "c0ffee00000000000000000000000d03", "issued_by": "i-test", "certainty": "settled_success", "unknown_reason": null, "readback_count": 0, "readback_status": null, "observed_instance_id": null}], "targets": [{"change_id": "alpha", "status": "settled", "attempts": [0]}, {"change_id": "beta", "status": "settled", "attempts": [1]}, {"change_id": "gamma", "status": "settled", "attempts": [2]}]}"#,
+        )
+        .await;
+    }
+
+    /// E-M2: `marks_evidence_partial_unknown_with_id`.
+    #[tokio::test]
+    async fn marks_evidence_partial_unknown_with_id() {
+        check(
+            "E-M2",
+            Box::new(|| Box::pin(control_once(Owner::new(vec![Obs::marks(&["alpha", "beta", "gamma"])], vec![settled_ok(ALPHA_ID, "set_execution_mark", 2), running(BETA_ID, I, "set_execution_mark")]).get(BETA_ID, vec![readback(running(BETA_ID, I, "set_execution_mark"))]).repeating(), Action::Mark, vec!["alpha".to_string(), "beta".to_string(), "gamma".to_string()], short_bounds()))),
+            &["OBSERVE", "POST /api/v2/commands set_execution_mark alpha rev=1", "POST /api/v2/commands set_execution_mark beta rev=2", "GET /api/v2/commands/c0ffee00000000000000000000000d02 *"],
+            Some(r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"partial_intent","instance_id":"i-test","message":"1 of the named proposals settled before the request stopped: command 'c0ffee00000000000000000000000d02' was still running after 60ms; its effect is unknown and no second command was submitted. Nothing was rolled back and the settled marks stand","detail":{"commands_submitted":[{"change_id":"alpha","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d01"},{"change_id":"beta","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d02"}],"rolled_back":false,"targets":[{"change_id":"alpha","changed":true,"reason":"the execution mark was updated"}]}}"#),
+            r#"{"version": 1, "collection_scope": "this_invocation_before_final_emit", "expected_instance_id": "i-test", "attempts": [{"seq": 0, "command": "set_execution_mark", "change_id": "alpha", "post": "answered", "post_status": 200, "admission": "record", "code": null, "command_id": "c0ffee00000000000000000000000d01", "issued_by": "i-test", "certainty": "settled_success", "unknown_reason": null, "readback_count": 0, "readback_status": null, "observed_instance_id": null}, {"seq": 1, "command": "set_execution_mark", "change_id": "beta", "post": "answered", "post_status": 202, "admission": "record", "code": null, "command_id": "c0ffee00000000000000000000000d02", "issued_by": "i-test", "certainty": "unknown", "unknown_reason": "running_at_deadline", "readback_count": "*", "readback_status": null, "observed_instance_id": null}], "targets": [{"change_id": "alpha", "status": "settled", "attempts": [0]}, {"change_id": "beta", "status": "unknown", "attempts": [1]}, {"change_id": "gamma", "status": "not_attempted", "attempts": []}]}"#,
+        )
+        .await;
+    }
+
+    /// E-M3: `marks_evidence_partial_unknown_without_id`.
+    #[tokio::test]
+    async fn marks_evidence_partial_unknown_without_id() {
+        check(
+            "E-M3",
+            Box::new(|| Box::pin(control_once(Owner::new(vec![Obs::marks(&["alpha", "beta", "gamma"])], vec![settled_ok(ALPHA_ID, "set_execution_mark", 2), Reply::Drop]), Action::Mark, vec!["alpha".to_string(), "beta".to_string(), "gamma".to_string()], short_bounds()))),
+            &["OBSERVE", "POST /api/v2/commands set_execution_mark alpha rev=1", "POST /api/v2/commands set_execution_mark beta rev=2"],
+            Some(r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"partial_intent","instance_id":"i-test","message":"1 of the named proposals settled before the request stopped: the owner's response was not usable: the owner closed the connection without answering. Nothing was rolled back and the settled marks stand","detail":{"commands_submitted":[{"change_id":"alpha","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d01"}],"rolled_back":false,"targets":[{"change_id":"alpha","changed":true,"reason":"the execution mark was updated"}]}}"#),
+            r#"{"version": 1, "collection_scope": "this_invocation_before_final_emit", "expected_instance_id": "i-test", "attempts": [{"seq": 0, "command": "set_execution_mark", "change_id": "alpha", "post": "answered", "post_status": 200, "admission": "record", "code": null, "command_id": "c0ffee00000000000000000000000d01", "issued_by": "i-test", "certainty": "settled_success", "unknown_reason": null, "readback_count": 0, "readback_status": null, "observed_instance_id": null}, {"seq": 1, "command": "set_execution_mark", "change_id": "beta", "post": "no_usable_answer", "post_status": null, "admission": "none", "code": null, "command_id": null, "issued_by": null, "certainty": "unknown", "unknown_reason": "post_no_usable_answer", "readback_count": 0, "readback_status": null, "observed_instance_id": null}], "targets": [{"change_id": "alpha", "status": "settled", "attempts": [0]}, {"change_id": "beta", "status": "unknown", "attempts": [1]}, {"change_id": "gamma", "status": "not_attempted", "attempts": []}]}"#,
+        )
+        .await;
+    }
+
+    /// E-M4: `marks_evidence_no_post_needed_versus_not_attempted`.
+    #[tokio::test]
+    async fn marks_evidence_no_post_needed_versus_not_attempted() {
+        check(
+            "E-M4",
+            Box::new(|| Box::pin(control_once(Owner::new(vec![Obs::marks(&["alpha", "beta", "gamma"]).marked("alpha")], vec![running(BETA_ID, I, "set_execution_mark")]).get(BETA_ID, vec![readback(running(BETA_ID, I, "set_execution_mark"))]).repeating(), Action::Mark, vec!["alpha".to_string(), "beta".to_string(), "gamma".to_string()], short_bounds()))),
+            &["OBSERVE", "POST /api/v2/commands set_execution_mark beta rev=1", "GET /api/v2/commands/c0ffee00000000000000000000000d02 *"],
+            None,
+            r#"{"version": 1, "collection_scope": "this_invocation_before_final_emit", "expected_instance_id": "i-test", "attempts": [{"seq": 0, "command": "set_execution_mark", "change_id": "beta", "post": "answered", "post_status": 202, "admission": "record", "code": null, "command_id": "c0ffee00000000000000000000000d02", "issued_by": "i-test", "certainty": "unknown", "unknown_reason": "running_at_deadline", "readback_count": "*", "readback_status": null, "observed_instance_id": null}], "targets": [{"change_id": "alpha", "status": "no_post_needed", "attempts": []}, {"change_id": "beta", "status": "unknown", "attempts": [0]}, {"change_id": "gamma", "status": "not_attempted", "attempts": []}]}"#,
+        )
+        .await;
+    }
+
+    /// E-M5: `marks_evidence_stale_recompute_keeps_settled`.
+    #[tokio::test]
+    async fn marks_evidence_stale_recompute_keeps_settled() {
+        check(
+            "E-M5",
+            Box::new(|| Box::pin(control_once(Owner::new(vec![Obs::marks(&["alpha", "beta", "gamma"]), Obs::marks(&["alpha", "beta", "gamma"]).at(3)], vec![settled_ok(ALPHA_ID, "set_execution_mark", 2), refusal(409, ErrorCode::StaleRevision, Some(3)), settled_ok(BETA_ID, "set_execution_mark", 4), settled_ok(GAMMA_ID, "set_execution_mark", 5)]), Action::Mark, vec!["alpha".to_string(), "beta".to_string(), "gamma".to_string()], short_bounds()))),
+            &["OBSERVE", "POST /api/v2/commands set_execution_mark alpha rev=1", "POST /api/v2/commands set_execution_mark beta rev=2", "OBSERVE", "POST /api/v2/commands set_execution_mark beta rev=3", "POST /api/v2/commands set_execution_mark gamma rev=4"],
+            Some(r#"{"schema_version":1,"ok":true,"operation":"control_mark","outcome":"marked","instance_id":"i-test","message":"3 of 3 named proposals changed; the owner's own settlement may later admit stable marked work, and nothing here waited for it","detail":{"action":"mark","commands_submitted":[{"change_id":"alpha","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d01"},{"change_id":"beta","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d02"},{"change_id":"gamma","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d03"}],"targets":[{"change_id":"alpha","changed":true,"reason":"the execution mark was updated"},{"change_id":"beta","changed":true,"reason":"the execution mark was updated"},{"change_id":"gamma","changed":true,"reason":"the execution mark was updated"}]}}"#),
+            r#"{"version": 1, "collection_scope": "this_invocation_before_final_emit", "expected_instance_id": "i-test", "attempts": [{"seq": 0, "command": "set_execution_mark", "change_id": "alpha", "post": "answered", "post_status": 200, "admission": "record", "code": null, "command_id": "c0ffee00000000000000000000000d01", "issued_by": "i-test", "certainty": "settled_success", "unknown_reason": null, "readback_count": 0, "readback_status": null, "observed_instance_id": null}, {"seq": 1, "command": "set_execution_mark", "change_id": "beta", "post": "answered", "post_status": 409, "admission": "typed_refusal", "code": "stale_revision", "command_id": null, "issued_by": null, "certainty": "refused_before_admission", "unknown_reason": null, "readback_count": 0, "readback_status": null, "observed_instance_id": null}, {"seq": 2, "command": "set_execution_mark", "change_id": "beta", "post": "answered", "post_status": 200, "admission": "record", "code": null, "command_id": "c0ffee00000000000000000000000d02", "issued_by": "i-test", "certainty": "settled_success", "unknown_reason": null, "readback_count": 0, "readback_status": null, "observed_instance_id": null}, {"seq": 3, "command": "set_execution_mark", "change_id": "gamma", "post": "answered", "post_status": 200, "admission": "record", "code": null, "command_id": "c0ffee00000000000000000000000d03", "issued_by": "i-test", "certainty": "settled_success", "unknown_reason": null, "readback_count": 0, "readback_status": null, "observed_instance_id": null}], "targets": [{"change_id": "alpha", "status": "settled", "attempts": [0]}, {"change_id": "beta", "status": "settled", "attempts": [1, 2]}, {"change_id": "gamma", "status": "settled", "attempts": [3]}]}"#,
+        )
+        .await;
+    }
+
+    /// E-M6: `marks_evidence_partial_admitted_stale_exhaustion`.
+    #[tokio::test]
+    async fn marks_evidence_partial_admitted_stale_exhaustion() {
+        check(
+            "E-M6",
+            Box::new(|| Box::pin(control_once(Owner::new(vec![Obs::marks(&["alpha", "beta", "gamma"]), Obs::marks(&["alpha", "beta", "gamma"]), Obs::marks(&["alpha", "beta", "gamma"])], vec![settled_ok(ALPHA_ID, "set_execution_mark", 2), failed(BETA_ID, "set_execution_mark", ErrorCode::StaleRevision), failed(BETA_ID2, "set_execution_mark", ErrorCode::StaleRevision), failed(BETA_ID3, "set_execution_mark", ErrorCode::StaleRevision)]), Action::Mark, vec!["alpha".to_string(), "beta".to_string(), "gamma".to_string()], short_bounds()))),
+            &["OBSERVE", "POST /api/v2/commands set_execution_mark alpha rev=1", "POST /api/v2/commands set_execution_mark beta rev=2", "OBSERVE", "POST /api/v2/commands set_execution_mark beta rev=1", "OBSERVE", "POST /api/v2/commands set_execution_mark beta rev=1"],
+            Some(r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"partial_intent","instance_id":"i-test","message":"1 of the named proposals settled before the request stopped: the owner's state advanced past every observation this client made; 3 bounded recomputations were exhausted. Nothing was rolled back and the settled marks stand","detail":{"commands_submitted":[{"change_id":"alpha","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d01"},{"change_id":"beta","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d02"},{"change_id":"beta","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d12"},{"change_id":"beta","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d22"}],"rolled_back":false,"targets":[{"change_id":"alpha","changed":true,"reason":"the execution mark was updated"}]}}"#),
+            r#"{"version": 1, "collection_scope": "this_invocation_before_final_emit", "expected_instance_id": "i-test", "attempts": [{"seq": 0, "command": "set_execution_mark", "change_id": "alpha", "post": "answered", "post_status": 200, "admission": "record", "code": null, "command_id": "c0ffee00000000000000000000000d01", "issued_by": "i-test", "certainty": "settled_success", "unknown_reason": null, "readback_count": 0, "readback_status": null, "observed_instance_id": null}, {"seq": 1, "command": "set_execution_mark", "change_id": "beta", "post": "answered", "post_status": 409, "admission": "record", "code": "stale_revision", "command_id": "c0ffee00000000000000000000000d02", "issued_by": "i-test", "certainty": "settled_failure", "unknown_reason": null, "readback_count": 0, "readback_status": null, "observed_instance_id": null}, {"seq": 2, "command": "set_execution_mark", "change_id": "beta", "post": "answered", "post_status": 409, "admission": "record", "code": "stale_revision", "command_id": "c0ffee00000000000000000000000d12", "issued_by": "i-test", "certainty": "settled_failure", "unknown_reason": null, "readback_count": 0, "readback_status": null, "observed_instance_id": null}, {"seq": 3, "command": "set_execution_mark", "change_id": "beta", "post": "answered", "post_status": 409, "admission": "record", "code": "stale_revision", "command_id": "c0ffee00000000000000000000000d22", "issued_by": "i-test", "certainty": "settled_failure", "unknown_reason": null, "readback_count": 0, "readback_status": null, "observed_instance_id": null}], "targets": [{"change_id": "alpha", "status": "settled", "attempts": [0]}, {"change_id": "beta", "status": "not_settled", "attempts": [1, 2, 3]}, {"change_id": "gamma", "status": "not_attempted", "attempts": []}]}"#,
+        )
+        .await;
+    }
+
+    /// E-M7: `marks_evidence_exhaustion_without_settled_target`.
+    #[tokio::test]
+    async fn marks_evidence_exhaustion_without_settled_target() {
+        check(
+            "E-M7",
+            Box::new(|| Box::pin(control_once(Owner::new(vec![Obs::marks(&["alpha"]), Obs::marks(&["alpha"]), Obs::marks(&["alpha"])], vec![failed(A, "set_execution_mark", ErrorCode::StaleRevision), failed(A2, "set_execution_mark", ErrorCode::StaleRevision), failed(A3, "set_execution_mark", ErrorCode::StaleRevision)]), Action::Mark, vec!["alpha".to_string()], short_bounds()))),
+            &["OBSERVE", "POST /api/v2/commands set_execution_mark alpha rev=1", "OBSERVE", "POST /api/v2/commands set_execution_mark alpha rev=1", "OBSERVE", "POST /api/v2/commands set_execution_mark alpha rev=1"],
+            Some(r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"revision_conflict","instance_id":"i-test","message":"the owner's state advanced past every observation this client made; 3 bounded recomputations were exhausted without a settled command","detail":{}}"#),
+            r#"{"version": 1, "collection_scope": "this_invocation_before_final_emit", "expected_instance_id": "i-test", "attempts": [{"seq": 0, "command": "set_execution_mark", "change_id": "alpha", "post": "answered", "post_status": 409, "admission": "record", "code": "stale_revision", "command_id": "c0ffee00000000000000000000000c01", "issued_by": "i-test", "certainty": "settled_failure", "unknown_reason": null, "readback_count": 0, "readback_status": null, "observed_instance_id": null}, {"seq": 1, "command": "set_execution_mark", "change_id": "alpha", "post": "answered", "post_status": 409, "admission": "record", "code": "stale_revision", "command_id": "c0ffee00000000000000000000000c02", "issued_by": "i-test", "certainty": "settled_failure", "unknown_reason": null, "readback_count": 0, "readback_status": null, "observed_instance_id": null}, {"seq": 2, "command": "set_execution_mark", "change_id": "alpha", "post": "answered", "post_status": 409, "admission": "record", "code": "stale_revision", "command_id": "c0ffee00000000000000000000000c03", "issued_by": "i-test", "certainty": "settled_failure", "unknown_reason": null, "readback_count": 0, "readback_status": null, "observed_instance_id": null}], "targets": [{"change_id": "alpha", "status": "not_settled", "attempts": [0, 1, 2]}]}"#,
+        )
+        .await;
+    }
+
+    /// E-M8: `marks_evidence_restart_mid_sequence`.
+    #[tokio::test]
+    async fn marks_evidence_restart_mid_sequence() {
+        check(
+            "E-M8",
+            Box::new(|| Box::pin(control_once(Owner::new(vec![Obs::marks(&["alpha", "beta", "gamma"])], vec![settled_ok(ALPHA_ID, "set_execution_mark", 2), running(BETA_ID, I, "set_execution_mark")]).get(BETA_ID, vec![readback(running(BETA_ID, O, "set_execution_mark"))]), Action::Mark, vec!["alpha".to_string(), "beta".to_string(), "gamma".to_string()], short_bounds()))),
+            &["OBSERVE", "POST /api/v2/commands set_execution_mark alpha rev=1", "POST /api/v2/commands set_execution_mark beta rev=2", "GET /api/v2/commands/c0ffee00000000000000000000000d02"],
+            Some(r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"owner_restarted","instance_id":"i-replacement","message":"the socket began serving a different owner incarnation, which cannot prove whether a command submitted to the previous one settled","detail":{"action":"mark","commands_submitted":[{"change_id":"alpha","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d01"},{"change_id":"beta","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d02"}],"expected_instance_id":"i-test","observed_instance_id":"i-replacement","stopped_at":"beta"}}"#),
+            r#"{"version": 1, "collection_scope": "this_invocation_before_final_emit", "expected_instance_id": "i-test", "attempts": [{"seq": 0, "command": "set_execution_mark", "change_id": "alpha", "post": "answered", "post_status": 200, "admission": "record", "code": null, "command_id": "c0ffee00000000000000000000000d01", "issued_by": "i-test", "certainty": "settled_success", "unknown_reason": null, "readback_count": 0, "readback_status": null, "observed_instance_id": null}, {"seq": 1, "command": "set_execution_mark", "change_id": "beta", "post": "answered", "post_status": 202, "admission": "record", "code": null, "command_id": "c0ffee00000000000000000000000d02", "issued_by": "i-test", "certainty": "unknown", "unknown_reason": "readback_foreign_incarnation", "readback_count": 1, "readback_status": null, "observed_instance_id": "i-replacement"}], "targets": [{"change_id": "alpha", "status": "settled", "attempts": [0]}, {"change_id": "beta", "status": "unknown", "attempts": [1]}, {"change_id": "gamma", "status": "not_attempted", "attempts": []}]}"#,
+        )
+        .await;
+    }
+
+    /// E-M9: `marks_evidence_restart_at_reobservation`.
+    #[tokio::test]
+    async fn marks_evidence_restart_at_reobservation() {
+        check(
+            "E-M9",
+            Box::new(|| Box::pin(control_once(Owner::new(vec![Obs::marks(&["alpha", "beta", "gamma"]), Obs::marks(&["alpha", "beta", "gamma"]).on(O)], vec![settled_ok(ALPHA_ID, "set_execution_mark", 2), refusal(409, ErrorCode::StaleRevision, Some(3))]), Action::Mark, vec!["alpha".to_string(), "beta".to_string(), "gamma".to_string()], short_bounds()))),
+            &["OBSERVE", "POST /api/v2/commands set_execution_mark alpha rev=1", "POST /api/v2/commands set_execution_mark beta rev=2", "OBSERVE"],
+            Some(r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"owner_restarted","instance_id":"i-replacement","message":"the socket began serving a different owner incarnation, which cannot prove whether a command submitted to the previous one settled","detail":{"expected_instance_id":"i-test","observed_instance_id":"i-replacement"}}"#),
+            r#"{"version": 1, "collection_scope": "this_invocation_before_final_emit", "expected_instance_id": "i-test", "attempts": [{"seq": 0, "command": "set_execution_mark", "change_id": "alpha", "post": "answered", "post_status": 200, "admission": "record", "code": null, "command_id": "c0ffee00000000000000000000000d01", "issued_by": "i-test", "certainty": "settled_success", "unknown_reason": null, "readback_count": 0, "readback_status": null, "observed_instance_id": null}, {"seq": 1, "command": "set_execution_mark", "change_id": "beta", "post": "answered", "post_status": 409, "admission": "typed_refusal", "code": "stale_revision", "command_id": null, "issued_by": null, "certainty": "refused_before_admission", "unknown_reason": null, "readback_count": 0, "readback_status": null, "observed_instance_id": null}], "targets": [{"change_id": "alpha", "status": "settled", "attempts": [0]}, {"change_id": "beta", "status": "not_settled", "attempts": [1]}, {"change_id": "gamma", "status": "not_attempted", "attempts": []}]}"#,
+        )
+        .await;
+    }
+
+    /// E-M10: `marks_evidence_not_capable_at_reobservation`.
+    #[tokio::test]
+    async fn marks_evidence_not_capable_at_reobservation() {
+        check(
+            "E-M10",
+            Box::new(|| Box::pin(control_once(Owner::new(vec![Obs::marks(&["alpha", "beta", "gamma"]), Obs::marks(&["alpha", "beta", "gamma"]).not_capable()], vec![settled_ok(ALPHA_ID, "set_execution_mark", 2), refusal(409, ErrorCode::StaleRevision, Some(3))]), Action::Mark, vec!["alpha".to_string(), "beta".to_string(), "gamma".to_string()], short_bounds()))),
+            &["OBSERVE", "POST /api/v2/commands set_execution_mark alpha rev=1", "POST /api/v2/commands set_execution_mark beta rev=2", "OBSERVE"],
+            Some(r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"owner_not_command_capable","instance_id":"i-test","message":"this owner serves reads but has no command executor bound, so it can run no control command. A headless `cflx run` is read-only for control purposes","detail":{}}"#),
+            r#"{"version": 1, "collection_scope": "this_invocation_before_final_emit", "expected_instance_id": "i-test", "attempts": [{"seq": 0, "command": "set_execution_mark", "change_id": "alpha", "post": "answered", "post_status": 200, "admission": "record", "code": null, "command_id": "c0ffee00000000000000000000000d01", "issued_by": "i-test", "certainty": "settled_success", "unknown_reason": null, "readback_count": 0, "readback_status": null, "observed_instance_id": null}, {"seq": 1, "command": "set_execution_mark", "change_id": "beta", "post": "answered", "post_status": 409, "admission": "typed_refusal", "code": "stale_revision", "command_id": null, "issued_by": null, "certainty": "refused_before_admission", "unknown_reason": null, "readback_count": 0, "readback_status": null, "observed_instance_id": null}], "targets": [{"change_id": "alpha", "status": "settled", "attempts": [0]}, {"change_id": "beta", "status": "not_settled", "attempts": [1]}, {"change_id": "gamma", "status": "not_attempted", "attempts": []}]}"#,
+        )
+        .await;
+    }
+
+    /// E-M11: `marks_evidence_refusal_at_reobservation`.
+    #[tokio::test]
+    async fn marks_evidence_refusal_at_reobservation() {
+        check(
+            "E-M11",
+            Box::new(|| Box::pin(control_once(Owner::new(vec![Obs::marks(&["alpha"]), Obs::marks(&["alpha"]).mark_refused()], vec![failed(A, "set_execution_mark", ErrorCode::StaleRevision)]), Action::Mark, vec!["alpha".to_string()], short_bounds()))),
+            &["OBSERVE", "POST /api/v2/commands set_execution_mark alpha rev=1", "OBSERVE"],
+            Some(r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"target_ineligible","instance_id":"i-test","change_id":"alpha","message":"this owner refuses execution-mark mutation right now (stop_pending), so no proposal in this request was marked","detail":{"action":"mark","commands_submitted":[],"targets":[]}}"#),
+            r#"{"version": 1, "collection_scope": "this_invocation_before_final_emit", "expected_instance_id": "i-test", "attempts": [{"seq": 0, "command": "set_execution_mark", "change_id": "alpha", "post": "answered", "post_status": 409, "admission": "record", "code": "stale_revision", "command_id": "c0ffee00000000000000000000000c01", "issued_by": "i-test", "certainty": "settled_failure", "unknown_reason": null, "readback_count": 0, "readback_status": null, "observed_instance_id": null}], "targets": [{"change_id": "alpha", "status": "not_settled", "attempts": [0]}]}"#,
+        )
+        .await;
+    }
+
+    /// E-M12: `marks_evidence_observe_error_at_reobservation`.
+    #[tokio::test]
+    async fn marks_evidence_observe_error_at_reobservation() {
+        check(
+            "E-M12",
+            Box::new(|| Box::pin(control_once(Owner::new(vec![Obs::marks(&["alpha"]), Obs::marks(&["alpha"]).failing_state()], vec![failed(A, "set_execution_mark", ErrorCode::StaleRevision)]), Action::Mark, vec!["alpha".to_string()], short_bounds()))),
+            &["OBSERVE", "POST /api/v2/commands set_execution_mark alpha rev=1", "OBSERVE"],
+            Some(r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"transport_error","message":"'/api/v2/state' returned unexpected status 500","detail":{}}"#),
+            r#"{"version": 1, "collection_scope": "this_invocation_before_final_emit", "expected_instance_id": "i-test", "attempts": [{"seq": 0, "command": "set_execution_mark", "change_id": "alpha", "post": "answered", "post_status": 409, "admission": "record", "code": "stale_revision", "command_id": "c0ffee00000000000000000000000c01", "issued_by": "i-test", "certainty": "settled_failure", "unknown_reason": null, "readback_count": 0, "readback_status": null, "observed_instance_id": null}], "targets": [{"change_id": "alpha", "status": "not_settled", "attempts": [0]}]}"#,
+        )
+        .await;
+    }
+
+    /// E-M14: `marks_evidence_known_refusal`.
+    #[tokio::test]
+    async fn marks_evidence_known_refusal() {
+        check(
+            "E-M14",
+            Box::new(|| Box::pin(control_once(Owner::new(vec![Obs::marks(&["alpha"])], vec![refusal(409, ErrorCode::TargetIneligible, None)]), Action::Mark, vec!["alpha".to_string()], short_bounds()))),
+            &["OBSERVE", "POST /api/v2/commands set_execution_mark alpha rev=1"],
+            Some(r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"target_ineligible","instance_id":"i-test","change_id":"alpha","message":"scripted refusal","detail":{"action":"mark","commands_submitted":[],"targets":[]}}"#),
+            r#"{"version": 1, "collection_scope": "this_invocation_before_final_emit", "expected_instance_id": "i-test", "attempts": [{"seq": 0, "command": "set_execution_mark", "change_id": "alpha", "post": "answered", "post_status": 409, "admission": "typed_refusal", "code": "target_ineligible", "command_id": null, "issued_by": null, "certainty": "refused_before_admission", "unknown_reason": null, "readback_count": 0, "readback_status": null, "observed_instance_id": null}], "targets": [{"change_id": "alpha", "status": "not_settled", "attempts": [0]}]}"#,
+        )
+        .await;
+    }
+
+    /// E-M15: `marks_evidence_all_targets_need_no_post`.
+    #[tokio::test]
+    async fn marks_evidence_all_targets_need_no_post() {
+        check(
+            "E-M15",
+            Box::new(|| Box::pin(control_once(Owner::new(vec![Obs::marks(&["alpha", "beta"]).marked("alpha").marked("beta")], Vec::new()), Action::Mark, vec!["alpha".to_string(), "beta".to_string()], short_bounds()))),
+            &["OBSERVE"],
+            None,
+            r#"{"version": 1, "collection_scope": "this_invocation_before_final_emit", "expected_instance_id": "i-test", "attempts": [], "targets": [{"change_id": "alpha", "status": "no_post_needed", "attempts": []}, {"change_id": "beta", "status": "no_post_needed", "attempts": []}]}"#,
+        )
+        .await;
+    }
+
+    /// E-M16: `marks_evidence_duplicate_target_refused_before_send`.
+    #[tokio::test]
+    async fn marks_evidence_duplicate_target_refused_before_send() {
+        check(
+            "E-M16",
+            Box::new(|| Box::pin(control_once(Owner::new(Vec::new(), Vec::new()), Action::Mark, vec!["alpha".to_string(), "alpha".to_string()], short_bounds()))),
+            &[],
+            None,
+            r#"{"version": 1, "collection_scope": "this_invocation_before_final_emit", "expected_instance_id": null, "attempts": [], "targets": []}"#,
+        )
+        .await;
+    }
+
+    /// E-M17: `marks_evidence_partial_admitted_failure`.
+    #[tokio::test]
+    async fn marks_evidence_partial_admitted_failure() {
+        check(
+            "E-M17",
+            Box::new(|| Box::pin(control_once(Owner::new(vec![Obs::marks(&["alpha", "beta", "gamma"])], vec![settled_ok(ALPHA_ID, "set_execution_mark", 2), failed(BETA_ID, "set_execution_mark", ErrorCode::TargetIneligible)]), Action::Mark, vec!["alpha".to_string(), "beta".to_string(), "gamma".to_string()], short_bounds()))),
+            &["OBSERVE", "POST /api/v2/commands set_execution_mark alpha rev=1", "POST /api/v2/commands set_execution_mark beta rev=2"],
+            Some(r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"partial_intent","instance_id":"i-test","message":"1 of the named proposals settled before the request stopped: scripted failure detail. Nothing was rolled back and the settled marks stand","detail":{"commands_submitted":[{"change_id":"alpha","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d01"},{"change_id":"beta","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000d02"}],"rolled_back":false,"targets":[{"change_id":"alpha","changed":true,"reason":"the execution mark was updated"}]}}"#),
+            r#"{"version": 1, "collection_scope": "this_invocation_before_final_emit", "expected_instance_id": "i-test", "attempts": [{"seq": 0, "command": "set_execution_mark", "change_id": "alpha", "post": "answered", "post_status": 200, "admission": "record", "code": null, "command_id": "c0ffee00000000000000000000000d01", "issued_by": "i-test", "certainty": "settled_success", "unknown_reason": null, "readback_count": 0, "readback_status": null, "observed_instance_id": null}, {"seq": 1, "command": "set_execution_mark", "change_id": "beta", "post": "answered", "post_status": 409, "admission": "record", "code": "target_ineligible", "command_id": "c0ffee00000000000000000000000d02", "issued_by": "i-test", "certainty": "settled_failure", "unknown_reason": null, "readback_count": 0, "readback_status": null, "observed_instance_id": null}], "targets": [{"change_id": "alpha", "status": "settled", "attempts": [0]}, {"change_id": "beta", "status": "not_settled", "attempts": [1]}, {"change_id": "gamma", "status": "not_attempted", "attempts": []}]}"#,
+        )
+        .await;
+    }
+
+    /// E-M18: `marks_evidence_unmark_success`.
+    #[tokio::test]
+    async fn marks_evidence_unmark_success() {
+        check(
+            "E-M18",
+            Box::new(|| Box::pin(control_once(Owner::new(vec![Obs::marks(&["alpha"]).marked("alpha")], vec![settled_ok(A, "set_execution_mark", 2)]), Action::Unmark, vec!["alpha".to_string()], short_bounds()))),
+            &["OBSERVE", "POST /api/v2/commands set_execution_mark alpha rev=1"],
+            None,
+            r#"{"version": 1, "collection_scope": "this_invocation_before_final_emit", "expected_instance_id": "i-test", "attempts": [{"seq": 0, "command": "set_execution_mark", "change_id": "alpha", "post": "answered", "post_status": 200, "admission": "record", "code": null, "command_id": "c0ffee00000000000000000000000c01", "issued_by": "i-test", "certainty": "settled_success", "unknown_reason": null, "readback_count": 0, "readback_status": null, "observed_instance_id": null}], "targets": [{"change_id": "alpha", "status": "settled", "attempts": [0]}]}"#,
+        )
+        .await;
+    }
+}
