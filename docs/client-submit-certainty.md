@@ -217,18 +217,6 @@ Not fixed by this change, and kept open:
 - R6 (source/isolated gate now demonstrated): both guard-withdrawal phases
   passed as recorded above. This does not establish the R5 runtime claims.
 
-Later annotation, added by `preserve-client-command-handles`; the list above is
-kept as it was accepted. R1 and R2 remain exact statements about the client's
-*output*: the default result still drops those IDs, and a client that ends
-early still prints nothing. Separately, the client now writes an external
-handle receipt for every POST command record, described in
-`docs/client-command-receipts.md`. A receipt changes no legacy field, envelope,
-evidence projection, exit status, or request, and nothing reads it; it keeps
-the ID and incarnation so that `command-result` can be asked by hand. The
-window between decoding the POST answer and completing the receipt, and
-everything before a usable POST answer, stay open. R3, R4, R5, and R6 are
-untouched.
-
 ## Rows
 
 Every row ID of the acceptance matrix appears below exactly once with its tier.

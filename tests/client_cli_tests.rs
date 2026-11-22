@@ -21,11 +21,6 @@
 use std::path::Path;
 use std::process::Output;
 
-/// Private receipt directories for spawned children; see the module.
-#[path = "support/receipt_isolation.rs"]
-mod receipt_isolation;
-use receipt_isolation::{ReceiptIsolation, RECEIPT_DIR_ENV};
-
 /// Run the compiled CLI and capture its streams.
 ///
 /// Deliberately the real binary rather than an in-process call: exit status and
@@ -33,10 +28,6 @@ use receipt_isolation::{ReceiptIsolation, RECEIPT_DIR_ENV};
 fn run_cli(cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
     let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_cflx"));
     command.args(args).current_dir(cwd);
-    // Receipts of this child stay in a private directory of the test, kept
-    // until the child has exited. Set first, so a row's own `env` still wins.
-    let receipts = ReceiptIsolation::new();
-    command.env(RECEIPT_DIR_ENV, receipts.directory());
     // A stray token in the ambient environment must not silently authenticate a
     // test that is asserting the anonymous path.
     command.env_remove("CFLX_CLIENT_TEST_TOKEN");
@@ -7956,13 +7947,10 @@ mod enabled {
                     let path = path.clone();
                     move || {
                         let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_cflx"));
-                        // Receipts stay in a private directory of the test.
-                        let receipts = crate::ReceiptIsolation::new();
                         command
                             .args(["client", "--unix-socket", &path])
                             .args(&tail)
                             .current_dir(&cwd)
-                            .env(crate::RECEIPT_DIR_ENV, receipts.directory())
                             .env_remove("CFLX_CLIENT_TEST_TOKEN");
                         for name in &remove {
                             command.env_remove(name);
@@ -8049,10 +8037,6 @@ mod enabled {
                 move || {
                     use std::io::Write;
                     let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_cflx"));
-                    // Receipts stay in a private directory of the test, kept
-                    // until the child below has been waited for.
-                    let receipts = crate::ReceiptIsolation::new();
-                    command.env(crate::RECEIPT_DIR_ENV, receipts.directory());
                     command.arg("client");
                     if route.is_empty() {
                         command.args(["--unix-socket", &path]);

@@ -68,8 +68,6 @@ pub struct Connection {
     /// connection for `status`, so this stays optional rather than a hard
     /// requirement of connecting.
     repo_root: Option<PathBuf>,
-    /// Write-only publisher of acquired command handles. Never read back.
-    receipts: crate::client::receipt::ReceiptSink,
 }
 
 impl Connection {
@@ -162,11 +160,7 @@ impl Connection {
             },
         })?;
 
-        Ok(Self {
-            client,
-            repo_root,
-            receipts: crate::client::receipt::ReceiptSink::from_environment(),
-        })
+        Ok(Self { client, repo_root })
     }
 
     /// The underlying transport.
@@ -177,48 +171,6 @@ impl Connection {
     /// The repository root, when the client is inside one.
     pub fn repo_root(&self) -> Option<&Path> {
         self.repo_root.as_deref()
-    }
-
-    /// Publish the external handle receipt of one POST command record.
-    ///
-    /// Write-only and deliberately without a return value: no caller can
-    /// observe whether a receipt was written, so no result, retry, or next
-    /// request can depend on it.
-    pub(crate) fn record_command_handle(
-        &self,
-        command_id: &str,
-        expected_instance_id: &str,
-        issued_by: &str,
-    ) {
-        self.receipts.publish(
-            self.repo_root.as_deref(),
-            command_id,
-            expected_instance_id,
-            issued_by,
-        );
-    }
-
-    /// Replace the receipt publisher, for rows that assert on receipts.
-    #[cfg(test)]
-    pub(crate) fn with_receipts_for_test(
-        mut self,
-        receipts: crate::client::receipt::ReceiptSink,
-    ) -> Self {
-        self.receipts = receipts;
-        self
-    }
-
-    /// Name a repository root, for rows that prove a receipt stays out of it.
-    #[cfg(test)]
-    pub(crate) fn with_repo_root_for_test(mut self, repo_root: &Path) -> Self {
-        self.repo_root = Some(repo_root.to_path_buf());
-        self
-    }
-
-    /// The receipt publisher, for rows that read its recorded outcomes.
-    #[cfg(test)]
-    pub(crate) fn receipts_for_test(&self) -> &crate::client::receipt::ReceiptSink {
-        &self.receipts
     }
 }
 
@@ -265,7 +217,6 @@ pub(crate) fn connection_for_test(socket: PathBuf) -> Connection {
     Connection {
         client: UnixApiClient::new(socket, None).expect("no token is always a valid credential"),
         repo_root: None,
-        receipts: crate::client::receipt::ReceiptSink::discard_for_test(),
     }
 }
 
@@ -277,7 +228,6 @@ pub(crate) fn connection_with_token_for_test(socket: PathBuf, token: &str) -> Co
         client: UnixApiClient::new(socket, Some(token.to_string()))
             .expect("a test token without control bytes is a valid credential"),
         repo_root: None,
-        receipts: crate::client::receipt::ReceiptSink::discard_for_test(),
     }
 }
 
