@@ -1271,6 +1271,50 @@ fn reject_foreign_readback(original_id: &str, record: &CommandRecord) -> Result<
     )))
 }
 
+/// What one observed command record means for [`settle`]'s loop.
+///
+/// Pure interpretation of the record's state: it performs no I/O, reads no
+/// clock, and is consulted only after the incarnation and foreign-ID checks.
+enum Settlement {
+    /// Still running: check the deadline, then read the record back again.
+    Poll,
+    /// Terminal success (`Succeeded` or `NoOp`): the record itself is the answer.
+    Settled,
+    /// Terminal failure, already mapped to the caller-facing refusal.
+    Failed(SubmitFailure),
+}
+
+impl Settlement {
+    fn of(record: &CommandRecord) -> Self {
+        match record.state {
+            CommandState::Succeeded | CommandState::NoOp => Self::Settled,
+            CommandState::Failed => {
+                let code = record
+                    .error_code
+                    .map(|code| code.as_str())
+                    .unwrap_or("unspecified");
+                let detail = record.detail.clone().unwrap_or_default();
+                Self::Failed(match record.error_code {
+                    Some(ErrorCode::CommandExecutorUnbound) => {
+                        SubmitFailure::ExecutorUnbound(detail)
+                    }
+                    Some(
+                        ErrorCode::LifecycleConflict
+                        | ErrorCode::TargetIneligible
+                        | ErrorCode::RootBusy,
+                    ) => SubmitFailure::Ineligible(detail),
+                    Some(ErrorCode::StaleRevision) => SubmitFailure::Stale { current: None },
+                    Some(ErrorCode::RefreshRefused) => {
+                        SubmitFailure::Refused(Box::new(record.clone()))
+                    }
+                    _ => SubmitFailure::Failed(format!("{detail} ({code})")),
+                })
+            }
+            CommandState::Running => Self::Poll,
+        }
+    }
+}
+
 /// Poll one command record until it stops running.
 async fn settle(
     connection: &Connection,
@@ -1292,31 +1336,10 @@ async fn settle(
             return Err(SubmitFailure::Restarted(record.instance_id.clone()));
         }
         reject_foreign_readback(&original_id, &record)?;
-        match record.state {
-            CommandState::Succeeded | CommandState::NoOp => return Ok(record),
-            CommandState::Failed => {
-                let code = record
-                    .error_code
-                    .map(|code| code.as_str())
-                    .unwrap_or("unspecified");
-                let detail = record.detail.clone().unwrap_or_default();
-                return Err(match record.error_code {
-                    Some(ErrorCode::CommandExecutorUnbound) => {
-                        SubmitFailure::ExecutorUnbound(detail)
-                    }
-                    Some(
-                        ErrorCode::LifecycleConflict
-                        | ErrorCode::TargetIneligible
-                        | ErrorCode::RootBusy,
-                    ) => SubmitFailure::Ineligible(detail),
-                    Some(ErrorCode::StaleRevision) => SubmitFailure::Stale { current: None },
-                    Some(ErrorCode::RefreshRefused) => {
-                        SubmitFailure::Refused(Box::new(record.clone()))
-                    }
-                    _ => SubmitFailure::Failed(format!("{detail} ({code})")),
-                });
-            }
-            CommandState::Running => {}
+        match Settlement::of(&record) {
+            Settlement::Settled => return Ok(record),
+            Settlement::Failed(failure) => return Err(failure),
+            Settlement::Poll => {}
         }
         if tokio::time::Instant::now() >= deadline {
             observer.on_event(ObservedEvent::RunningAtDeadline);
