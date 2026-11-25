@@ -36,5 +36,7 @@ Existing callers receive a refusal instead of automatic recovery. Normal Git add
 
 ## Retired Scenarios
 
+Scenarios this change deliberately retires from the MODIFIED requirement, because it replaces the canonical prune-and-retry contract rather than keeping it alongside the refusal.
+
 - vcs-worktree-operations: Worktree add failure diagnostics and safe retry / 既存パスで stale な worktree の場合は prune + 再試行
 - vcs-worktree-operations: Worktree add failure diagnostics and safe retry / 再試行が失敗した場合は元のエラーも保持する

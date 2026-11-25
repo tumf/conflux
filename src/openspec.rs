@@ -1316,6 +1316,8 @@ mod tests {
 
     #[test]
     fn test_list_changes_native_sorted_by_id() {
+        // Reads the cwd-relative changes dir; sibling tests repoint cwd.
+        let _lock = crate::test_support::cwd_lock().lock().unwrap();
         // The result should be sorted by change ID
         let result = list_changes_native().unwrap();
         if result.len() > 1 {
@@ -1327,6 +1329,8 @@ mod tests {
 
     #[test]
     fn test_list_changes_native_parses_task_counts() {
+        // Reads the cwd-relative changes dir; sibling tests repoint cwd.
+        let _lock = crate::test_support::cwd_lock().lock().unwrap();
         // If there are any changes, verify they have valid task counts
         let result = list_changes_native().unwrap();
         for change in &result {
@@ -1343,6 +1347,8 @@ mod tests {
 
     #[test]
     fn test_list_changes_native_integration() {
+        // Reads the cwd-relative changes dir; sibling tests repoint cwd.
+        let _lock = crate::test_support::cwd_lock().lock().unwrap();
         // Integration test: verify the function works with the actual project structure
         // This test runs in the project root where openspec/changes exists
         let result = list_changes_native();
