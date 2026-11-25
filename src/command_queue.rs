@@ -19,22 +19,22 @@ pub struct CommandQueueConfig {
 
     /// Maximum number of retries
     #[allow(dead_code)]
-    // Used by execute_with_retry and execute_with_retry_streaming (pub API)
+    // Used by execute_with_retry_streaming (pub API)
     pub max_retries: u32,
 
     /// Delay between retries (milliseconds)
     #[allow(dead_code)]
-    // Used by execute_with_retry and execute_with_retry_streaming (pub API)
+    // Used by execute_with_retry_streaming (pub API)
     pub retry_delay_ms: u64,
 
     /// Error patterns that trigger retry (regex)
     #[allow(dead_code)]
-    // Used by execute_with_retry and execute_with_retry_streaming (pub API)
+    // Used by execute_with_retry_streaming (pub API)
     pub retry_error_patterns: Vec<String>,
 
     /// Retry if execution duration is under this threshold (seconds)
     #[allow(dead_code)]
-    // Used by execute_with_retry and execute_with_retry_streaming (pub API)
+    // Used by execute_with_retry_streaming (pub API)
     pub retry_if_duration_under_secs: u64,
 
     /// Inactivity timeout for commands (seconds)
@@ -287,74 +287,9 @@ impl CommandQueue {
         matches_pattern || is_short_execution || is_crash
     }
 
-    /// Execute a command with automatic retry on transient errors
-    ///
-    /// Retries command execution based on:
-    /// - Error pattern matching (e.g., "Cannot find module")
-    /// - Execution duration (short runs may indicate environment issues)
-    /// - Agent crash (non-zero exit code)
-    #[allow(dead_code)] // Public API for unified retry logic
-    #[allow(clippy::redundant_closure)] // Closure needed to capture FnMut
-    pub async fn execute_with_retry<F>(&self, mut command_fn: F) -> Result<std::process::ExitStatus>
-    where
-        F: FnMut() -> Command,
-    {
-        let mut attempt = 0;
-
-        loop {
-            attempt += 1;
-
-            // Execute with stagger
-            let start_time = Instant::now();
-            let child = self.execute_with_stagger(|| command_fn()).await?;
-
-            // Wait for completion and collect output
-            let output = child
-                .wait_with_output()
-                .await
-                .map_err(OrchestratorError::Io)?;
-            let duration = start_time.elapsed();
-
-            // Success case
-            if output.status.success() {
-                debug!(
-                    "Command succeeded on attempt {} (duration: {:?})",
-                    attempt, duration
-                );
-                return Ok(output.status);
-            }
-
-            // Check if retry is needed
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let exit_code = output.status.code().unwrap_or(-1);
-            let should_retry = self.should_retry(attempt, duration, &stderr, exit_code);
-
-            if should_retry {
-                warn!(
-                    "Retryable error detected (attempt {}/{}), duration: {:.2}s, exit_code: {}: {}",
-                    attempt,
-                    self.config.max_retries,
-                    duration.as_secs_f64(),
-                    exit_code,
-                    stderr.lines().next().unwrap_or("")
-                );
-
-                // Wait before retry
-                tokio::time::sleep(Duration::from_millis(self.config.retry_delay_ms)).await;
-                continue;
-            }
-
-            // Max retries exceeded or non-retryable error
-            return Err(OrchestratorError::AgentCommand(format!(
-                "Command failed after {} attempt(s): {}",
-                attempt, stderr
-            )));
-        }
-    }
-
     /// Execute a command with automatic retry and streaming output.
     ///
-    /// This is the streaming variant of `execute_with_retry()`. It spawns the command,
+    /// This method spawns the command,
     /// streams stdout/stderr to the provided callback, and retries on transient errors.
     ///
     /// # Arguments

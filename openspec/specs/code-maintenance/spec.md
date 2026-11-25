@@ -862,3 +862,21 @@ The root `cflx` package SHALL compile both with default features and with defaul
 #### Scenario: Build with defaults
 - **WHEN** `cargo check --locked -p cflx` runs
 - **THEN** it exits successfully with the existing web-enabled client behavior unchanged
+
+### Requirement: Retire the unused buffered queue method
+
+The crate MUST omit the unused buffered CommandQueue::execute_with_retry method without changing the shared retry predicate, execute_with_stagger, execute_with_retry_streaming, or any runner call site. The queue contract governs existing paths; it does not require a second helper with no callers.
+
+#### Scenario: Retire the unused buffered queue method
+
+- **WHEN** the crate builds after removal
+- **THEN** the buffered method is absent and existing streaming callers compile unchanged.
+
+### Requirement: Linux CI enforces the feature-disabled build
+
+The existing Linux checks job MUST execute `cargo check --locked -p cflx --no-default-features` as a required step whenever that workflow runs for a pull request. A nonzero exit MUST fail the job.
+
+#### Scenario: Linux CI enforces the feature-disabled build
+
+- **WHEN** the Linux checks job validates an eligible pull request
+- **THEN** the locked no-default build executes and its failure fails the job.
