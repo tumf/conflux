@@ -1,6 +1,6 @@
 ## 1. CI and verification
 
-- [x] 1.1 Replace the final focused invocation and its obsolete comment with one blocking default-suite step. Compare the workflow diff against the base: same event filters, audit and hooks; exactly one unfiltered `cargo test --locked`, no additional OpenAPI or heavy-suite invocation, no failure suppression. (verification: integration: .github/workflows/ci.yml; verification-id: default-ci-suite)
+- [x] 1.1 Replace the final focused invocation and its obsolete comment with one blocking default-suite step. Compare the workflow diff against the base: same event filters, audit and hooks; exactly one unfiltered `cargo test --locked`, no additional OpenAPI or heavy-suite invocation, no failure suppression. (verification: integration: .github/workflows/ci.yml, runnable command `git diff develop -- .github/workflows/ci.yml`; verification-id: default-ci-suite)
 - [x] 1.2 Run the CI command from the repository root with the checked-in lockfile and stable Rust. Require exit zero and output showing library and integration targets, including a single execution of the OpenAPI contract target with tests passing. Do not substitute a filtered run or `--no-run`. (verification: integration: cargo test --locked; verification-id: default-ci-suite)
 
 ## Notes
