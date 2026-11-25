@@ -1,0 +1,4 @@
+## Implementation and acceptance
+
+- [ ] Remove only the feature guard on `single` in `src/client/mod.rs`. If the no-default check still fails, stop and report the remaining diagnostics rather than widening the diff. Confirm by inspection that the product diff is this one-line deletion: a singleton still yields its ID, all other cardinalities yield none, and the disabled executor still returns `FeatureUnavailable` without contacting an owner. Require the no-default check to exit zero, not just the absence of E0425. (verification: integration: `src/client/mod.rs`, `cargo check --locked -p cflx --no-default-features`; verification-id: client-no-default)
+- [ ] Check the same candidate with defaults enabled and require exit zero; do not change Cargo features or dependencies to make either build pass. (verification: integration: `src/client/mod.rs`, `cargo check --locked -p cflx`; verification-id: client-default)
