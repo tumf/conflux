@@ -245,9 +245,24 @@ fn static_router() -> Router {
 /// Returns an error when the auth/origin policy itself is unusable, so a broken
 /// policy stops the process instead of quietly serving a narrower one.
 #[cfg(feature = "web-monitoring")]
+// Called by in-process router tests and the e2e suite, which link the library;
+// the binary only builds listener routers.
+#[allow(dead_code)]
 pub fn remote_control_router(
     config: &WebConfig,
     state: Arc<WebState>,
+) -> Result<Router, Box<dyn std::error::Error + Send + Sync>> {
+    // Not a listener build: nothing owns a shutdown signal for this router, so
+    // its SSE bodies get a fresh token that is never cancelled.
+    remote_control_router_with_shutdown(config, state, tokio_util::sync::CancellationToken::new())
+}
+
+/// Build the `/api/v2` router bound to one listener group's shutdown token.
+#[cfg(feature = "web-monitoring")]
+fn remote_control_router_with_shutdown(
+    config: &WebConfig,
+    state: Arc<WebState>,
+    shutdown: tokio_util::sync::CancellationToken,
 ) -> Result<Router, Box<dyn std::error::Error + Send + Sync>> {
     let auth = remote_control_api::auth::RemoteControlAuth::new(
         config.resolve_auth_token(),
@@ -287,7 +302,10 @@ pub fn remote_control_router(
         .with_refresh_paths(state.clone())
         // The text surface resolves against the same project root, worktree
         // relation, and managed-termination port the snapshot publishes.
-        .with_text_edit(state),
+        .with_text_edit(state)
+        // The listener group's own token, so graceful shutdown ends connected
+        // SSE bodies instead of waiting on them.
+        .with_shutdown(shutdown),
     ))
 }
 
@@ -296,16 +314,20 @@ pub fn remote_control_router(
 fn build_app(
     config: &WebConfig,
     state: Arc<WebState>,
+    shutdown: tokio_util::sync::CancellationToken,
 ) -> Result<Router, Box<dyn std::error::Error + Send + Sync>> {
     Ok(static_router()
-        .merge(remote_control_router(config, state)?)
+        .merge(remote_control_router_with_shutdown(
+            config, state, shutdown,
+        )?)
         .layer(TraceLayer::new_for_http()))
 }
 
 /// The full single-instance app, for route-surface tests.
 #[cfg(all(test, feature = "web-monitoring"))]
 pub(crate) fn build_app_for_test(config: &WebConfig, state: Arc<WebState>) -> Router {
-    build_app(config, state).expect("test configuration must be valid")
+    build_app(config, state, tokio_util::sync::CancellationToken::new())
+        .expect("test configuration must be valid")
 }
 
 /// Which listeners a local orchestration-owning process must start.
@@ -394,6 +416,8 @@ impl ServerHandle {
         if let Some(registry) = self.state.completion_sinks() {
             registry.owner_stopping().await;
         }
+        // Only now: this also ends every connected `/api/v2/events` body, which
+        // is what lets the join below complete with a reader still attached.
         self.shutdown.cancel();
         for task in std::mem::take(&mut self.tasks) {
             let _ = task.await;
@@ -439,8 +463,10 @@ pub async fn start_listeners(
 
     // One router, one `WebState`: every listener reaches the same projection,
     // command registry, executor binding, and authentication policy.
-    let app = build_app(&config, state.clone())?;
+    // The token exists before the app so the SSE handler on both listeners
+    // ends on the very signal that stops them; startup rollback cancels it too.
     let shutdown = tokio_util::sync::CancellationToken::new();
+    let app = build_app(&config, state.clone(), shutdown.clone())?;
 
     let mut endpoints = Vec::new();
     let mut tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();

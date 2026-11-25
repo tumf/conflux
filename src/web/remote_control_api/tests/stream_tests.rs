@@ -256,3 +256,46 @@ async fn a_disconnecting_client_does_not_disturb_the_projection() {
     assert_eq!(revision, 2);
     assert_eq!(sequence, 2);
 }
+
+// ── Listener shutdown ────────────────────────────────────────────────────────
+
+/// A request admitted just before listener shutdown builds its SSE body late:
+/// when the signal is already set at the first poll, the whole body —
+/// retained replay included — ends on that poll, with no second notification.
+#[tokio::test]
+async fn sse_shutdown_precancelled() {
+    use futures_util::FutureExt;
+
+    for retained in [true, false] {
+        let projection = Arc::new(Projection::new());
+        if retained {
+            for i in 0..3u32 {
+                projection.apply_state(
+                    "progress_updated",
+                    Some("c1".to_string()),
+                    json!({ "i": i }),
+                    snapshot_with("c1", &format!("s{i}")),
+                );
+            }
+        }
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let app = router(
+            RemoteControlState::new(
+                projection.clone(),
+                Arc::new(RemoteControlAuth::new(None, &[]).unwrap()),
+                RecordingExecutor::new(),
+            )
+            .with_shutdown(shutdown.clone()),
+        );
+        shutdown.cancel();
+
+        let response = send(&app, get("/api/v2/events?after_sequence=0", None)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body().into_data_stream();
+        let first = body.next().now_or_never();
+        assert!(
+            matches!(first, Some(None)),
+            "retained={retained}: the first poll must be end-of-body, got {first:?}"
+        );
+    }
+}
