@@ -1,0 +1,4 @@
+## Implementation and verification
+
+- [ ] The existing Linux checks job MUST execute `cargo check --locked -p cflx --no-default-features` as a required step whenever that workflow runs for a pull request. A nonzero exit MUST fail the job. (verification: integration: `src/client/mod.rs` feature-disabled client compilation, `.github/workflows/ci.yml`, `cargo check --locked -p cflx --no-default-features`; verification-id: gate-linux-no-default-build-local)
+- [ ] Add one unconditional run step using the installed toolchain and existing cache. Inspect the workflow for the exact command and ordinary failure propagation; execute the same command locally and require exit zero. (verification: integration: `src/client/mod.rs` feature-disabled client compilation, `.github/workflows/ci.yml`, `cargo check --locked -p cflx --no-default-features`; verification-id: gate-linux-no-default-build-local)
