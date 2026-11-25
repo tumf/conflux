@@ -34,7 +34,7 @@ use super::dto::{
 use super::registry::{CommandOutcome, CommandRegistry, IdempotencyLookup, ReserveError};
 
 /// Broadcast capacity for live event fan-out.
-const EVENT_CHANNEL_CAPACITY: usize = 512;
+pub(super) const EVENT_CHANNEL_CAPACITY: usize = 512;
 
 /// Result of asking for events after a cursor.
 #[derive(Debug, Clone, PartialEq)]
