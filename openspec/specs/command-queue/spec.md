@@ -36,75 +36,56 @@ TBD - created by archiving change add-command-execution-queue. Update Purpose af
 
 ### Requirement: 自動リトライ機構
 
-コマンドキューは一時的なエラーパターンを検出し、自動的にコマンドを再実行しなければならない (MUST)。
+The command queue MUST use one shared decision for completed child exits across streaming and non-streaming callers. A successful exit MUST NOT retry. An ordinary numerical nonzero exit MUST qualify only when the effective regex list is nonempty and stderr matches a configured regex or the measured attempt duration is strictly below the configured threshold. A confirmed Unix signal termination MUST qualify independently of patterns and duration; a numerical status (including shell-encoded `128 + signal`) or missing code without observed signal evidence MUST NOT be classified as signal termination. Eligible failures MUST still pass the existing ordinary attempt gate (`attempt < command_queue_max_retries`, with first attempt numbered 1) and existing delay/admission controls. With no retry, the runner MUST report the applicable existing terminal result.
 
-リトライの動作は以下の通りとする：
-- コマンド実行の開始時刻と終了時刻を記録し、実行時間を計測
-- コマンド実行結果（終了ステータスと標準エラー出力）を取得
-- 成功（終了ステータス0）の場合は完了
-- 失敗の場合、以下の3つの条件でリトライ判定：
-  1. 標準エラー出力が設定されたエラーパターンにマッチ
-  2. 実行時間が設定された閾値未満（デフォルト: 5秒）
-  3. **コマンドが異常終了（exit code != 0）**
-- いずれかの条件を満たす場合、リトライ可能エラーと判定（OR条件）
-- 最大リトライ回数以内の場合、待機後に再実行
-- 最大リトライ回数を超えた場合、エラーを返却
+Runner-controlled cancellation, shutdown, absolute runtime expiry and inactivity timeout MUST NOT enter this exit classification as signal failures. The managed runner MUST keep the dedicated inactivity policy; the legacy queue streaming helper MUST preserve its existing success and cleanup handling and report an unsuccessful inactivity outcome without scheduling an ordinary retry. Other cancellation, cleanup, and deadline contracts remain in force.
 
-ストリーミング/非ストリーミングの実行経路は、同一のリトライ判定ロジックを共有しなければならない (MUST)。
+#### Scenario: Ordinary exit 1 is not a crash
 
-#### Scenario: エージェントクラッシュでの自動再実行
+- **GIVEN** an effective nonempty regex list, no stderr match, and budget remaining
+- **WHEN** a command exits normally with code `1` at or above the configured duration threshold
+- **THEN** it is not retried
 
-- **GIVEN** 最大リトライ回数が2回に設定されている
-- **WHEN** コマンド実行がエージェントクラッシュ（exit code = 1）で失敗
-- **AND** エラーメッセージが設定パターンにマッチしない
-- **AND** 実行時間が閾値（5秒）を超えている
-- **THEN** exit code != 0 のため、リトライ可能と判定される
-- **AND** 設定された待機時間後に自動的に再実行される
+#### Scenario: Real signal with ordinary patterns disabled
+
+- **GIVEN** an explicit empty regex list and budget remaining
+- **WHEN** the child is observed terminated by a Unix signal, not by runner-controlled stop or timeout
+- **THEN** it qualifies for retry after the existing delay and admission checks
+- **AND** a numerical exit `137` with the same configuration does not qualify
+
+#### Scenario: Retry budget remains authoritative
+
+- **GIVEN** the current 1-based attempt equals or exceeds the configured limit
+- **WHEN** a numerical exit would otherwise qualify or a genuine signal terminates the child
+- **THEN** no new attempt is scheduled
+
+#### Scenario: Runner-controlled termination does not become a signal retry
+
+- **WHEN** stop, shutdown, runtime expiry, or inactivity handling terminates a process by signal
+- **THEN** the corresponding control or timeout policy owns the result
+- **AND** no signal-based retry is admitted
 
 ### Requirement: 実行時間による一時的エラー判定
 
-コマンドキューは実行時間が極端に短い失敗を一時的エラーと判定しなければならない (MUST)。
+With a nonempty effective pattern list, the queue MUST treat an ordinary nonzero exit below the configured duration threshold as eligible independently of whether stderr matches. At or above the threshold an ordinary exit qualifies only via a match. A threshold of zero disables duration-based eligibility. An explicit empty list disables both ordinary eligibility paths.
 
-判定基準は以下の通りとする：
-- コマンド実行の開始から終了までの時間を計測
-- 設定された閾値（デフォルト: 5秒）未満で失敗した場合、一時的エラーの可能性ありと判定
-- この判定はエラーパターンマッチングと独立して機能（OR条件）
-- 実行時間が閾値以上の場合、エラーパターンマッチのみで判定
+#### Scenario: Short unmatched ordinary failure
 
-理論的根拠：
-- 起動直後（数秒以内）のエラーは環境問題（モジュール未解決、ファイルロック競合）の可能性が高い
-- 長時間実行後のエラーは論理エラーやテスト失敗の可能性が高く、リトライしても無駄
+- **GIVEN** a nonempty list, a five-second threshold, and retry budget remaining
+- **WHEN** the child exits numerically nonzero after half a second without a match
+- **THEN** it qualifies for automatic retry
 
-#### Scenario: 起動直後のエラーで自動リトライ
+#### Scenario: Equal or long unmatched ordinary failure
 
-- **GIVEN** リトライ閾値が5秒に設定されている
-- **WHEN** コマンド実行が0.5秒で失敗
-- **AND** エラーメッセージがリトライパターンにマッチしない
-- **THEN** 実行時間が5秒未満のため、リトライ可能と判定される
-- **AND** 自動的に再実行される
+- **GIVEN** a five-second threshold and no match
+- **WHEN** a numerical failure takes five seconds or longer
+- **THEN** it does not retry
 
-#### Scenario: 長時間実行後のエラーはリトライしない
+#### Scenario: Long matching ordinary failure
 
-- **GIVEN** リトライ閾値が5秒に設定されている
-- **WHEN** コマンド実行が120秒で失敗
-- **AND** エラーメッセージがリトライパターンにマッチしない
-- **THEN** 実行時間が5秒を超えているため、リトライ不可と判定される
-- **AND** エラーが返却される（リトライしない）
-
-#### Scenario: エラーパターンマッチとOR条件で判定
-
-- **GIVEN** リトライ閾値が5秒、パターンに `Cannot find module` が設定されている
-- **WHEN** コマンド実行が30秒で失敗
-- **AND** エラーメッセージが `Cannot find module` を含む
-- **THEN** 実行時間は閾値超過だが、パターンマッチのため、リトライ可能と判定される
-
-#### Scenario: 両方の条件を満たさない場合
-
-- **GIVEN** リトライ閾値が5秒、パターンに `Cannot find module` が設定されている
-- **WHEN** コマンド実行が30秒で失敗
-- **AND** エラーメッセージが `Syntax error` である
-- **THEN** 実行時間も閾値超過、パターンも不一致のため、リトライ不可
-- **AND** エラーが返却される
+- **GIVEN** a five-second threshold and a configured `Cannot find module` regex
+- **WHEN** a 30-second command exits numerically nonzero and stderr matches
+- **THEN** it qualifies for retry independently of duration
 
 ### Requirement: エラーパターンマッチング
 
@@ -239,20 +220,14 @@ TBD - created by archiving change add-command-execution-queue. Update Purpose af
 
 ### Requirement: Streaming 対応リトライ
 
-コマンドキューは streaming 出力を伴うコマンド実行でも、既存のリトライ判定ロジック（エラーパターン、実行時間、exit code）を適用しなければならない (MUST)。
+Streaming MUST forward stdout and stderr incrementally and collect stderr for the shared exit decision. Only an admitted retry MUST emit the existing retry notice before waiting and spawning another attempt. Retain existing typed/text notice formats; a legacy `crash` label does not assert genuine signal termination. Do not change the dedicated timeout or stop paths.
 
-Streaming リトライの動作は以下の通りとする：
-- コマンド実行中、stdout/stderr を逐次出力チャネルに送信する
-- stderr を同時にバッファリングしてリトライ判定に使用する
-- コマンド失敗時、通常のリトライ判定ロジックを適用する
-- リトライ時は出力チャネルにリトライ通知を送信する
-- 新しいコマンドを spawn して再度 streaming を開始する
+#### Scenario: Streaming emits notices only for admitted retries
 
-#### Scenario: Streaming 実行でリトライが適用される
-- **GIVEN** streaming 実行経路でコマンドが失敗する
-- **WHEN** exit code が 0 以外で終了する
-- **THEN** 既存のリトライ判定ロジックが適用される
-- **AND** リトライ通知が出力チャネルに送信される
+- **GIVEN** one eligible and one ineligible numerical failure in separate streaming invocations with retry budget remaining
+- **WHEN** each invocation processes its first exit
+- **THEN** the eligible failure emits the existing retry notice and spawns again after admission
+- **AND** the ineligible failure emits no retry notice and spawns no replacement
 
 ### Requirement: analyze 出力の厳格検証
 
