@@ -59,6 +59,9 @@ jobs:
           python -m pip install pre-commit
           pre-commit run --all-files || pre-commit run --all-files
 
+      - name: Check feature-disabled build
+        run: cargo check --locked -p cflx --no-default-features
+
       # The default suite includes the OpenAPI contract target (default
       # features enable web-monitoring), so it is not invoked separately.
       # heavy-tests stays on its own opt-in path.
