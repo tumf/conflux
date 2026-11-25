@@ -203,7 +203,7 @@ pub async fn validate_worktree_command_cwd<P1: AsRef<Path>, P2: AsRef<Path>>(
 /// Classification of worktree add failures based on stderr output.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorktreeAddFailure {
-    /// Path already exists (possibly stale worktree)
+    /// Destination path already exists (ownership unknown; never cleaned up)
     PathExists,
     /// Branch is already checked out in another worktree
     BranchDuplicate,
@@ -253,7 +253,7 @@ impl WorktreeAddFailure {
     /// Get a human-readable description of the failure.
     pub fn description(&self) -> &'static str {
         match self {
-            Self::PathExists => "path already exists (possibly stale worktree)",
+            Self::PathExists => "path already exists",
             Self::BranchDuplicate => "branch is already checked out in another worktree",
             Self::BranchExists => "branch already exists (not checked out in any worktree)",
             Self::InvalidReference => "invalid reference (base commit/branch not found)",
@@ -266,236 +266,136 @@ impl WorktreeAddFailure {
 /// Create a new worktree at the specified path.
 ///
 /// Creates a new branch with the given name based on the commit.
-/// If the worktree add fails due to a stale path, attempts to prune and retry once.
+///
+/// A path collision (`WorktreeAddFailure::PathExists`) is terminal: the original
+/// classified Git failure is returned together with the conflicting destination,
+/// and nothing at that destination — nor the repository's worktree registry — is
+/// pruned, removed, moved, overwritten, or retried. Git registration says nothing
+/// about who owns an existing entry, so choosing another destination or
+/// investigating ownership is left to the operator.
+///
+/// The only automatic follow-up is the guarded `BranchExists` attach: when the
+/// branch already exists and is not checked out in any worktree, the existing
+/// branch is attached at the same destination.
 pub async fn worktree_add<P: AsRef<Path>>(
     cwd: P,
     worktree_path: &str,
     branch_name: &str,
     base_commit: &str,
 ) -> VcsResult<()> {
-    let cwd_ref = cwd.as_ref();
+    let mut git = RepoGit(cwd.as_ref());
+    worktree_add_with(&mut git, worktree_path, branch_name, base_commit).await
+}
+
+/// Git access used by [`worktree_add`]. Production runs real Git in the
+/// repository; tests substitute scripted responses and record every invocation.
+trait WorktreeAddGit {
+    async fn git(&mut self, args: &[&str]) -> VcsResult<String>;
+}
+
+struct RepoGit<'a>(&'a Path);
+
+impl WorktreeAddGit for RepoGit<'_> {
+    async fn git(&mut self, args: &[&str]) -> VcsResult<String> {
+        run_git(args, self.0).await
+    }
+}
+
+async fn worktree_add_with<G: WorktreeAddGit>(
+    git: &mut G,
+    worktree_path: &str,
+    branch_name: &str,
+    base_commit: &str,
+) -> VcsResult<()> {
     debug!(
         "Creating worktree at {} with branch {} from {}",
         worktree_path, branch_name, base_commit
     );
 
-    let result = run_git(
-        &[
+    let err = match git
+        .git(&[
             "worktree",
             "add",
             worktree_path,
             "-b",
             branch_name,
             base_commit,
-        ],
-        cwd_ref,
-    )
-    .await;
+        ])
+        .await
+    {
+        Ok(_) => return Ok(()),
+        Err(err) => err,
+    };
 
-    // If successful, return immediately
-    if result.is_ok() {
-        return Ok(());
-    }
-
-    // Classify the error and attempt retry if appropriate
-    let err = result.unwrap_err();
-
-    // Extract stderr from the error to classify the failure
-    let (classification, should_retry) = match &err {
+    let classification = match &err {
         VcsError::Command { stderr, .. } => {
-            let stderr_str = stderr.as_deref().unwrap_or("");
-            let classification = WorktreeAddFailure::classify(stderr_str);
-
-            // Retry for PathExists or BranchExists failures
-            let should_retry = classification == WorktreeAddFailure::PathExists
-                || classification == WorktreeAddFailure::BranchExists;
-
-            debug!(
-                "Worktree add failed with classification: {:?} ({})",
-                classification,
-                classification.description()
-            );
-
-            (classification, should_retry)
+            WorktreeAddFailure::classify(stderr.as_deref().unwrap_or(""))
         }
-        _ => (WorktreeAddFailure::Unknown, false),
+        _ => WorktreeAddFailure::Unknown,
     };
-
-    if !should_retry {
-        // Not a retryable error, return the original error with classification info
-        return Err(enhance_error_with_classification(err, classification));
-    }
-
-    // Handle BranchExists failure: try to attach the existing branch
-    if classification == WorktreeAddFailure::BranchExists {
-        // Check if branch is checked out in another worktree
-        let is_checked_out = match is_branch_checked_out(cwd_ref, branch_name).await {
-            Ok(checked_out) => checked_out,
-            Err(e) => {
-                warn!("Failed to check if branch is checked out: {}", e);
-                return Err(enhance_error_with_classification(err, classification));
-            }
-        };
-
-        if is_checked_out {
-            // Branch is checked out elsewhere, can't attach
-            debug!(
-                "Branch {} is checked out in another worktree, cannot attach",
-                branch_name
-            );
-            return Err(enhance_error_with_classification(err, classification));
-        }
-
-        // Branch exists but not checked out, try to attach it
-        info!(
-            "Branch {} exists but not checked out, attempting to attach existing branch",
-            branch_name
-        );
-
-        let retry_result = run_git(&["worktree", "add", worktree_path, branch_name], cwd_ref).await;
-
-        match retry_result {
-            Ok(_) => {
-                info!("Worktree add succeeded by attaching existing branch");
-                return Ok(());
-            }
-            Err(retry_err) => {
-                warn!("Failed to attach existing branch");
-                return Err(enhance_error_with_retry_info(
-                    err,
-                    retry_err,
-                    classification,
-                ));
-            }
-        }
-    }
-
-    // Handle PathExists failure: check if path is stale
-    let is_stale = match check_stale_worktree_path(cwd_ref, worktree_path).await {
-        Ok(stale) => stale,
-        Err(e) => {
-            warn!("Failed to check if worktree path is stale: {}", e);
-            false
-        }
-    };
-
-    if !is_stale {
-        // Path exists but is actually registered, don't retry
-        return Err(enhance_error_with_classification(err, classification));
-    }
-
-    // Path is stale, attempt prune and retry
-    info!(
-        "Detected stale worktree path at {}, attempting prune and retry",
-        worktree_path
+    debug!(
+        "Worktree add failed with classification: {:?} ({})",
+        classification,
+        classification.description()
     );
 
-    if let Err(prune_err) = run_git(&["worktree", "prune"], cwd_ref).await {
-        warn!("git worktree prune failed: {}", prune_err);
+    match classification {
+        WorktreeAddFailure::PathExists => {
+            warn!(
+                "Worktree destination {} already exists; refusing to modify it (no cleanup was attempted)",
+                worktree_path
+            );
+            Err(refuse_path_collision(err, worktree_path))
+        }
+        WorktreeAddFailure::BranchExists => {
+            attach_existing_branch(git, err, worktree_path, branch_name).await
+        }
+        other => Err(enhance_error_with_classification(err, other)),
+    }
+}
+
+/// Guarded `BranchExists` recovery: attach the existing branch at the same
+/// destination only when it is not checked out in any worktree. Never cleans up.
+async fn attach_existing_branch<G: WorktreeAddGit>(
+    git: &mut G,
+    err: VcsError,
+    worktree_path: &str,
+    branch_name: &str,
+) -> VcsResult<()> {
+    let classification = WorktreeAddFailure::BranchExists;
+    let listing = match git.git(&["worktree", "list", "--porcelain"]).await {
+        Ok(listing) => listing,
+        Err(e) => {
+            warn!("Failed to check if branch is checked out: {}", e);
+            return Err(enhance_error_with_classification(err, classification));
+        }
+    };
+    let is_checked_out = parse_worktree_list(&listing)
+        .into_iter()
+        .any(|(_, _, branch, is_detached, _)| !is_detached && branch == branch_name);
+
+    if is_checked_out {
+        debug!(
+            "Branch {} is checked out in another worktree, cannot attach",
+            branch_name
+        );
         return Err(enhance_error_with_classification(err, classification));
     }
 
-    // After pruning, remove the stale directory
-    let path_buf = PathBuf::from(worktree_path);
-    if path_buf.exists() {
-        if let Err(remove_err) = std::fs::remove_dir_all(&path_buf) {
-            warn!(
-                "Failed to remove stale directory {}: {}",
-                worktree_path, remove_err
-            );
-            return Err(enhance_error_with_classification(err, classification));
-        }
-    }
-
-    // Retry the worktree add
-    let retry_result = run_git(
-        &[
-            "worktree",
-            "add",
-            worktree_path,
-            "-b",
-            branch_name,
-            base_commit,
-        ],
-        cwd_ref,
-    )
-    .await;
-
-    match retry_result {
+    info!(
+        "Branch {} exists but not checked out, attempting to attach existing branch",
+        branch_name
+    );
+    match git
+        .git(&["worktree", "add", worktree_path, branch_name])
+        .await
+    {
         Ok(_) => {
-            info!("Worktree add succeeded after prune");
+            info!("Worktree add succeeded by attaching existing branch");
             Ok(())
         }
         Err(retry_err) => {
-            // Retry failed after prune. Check if the retry failure is due to the branch
-            // already existing (but not checked out elsewhere). If so, fall through to
-            // the safe existing-branch attach flow.
-            let retry_classification = match &retry_err {
-                VcsError::Command { stderr, .. } => {
-                    let stderr_str = stderr.as_deref().unwrap_or("");
-                    WorktreeAddFailure::classify(stderr_str)
-                }
-                _ => WorktreeAddFailure::Unknown,
-            };
-
-            if retry_classification == WorktreeAddFailure::BranchExists {
-                info!(
-                    "Stale-path retry failed with BranchExists, attempting safe existing-branch attach for '{}'",
-                    branch_name
-                );
-
-                // Check if branch is checked out in another worktree
-                let is_checked_out = match is_branch_checked_out(cwd_ref, branch_name).await {
-                    Ok(checked_out) => checked_out,
-                    Err(e) => {
-                        warn!("Failed to check if branch is checked out: {}", e);
-                        return Err(enhance_error_with_retry_info(
-                            err,
-                            retry_err,
-                            classification,
-                        ));
-                    }
-                };
-
-                if is_checked_out {
-                    debug!(
-                        "Branch {} is checked out in another worktree, cannot attach after stale-path retry",
-                        branch_name
-                    );
-                    return Err(enhance_error_with_retry_info(
-                        err,
-                        retry_err,
-                        classification,
-                    ));
-                }
-
-                // Branch exists but not checked out, try to attach it
-                info!(
-                    "Branch {} exists but not checked out after stale-path prune, attempting attach",
-                    branch_name
-                );
-
-                let attach_result =
-                    run_git(&["worktree", "add", worktree_path, branch_name], cwd_ref).await;
-
-                match attach_result {
-                    Ok(_) => {
-                        info!("Worktree add succeeded by attaching existing branch after stale-path prune");
-                        return Ok(());
-                    }
-                    Err(attach_err) => {
-                        warn!("Failed to attach existing branch after stale-path prune");
-                        return Err(enhance_error_with_retry_info(
-                            err,
-                            attach_err,
-                            classification,
-                        ));
-                    }
-                }
-            }
-
-            // Not a BranchExists retry failure, return combined error info
-            warn!("Worktree add retry failed after prune");
+            warn!("Failed to attach existing branch");
             Err(enhance_error_with_retry_info(
                 err,
                 retry_err,
@@ -505,46 +405,44 @@ pub async fn worktree_add<P: AsRef<Path>>(
     }
 }
 
-/// Check if a worktree path is stale (exists but not registered).
-async fn check_stale_worktree_path<P: AsRef<Path>>(cwd: P, worktree_path: &str) -> VcsResult<bool> {
-    let path_buf = PathBuf::from(worktree_path);
-
-    // If the path doesn't exist, it's not stale
-    if !path_buf.exists() {
-        return Ok(false);
-    }
-
-    // Get list of registered worktrees
-    let worktrees = list_worktrees(cwd).await?;
-
-    // Check if this path is in the registered list
-    let normalized_path = path_buf.canonicalize().unwrap_or_else(|_| path_buf.clone());
-
-    for (wt_path, _, _, _, _) in worktrees {
-        let wt_path_buf = PathBuf::from(&wt_path);
-        let normalized_wt = wt_path_buf.canonicalize().unwrap_or(wt_path_buf);
-
-        if normalized_path == normalized_wt {
-            // Path is registered, not stale
-            return Ok(false);
-        }
-    }
-
-    // Path exists but not registered - it's stale
-    Ok(true)
-}
-
 /// Check if a branch is checked out in any worktree.
+#[cfg(test)]
 async fn is_branch_checked_out<P: AsRef<Path>>(cwd: P, branch_name: &str) -> VcsResult<bool> {
     let worktrees = list_worktrees(cwd).await?;
+    Ok(worktrees
+        .into_iter()
+        .any(|(_, _, branch, is_detached, _)| !is_detached && branch == branch_name))
+}
 
-    for (_, _, branch, is_detached, _) in worktrees {
-        if !is_detached && branch == branch_name {
-            return Ok(true);
-        }
+/// Terminal path-collision refusal: keep the original Git failure (command,
+/// stderr, stdout) and add the classification, the conflicting destination, and
+/// the fact that no cleanup was attempted.
+fn refuse_path_collision(err: VcsError, worktree_path: &str) -> VcsError {
+    match err {
+        VcsError::Command {
+            backend,
+            message,
+            command,
+            working_dir,
+            stderr,
+            stdout,
+        } => VcsError::Command {
+            backend,
+            message: format!(
+                "{} (classified as: {}). Worktree destination '{}' already exists; \
+                 no cleanup was attempted and the existing entry was left untouched. \
+                 Choose another destination or investigate who owns that path.",
+                message,
+                WorktreeAddFailure::PathExists.description(),
+                worktree_path
+            ),
+            command,
+            working_dir,
+            stderr,
+            stdout,
+        },
+        other => other,
     }
-
-    Ok(false)
 }
 
 /// Enhance error with classification information.
@@ -600,7 +498,7 @@ fn enhance_error_with_retry_info(
         ) => VcsError::Command {
             backend,
             message: format!(
-                "{} (classified as: {}). Retry after prune also failed: {}",
+                "{} (classified as: {}). Existing-branch attach also failed: {}",
                 orig_msg,
                 classification.description(),
                 retry_msg
@@ -684,7 +582,12 @@ pub async fn list_worktrees<P: AsRef<Path>>(
     cwd: P,
 ) -> VcsResult<Vec<(String, String, String, bool, bool)>> {
     let output = run_git(&["worktree", "list", "--porcelain"], &cwd).await?;
+    Ok(parse_worktree_list(&output))
+}
 
+/// Parse `git worktree list --porcelain` output into
+/// (path, head, branch, is_detached, is_main) tuples.
+fn parse_worktree_list(output: &str) -> Vec<(String, String, String, bool, bool)> {
     let mut worktrees = Vec::new();
     let mut current_path: Option<String> = None;
     let mut current_head: Option<String> = None;
@@ -720,7 +623,7 @@ pub async fn list_worktrees<P: AsRef<Path>>(
         worktrees.push((path, head, branch, is_detached, is_first));
     }
 
-    Ok(worktrees)
+    worktrees
 }
 
 /// One registered worktree, reduced to the facts branch-identity validation needs.
@@ -1469,101 +1372,359 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn test_worktree_add_retry_on_stale_path() {
-        let temp_dir = TempDir::new().unwrap();
+    // ---------------------------------------------------------------------
+    // Worktree-add path-collision refusal (verification-id: collision-refusal)
+    // ---------------------------------------------------------------------
 
-        // Initialize git repo
-        let init = Command::new("git")
-            .args(["init", "-b", "main"])
-            .current_dir(temp_dir.path())
-            .output()
-            .await;
-        if init.is_err() {
-            return; // Skip if git not available
+    /// Scripted Git for `worktree_add_with`: returns queued responses in order
+    /// and records every invocation, so a test can prove which Git commands
+    /// recovery did (and did not) issue.
+    struct ScriptedGit {
+        responses: std::collections::VecDeque<VcsResult<String>>,
+        calls: Vec<Vec<String>>,
+    }
+
+    impl ScriptedGit {
+        fn new(responses: Vec<VcsResult<String>>) -> Self {
+            Self {
+                responses: responses.into(),
+                calls: Vec::new(),
+            }
         }
+    }
 
-        let _ = Command::new("git")
-            .args(["config", "user.email", "test@example.com"])
-            .current_dir(temp_dir.path())
-            .output()
-            .await;
-        let _ = Command::new("git")
-            .args(["config", "user.name", "Test User"])
-            .current_dir(temp_dir.path())
-            .output()
-            .await;
+    impl WorktreeAddGit for ScriptedGit {
+        async fn git(&mut self, args: &[&str]) -> VcsResult<String> {
+            self.calls
+                .push(args.iter().map(|arg| arg.to_string()).collect());
+            self.responses
+                .pop_front()
+                .unwrap_or_else(|| panic!("unexpected extra git invocation: {args:?}"))
+        }
+    }
 
-        // Create initial commit
-        std::fs::write(temp_dir.path().join("README.md"), "test").unwrap();
-        let _ = Command::new("git")
-            .args(["add", "."])
-            .current_dir(temp_dir.path())
-            .output()
-            .await;
-        let _ = Command::new("git")
-            .args(["commit", "-m", "Initial commit"])
-            .current_dir(temp_dir.path())
-            .output()
-            .await;
+    fn git_failure(args: &[&str], stderr: &str) -> VcsError {
+        VcsError::Command {
+            backend: crate::vcs::VcsBackend::Git,
+            message: "git command failed".to_string(),
+            command: Some(format!("git {}", args.join(" "))),
+            working_dir: Some(PathBuf::from("/repo")),
+            stderr: Some(stderr.to_string()),
+            stdout: Some("original-stdout".to_string()),
+        }
+    }
 
-        // Create a worktree
-        let worktree_path = temp_dir.path().join("worktrees").join("test-wt");
-        std::fs::create_dir_all(worktree_path.parent().unwrap()).unwrap();
+    fn add_new_args<'a>(path: &'a str, branch: &'a str) -> Vec<&'a str> {
+        vec!["worktree", "add", path, "-b", branch, "HEAD"]
+    }
 
-        let _ = worktree_add(
-            temp_dir.path(),
-            worktree_path.to_str().unwrap(),
-            "test-branch",
-            "HEAD",
-        )
-        .await;
+    fn owned(args: &[&str]) -> Vec<String> {
+        args.iter().map(|arg| arg.to_string()).collect()
+    }
 
-        // Clean up the worktree registration, but keep the directory
-        // This simulates a stale worktree
-        let _ = Command::new("git")
-            .args([
-                "worktree",
-                "remove",
-                "--force",
-                worktree_path.to_str().unwrap(),
-            ])
-            .current_dir(temp_dir.path())
-            .output()
-            .await;
+    /// Recursive, link-aware snapshot of every entry under `root`: relative
+    /// path, kind, bytes (files), link target (symlinks), and inode identity.
+    fn snapshot(root: &Path) -> Vec<(PathBuf, String, Vec<u8>, u64)> {
+        use std::os::unix::fs::MetadataExt;
+        let mut out = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(path) = stack.pop() {
+            let meta = std::fs::symlink_metadata(&path).unwrap();
+            let rel = path.strip_prefix(root).unwrap().to_path_buf();
+            if meta.file_type().is_symlink() {
+                let target = std::fs::read_link(&path).unwrap();
+                out.push((
+                    rel,
+                    "symlink".into(),
+                    target.to_string_lossy().into_owned().into_bytes(),
+                    meta.ino(),
+                ));
+            } else if meta.is_dir() {
+                out.push((rel, "dir".into(), Vec::new(), meta.ino()));
+                for entry in std::fs::read_dir(&path).unwrap() {
+                    stack.push(entry.unwrap().path());
+                }
+            } else {
+                out.push((
+                    rel,
+                    "file".into(),
+                    std::fs::read(&path).unwrap(),
+                    meta.ino(),
+                ));
+            }
+        }
+        out.sort();
+        out
+    }
 
-        // Recreate the directory to simulate stale state
-        std::fs::create_dir_all(&worktree_path).unwrap();
+    #[derive(Clone, Copy, Debug)]
+    enum Destination {
+        Directory,
+        RegularFile,
+        SymlinkToDirectory,
+    }
 
-        // Verify the directory exists but is not registered
-        assert!(worktree_path.exists());
-        let worktrees = list_worktrees(temp_dir.path()).await.unwrap();
-        let is_registered = worktrees
-            .iter()
-            .any(|(path, _, _, _, _)| *path == worktree_path.to_str().unwrap());
-        assert!(!is_registered, "Worktree should not be registered");
+    /// Builds a colliding destination with sentinel content inside `base`.
+    /// Returns (destination, link target dir when the destination is a link).
+    fn make_destination(base: &Path, kind: Destination) -> (PathBuf, PathBuf) {
+        let destination = base.join("wt");
+        let target = base.join("link-target");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("target-sentinel"), b"target bytes").unwrap();
+        match kind {
+            Destination::Directory => {
+                std::fs::create_dir_all(destination.join("nested")).unwrap();
+                std::fs::write(destination.join("sentinel"), b"unrelated bytes").unwrap();
+                std::fs::write(destination.join("nested/deep"), b"deep bytes").unwrap();
+                std::os::unix::fs::symlink(&target, destination.join("inner-link")).unwrap();
+            }
+            Destination::RegularFile => {
+                std::fs::write(&destination, b"regular file bytes").unwrap();
+            }
+            Destination::SymlinkToDirectory => {
+                std::os::unix::fs::symlink(&target, &destination).unwrap();
+            }
+        }
+        (destination, target)
+    }
 
-        // Try to create a worktree at the same path
-        // This should detect the stale path, prune, remove the directory, and retry successfully
+    /// Path collisions are terminal for every destination shape, whether Git
+    /// would list the path as registered or not, and even when registration
+    /// cannot be determined: exactly one Git invocation (the original add) is
+    /// issued — no `worktree list`, `worktree prune`, retry, or attach — and the
+    /// entry, its contents, and any link target are untouched.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn path_collision_is_terminal_and_preserves_every_destination_shape() {
+        for kind in [
+            Destination::Directory,
+            Destination::RegularFile,
+            Destination::SymlinkToDirectory,
+        ] {
+            let temp_dir = TempDir::new().unwrap();
+            let (destination, _target) = make_destination(temp_dir.path(), kind);
+            let before = snapshot(temp_dir.path());
+            let path = destination.to_str().unwrap();
+            let add = add_new_args(path, "wt-branch");
+            let stderr = format!("fatal: '{path}' already exists");
+
+            // A scripted registry answer is queued after the add failure; a
+            // registered-path response, an unregistered one, and a listing
+            // failure must all go unread.
+            for registry in [
+                Ok(format!("worktree {path}\nHEAD abc\nbranch refs/heads/x\n")),
+                Ok("worktree /repo\nHEAD abc\nbranch refs/heads/main\n".to_string()),
+                Err(git_failure(&["worktree", "list"], "fatal: cannot list")),
+            ] {
+                let mut git = ScriptedGit::new(vec![Err(git_failure(&add, &stderr)), registry]);
+
+                let err = worktree_add_with(&mut git, path, "wt-branch", "HEAD")
+                    .await
+                    .expect_err("path collision must be refused");
+
+                assert_eq!(
+                    git.calls,
+                    vec![owned(&add)],
+                    "{kind:?}: only the original add may run"
+                );
+                match err {
+                    VcsError::Command {
+                        message,
+                        command,
+                        stderr: err_stderr,
+                        stdout,
+                        ..
+                    } => {
+                        assert!(
+                            message.contains("classified as: path already exists"),
+                            "{message}"
+                        );
+                        assert!(message.contains(path), "{message}");
+                        assert!(message.contains("no cleanup was attempted"), "{message}");
+                        assert!(!message.to_lowercase().contains("retry"), "{message}");
+                        assert!(!message.to_lowercase().contains("prune"), "{message}");
+                        assert_eq!(
+                            command.as_deref(),
+                            Some(format!("git {}", add.join(" ")).as_str())
+                        );
+                        assert_eq!(err_stderr.as_deref(), Some(stderr.as_str()));
+                        assert_eq!(stdout.as_deref(), Some("original-stdout"));
+                    }
+                    other => panic!("expected VcsError::Command, got {other:?}"),
+                }
+                assert_eq!(snapshot(temp_dir.path()), before, "{kind:?}: entry changed");
+            }
+        }
+    }
+
+    /// Real Git: an unregistered directory with unrelated content at the
+    /// destination is refused, the entry and its sentinel bytes keep their
+    /// identity, the repository's worktree registry and branches are not
+    /// mutated, and no branch is created.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unregistered_destination_is_not_ours_to_remove() {
+        let temp_dir = TempDir::new().unwrap();
+        init_git_repo_with_commit(temp_dir.path()).await;
+        let outside = TempDir::new().unwrap();
+        let (destination, _target) = make_destination(outside.path(), Destination::Directory);
+        let before = snapshot(outside.path());
+        let registry_before = list_worktrees(temp_dir.path()).await.unwrap();
+        let refs_before = run_git(&["for-each-ref"], temp_dir.path()).await.unwrap();
+        let admin_dir = temp_dir.path().join(".git/worktrees");
+        assert!(!admin_dir.exists());
+
         let result = worktree_add(
             temp_dir.path(),
-            worktree_path.to_str().unwrap(),
-            "test-branch-2",
+            destination.to_str().unwrap(),
+            "collision-branch",
             "HEAD",
         )
         .await;
 
-        // The retry should succeed after pruning and removing the stale directory
-        if let Err(e) = &result {
-            eprintln!("Retry failed with error: {:?}", e);
-        }
-        assert!(
-            result.is_ok(),
-            "Expected retry to succeed after prune and cleanup"
+        let err = result.expect_err("existing unregistered destination must be refused");
+        let VcsError::Command {
+            message, stderr, ..
+        } = err
+        else {
+            panic!("expected VcsError::Command");
+        };
+        assert!(message.contains("no cleanup was attempted"), "{message}");
+        assert!(message.contains(destination.to_str().unwrap()), "{message}");
+        assert!(stderr.unwrap_or_default().contains("already exists"));
+        assert_eq!(snapshot(outside.path()), before);
+        assert_eq!(
+            list_worktrees(temp_dir.path()).await.unwrap(),
+            registry_before
         );
+        // `git worktree add -b` itself creates the branch before it notices the
+        // non-empty destination; that is the original add's own effect. Recovery
+        // must add nothing beyond it (no prune, retry, or attach side effects).
+        let refs_after = run_git(&["for-each-ref"], temp_dir.path()).await.unwrap();
+        let extra: Vec<&str> = refs_after
+            .lines()
+            .filter(|line| !refs_before.lines().any(|before| before == *line))
+            .collect();
+        assert!(
+            extra.is_empty()
+                || (extra.len() == 1 && extra[0].ends_with("refs/heads/collision-branch")),
+            "unexpected ref changes: {extra:?}"
+        );
+        for line in refs_before.lines() {
+            assert!(
+                refs_after.lines().any(|after| after == line),
+                "ref lost: {line}"
+            );
+        }
+        assert!(!admin_dir.exists(), "no worktree metadata may be created");
+    }
 
-        // Cleanup
-        let _ = worktree_remove(temp_dir.path(), worktree_path.to_str().unwrap()).await;
+    /// Control: BranchExists with the branch unattached attaches it at the same
+    /// destination — and that is the only recovery issued.
+    #[tokio::test]
+    async fn branch_exists_unattached_is_attached_without_cleanup() {
+        let add = add_new_args("/wt", "feature");
+        let mut git = ScriptedGit::new(vec![
+            Err(git_failure(
+                &add,
+                "fatal: a branch named 'feature' already exists",
+            )),
+            Ok("worktree /repo\nHEAD abc\nbranch refs/heads/main\n".to_string()),
+            Ok(String::new()),
+        ]);
+
+        worktree_add_with(&mut git, "/wt", "feature", "HEAD")
+            .await
+            .expect("unattached existing branch is attached");
+
+        assert_eq!(
+            git.calls,
+            vec![
+                owned(&add),
+                owned(&["worktree", "list", "--porcelain"]),
+                owned(&["worktree", "add", "/wt", "feature"]),
+            ]
+        );
+    }
+
+    /// Control: BranchExists with the branch checked out elsewhere is refused
+    /// without attaching.
+    #[tokio::test]
+    async fn branch_exists_checked_out_elsewhere_is_refused() {
+        let add = add_new_args("/wt", "feature");
+        let mut git = ScriptedGit::new(vec![
+            Err(git_failure(&add, "fatal: a branch named 'feature' already exists")),
+            Ok("worktree /repo\nHEAD abc\nbranch refs/heads/main\n\nworktree /other\nHEAD def\nbranch refs/heads/feature\n".to_string()),
+        ]);
+
+        let err = worktree_add_with(&mut git, "/wt", "feature", "HEAD")
+            .await
+            .expect_err("checked-out branch must not be attached");
+
+        assert_eq!(
+            git.calls,
+            vec![owned(&add), owned(&["worktree", "list", "--porcelain"])]
+        );
+        let VcsError::Command { message, .. } = err else {
+            panic!("expected VcsError::Command");
+        };
+        assert!(message.contains("branch already exists"), "{message}");
+    }
+
+    /// An attach that fails — even with a path collision — authorizes no
+    /// cleanup: both diagnostics are preserved and nothing further runs.
+    #[tokio::test]
+    async fn attach_failure_preserves_both_diagnostics_and_never_cleans_up() {
+        let add = add_new_args("/wt", "feature");
+        let attach = ["worktree", "add", "/wt", "feature"];
+        let mut git = ScriptedGit::new(vec![
+            Err(git_failure(
+                &add,
+                "fatal: a branch named 'feature' already exists",
+            )),
+            Ok("worktree /repo\nHEAD abc\nbranch refs/heads/main\n".to_string()),
+            Err(git_failure(&attach, "fatal: '/wt' already exists")),
+        ]);
+
+        let err = worktree_add_with(&mut git, "/wt", "feature", "HEAD")
+            .await
+            .expect_err("failed attach is reported");
+
+        assert_eq!(
+            git.calls.len(),
+            3,
+            "no cleanup or retry after attach: {:?}",
+            git.calls
+        );
+        let VcsError::Command {
+            message, stderr, ..
+        } = err
+        else {
+            panic!("expected VcsError::Command");
+        };
+        assert!(
+            message.contains("Existing-branch attach also failed"),
+            "{message}"
+        );
+        let stderr = stderr.unwrap_or_default();
+        assert!(
+            stderr.contains("a branch named 'feature' already exists"),
+            "{stderr}"
+        );
+        assert!(stderr.contains("'/wt' already exists"), "{stderr}");
+    }
+
+    /// Control: a fresh add succeeds with a single Git invocation.
+    #[tokio::test]
+    async fn fresh_add_succeeds_with_single_invocation() {
+        let add = add_new_args("/wt", "feature");
+        let mut git = ScriptedGit::new(vec![Ok(String::new())]);
+
+        worktree_add_with(&mut git, "/wt", "feature", "HEAD")
+            .await
+            .expect("fresh add succeeds");
+
+        assert_eq!(git.calls, vec![owned(&add)]);
     }
 
     #[tokio::test]
@@ -1949,228 +2110,6 @@ mod tests {
 
         // Cleanup
         let _ = worktree_remove(temp_dir.path(), worktree_path.to_str().unwrap()).await;
-    }
-
-    /// Test: stale-path retry falls through to existing-branch attach when the
-    /// branch exists but is NOT checked out in another worktree.
-    ///
-    /// Corresponds to spec scenario: "Stale path retry falls through to existing branch attach"
-    #[tokio::test]
-    async fn test_stale_path_retry_falls_through_to_existing_branch_attach() {
-        let temp_dir = TempDir::new().unwrap();
-
-        // Initialize git repo
-        let init = Command::new("git")
-            .args(["init", "-b", "main"])
-            .current_dir(temp_dir.path())
-            .output()
-            .await;
-        if init.is_err() {
-            return; // Skip if git not available
-        }
-
-        let _ = Command::new("git")
-            .args(["config", "user.email", "test@example.com"])
-            .current_dir(temp_dir.path())
-            .output()
-            .await;
-        let _ = Command::new("git")
-            .args(["config", "user.name", "Test User"])
-            .current_dir(temp_dir.path())
-            .output()
-            .await;
-
-        // Create initial commit
-        std::fs::write(temp_dir.path().join("README.md"), "test").unwrap();
-        let _ = Command::new("git")
-            .args(["add", "."])
-            .current_dir(temp_dir.path())
-            .output()
-            .await;
-        let _ = Command::new("git")
-            .args(["commit", "-m", "Initial commit"])
-            .current_dir(temp_dir.path())
-            .output()
-            .await;
-
-        let worktree_path = temp_dir.path().join("worktrees").join("stale-wt");
-        std::fs::create_dir_all(worktree_path.parent().unwrap()).unwrap();
-
-        // Step 1: Create the branch manually (so it exists as a local branch)
-        let _ = Command::new("git")
-            .args(["branch", "stale-branch"])
-            .current_dir(temp_dir.path())
-            .output()
-            .await;
-
-        // Step 2: Create a stale directory at the worktree path (exists but not registered)
-        std::fs::create_dir_all(&worktree_path).unwrap();
-
-        // Verify preconditions:
-        // - Directory exists
-        assert!(worktree_path.exists());
-        // - Not registered in worktree list
-        let worktrees = list_worktrees(temp_dir.path()).await.unwrap();
-        let is_registered = worktrees
-            .iter()
-            .any(|(path, _, _, _, _)| *path == worktree_path.to_string_lossy());
-        assert!(!is_registered, "Worktree path should NOT be registered");
-        // - Branch exists
-        let branch_check = Command::new("git")
-            .args(["show-ref", "--verify", "refs/heads/stale-branch"])
-            .current_dir(temp_dir.path())
-            .output()
-            .await
-            .unwrap();
-        assert!(branch_check.status.success(), "Branch should exist");
-
-        // Step 3: Try to create worktree with -b for the existing branch at the stale path.
-        // The flow should be:
-        //   1. Initial `git worktree add <path> -b stale-branch HEAD` → fails (path exists)
-        //   2. Detect stale path → prune + remove directory
-        //   3. Retry `git worktree add <path> -b stale-branch HEAD` → fails (branch exists)
-        //   4. Fall through to safe attach → `git worktree add <path> stale-branch` → succeeds
-        let result = worktree_add(
-            temp_dir.path(),
-            worktree_path.to_str().unwrap(),
-            "stale-branch",
-            "HEAD",
-        )
-        .await;
-
-        if let Err(e) = &result {
-            eprintln!(
-                "Stale-path → existing-branch attach failed unexpectedly: {:?}",
-                e
-            );
-        }
-        assert!(
-            result.is_ok(),
-            "Expected stale-path retry to fall through to existing-branch attach"
-        );
-
-        // Verify the worktree is on the correct branch
-        assert!(worktree_path.exists());
-        let branch_output = Command::new("git")
-            .args(["rev-parse", "--abbrev-ref", "HEAD"])
-            .current_dir(&worktree_path)
-            .output()
-            .await
-            .unwrap();
-        let current_branch = String::from_utf8_lossy(&branch_output.stdout);
-        assert_eq!(current_branch.trim(), "stale-branch");
-
-        // Cleanup
-        let _ = worktree_remove(temp_dir.path(), worktree_path.to_str().unwrap()).await;
-    }
-
-    /// Test: stale-path retry does NOT attach a branch that is already checked out
-    /// in another worktree.
-    ///
-    /// Corresponds to spec scenario: "Stale path retry does not attach a checked-out branch"
-    #[tokio::test]
-    async fn test_stale_path_retry_does_not_attach_checked_out_branch() {
-        let temp_dir = TempDir::new().unwrap();
-
-        // Initialize git repo
-        let init = Command::new("git")
-            .args(["init", "-b", "main"])
-            .current_dir(temp_dir.path())
-            .output()
-            .await;
-        if init.is_err() {
-            return; // Skip if git not available
-        }
-
-        let _ = Command::new("git")
-            .args(["config", "user.email", "test@example.com"])
-            .current_dir(temp_dir.path())
-            .output()
-            .await;
-        let _ = Command::new("git")
-            .args(["config", "user.name", "Test User"])
-            .current_dir(temp_dir.path())
-            .output()
-            .await;
-
-        // Create initial commit
-        std::fs::write(temp_dir.path().join("README.md"), "test").unwrap();
-        let _ = Command::new("git")
-            .args(["add", "."])
-            .current_dir(temp_dir.path())
-            .output()
-            .await;
-        let _ = Command::new("git")
-            .args(["commit", "-m", "Initial commit"])
-            .current_dir(temp_dir.path())
-            .output()
-            .await;
-
-        // Step 1: Create a worktree that checks out the branch (so it's "in use")
-        let worktree_existing = temp_dir.path().join("worktrees").join("existing-wt");
-        std::fs::create_dir_all(worktree_existing.parent().unwrap()).unwrap();
-        let create_result = worktree_add(
-            temp_dir.path(),
-            worktree_existing.to_str().unwrap(),
-            "shared-branch",
-            "HEAD",
-        )
-        .await;
-        assert!(
-            create_result.is_ok(),
-            "Should succeed creating the first worktree"
-        );
-
-        // Step 2: Create a stale directory at a second worktree path
-        let worktree_stale = temp_dir.path().join("worktrees").join("stale-wt-2");
-        std::fs::create_dir_all(&worktree_stale).unwrap();
-
-        // Verify preconditions:
-        // - Stale directory exists but is not registered
-        assert!(worktree_stale.exists());
-        let worktrees = list_worktrees(temp_dir.path()).await.unwrap();
-        let is_registered = worktrees
-            .iter()
-            .any(|(path, _, _, _, _)| *path == worktree_stale.to_string_lossy());
-        assert!(
-            !is_registered,
-            "Stale worktree path should NOT be registered"
-        );
-        // - Branch is checked out in existing worktree
-        let is_checked = is_branch_checked_out(temp_dir.path(), "shared-branch")
-            .await
-            .unwrap();
-        assert!(
-            is_checked,
-            "Branch should be checked out in the first worktree"
-        );
-
-        // Step 3: Try to create a worktree with -b for the checked-out branch at the stale path.
-        // Should fail: stale-path prune succeeds, but branch is checked out elsewhere.
-        let result = worktree_add(
-            temp_dir.path(),
-            worktree_stale.to_str().unwrap(),
-            "shared-branch",
-            "HEAD",
-        )
-        .await;
-
-        assert!(
-            result.is_err(),
-            "Expected failure because branch is checked out in another worktree"
-        );
-
-        // Verify the error contains classification info
-        if let Err(VcsError::Command { message, .. }) = &result {
-            assert!(
-                message.contains("classified as") || message.contains("checked out"),
-                "Expected classified error, got: {}",
-                message
-            );
-        }
-
-        // Cleanup
-        let _ = worktree_remove(temp_dir.path(), worktree_existing.to_str().unwrap()).await;
     }
 
     #[cfg(unix)]
