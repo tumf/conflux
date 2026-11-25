@@ -1,3 +1,13 @@
+## Worker handoff
+
+Do not restore the retired buffered retry helper. Limit work to this proposal; no push or deployment. Use `/home/tumf/.local/bin/claude-auto` for Claude CLI work. For independent implementation review, fix the candidate SHA and have a separate read-only Fable job review it from a fixed export. Export `PATH=/home/tumf/.local/bin:/home/tumf/.cargo/bin:/usr/local/bin:/usr/bin:/bin` and `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`. Write a self-contained, focused prompt to a private UUID-named absolute SSD file, then run:
+
+```
+/home/tumf/bin/with-ssd-tmp /home/tumf/.cargo/bin/agent-exec run --until 100 --stdin-file "$PROMPT_FILE" -- /home/tumf/.local/bin/claude-auto-fable --output-format stream-json --verbose --include-partial-messages --restricted --permission-mode dontAsk --tools Read,Glob,Grep --allowedTools Read,Glob,Grep --print
+```
+
+No direct Claude, built-in Agent/Task, model override, shared memory writes, environment dumps or shell snapshot reads. Return job ID, raw log path, actual launch argv, final answer and actual responding model/fallback. Preserve hashed gate receipts and raw logs outside the acceptance cache before settlement. On 429 inspect the route and job state, without duplicating jobs or restarting the owner. Report conflicts rather than weakening verification.
+
 ## Implementation Tasks
 
 - [ ] Change `CommandQueue::should_retry` to take the real `ExitStatus`; preserve the existing cap check and duration input. Check success first, admit an observed Unix signal via `ExitStatusExt::signal()` under `cfg(unix)` (no signal branch elsewhere) independently of patterns, otherwise require `Some(nonzero)` and a nonempty effective list before applying the regex-or-strictly-short rule. Update existing queue callers (including the buffered helper only if present) and clarify the config guide, including that the legacy streaming helper does not retry inactivity kills. In queue streaming, after existing cleanup and success handling, return the existing inactivity error before ordinary retry handling when `stream_and_wait` reports a timeout with a failed exit. (verification: integration: cargo test --locked -p cflx --lib queue_retry_contract; verification-id: queue-retry-policy)
