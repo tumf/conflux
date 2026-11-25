@@ -1,7 +1,7 @@
 ## Implementation Tasks
 
-- [ ] Reject zero in shared post-merge validation in `src/config/types.rs`. Return a field-specific configuration error; preserve the getter, merge, partial loaders, CLI and scheduler. (verification: unit: `src/config/mod.rs`, `cargo test --lib workspace_limit_config`; verification-id: workspace-limit-config)
-- [ ] Add `workspace_limit_config` regressions in otherwise valid local fixtures using the real JSONC parser, merge, validator and getter. Assert `ConfigLoad` with field, zero and minimum for standalone zero, inherited zero and positive overridden by zero; assert success and exact values for all-omitted (3), explicit 1, another positive and zero overridden by positive. No shared user config or owner. Require a nonempty test selection covering all cases. (verification: unit: `src/config/mod.rs`, `cargo test --lib workspace_limit_config`; verification-id: workspace-limit-config)
+- [x] Reject zero in shared post-merge validation in `src/config/types.rs`. Return a field-specific configuration error; preserve the getter, merge, partial loaders, CLI and scheduler. (verification: unit: `src/config/mod.rs`, `cargo test --lib workspace_limit_config`; verification-id: workspace-limit-config)
+- [x] Add `workspace_limit_config` regressions in otherwise valid local fixtures using the real JSONC parser, merge, validator and getter. Assert `ConfigLoad` with field, zero and minimum for standalone zero, inherited zero and positive overridden by zero; assert success and exact values for all-omitted (3), explicit 1, another positive and zero overridden by positive. No shared user config or owner. Require a nonempty test selection covering all cases. (verification: unit: `src/config/mod.rs`, `cargo test --lib workspace_limit_config`; verification-id: workspace-limit-config)
 
 ## Worker instructions: independent defensive review
 
