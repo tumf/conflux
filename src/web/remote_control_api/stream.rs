@@ -129,7 +129,16 @@ pub async fn events(
     State(state): State<RemoteControlState>,
     Query(params): Query<StreamParams>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let stream = event_stream(state.projection.clone(), params).map(|envelope| {
+    // The listener group's shutdown signal ends the entire replay-plus-live
+    // body, not just the live half. `take_until` polls the signal before the
+    // inner stream, so a body first polled after cancellation ends at once
+    // instead of waiting for another notification. The WebSocket transport
+    // keeps the unwrapped generator: an upgraded session is outside the HTTP
+    // body drain this guards.
+    let shutdown = state.shutdown.clone();
+    let stream = event_stream(state.projection.clone(), params)
+        .take_until(async move { shutdown.cancelled().await });
+    let stream = stream.map(|envelope| {
         let event = Event::default()
             .id(envelope.event_sequence.to_string())
             .event(envelope.event_type.clone());
