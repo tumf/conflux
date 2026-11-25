@@ -45,3 +45,23 @@ Change the shared queue decision and its existing callers (`src/command_queue.rs
 ## Completion
 
 Pass both focused Linux repository-local suites with nonzero test counts and assertions on real production decision/spawn paths, plus strict and archive-readiness validation. On normal archive the two deltas replace the conflicting requirements without dropping unrelated scenarios. No live owner or agent is required.
+
+## Retired Scenarios
+
+Canonical scenarios whose titles the MODIFIED requirements replace. The first one
+asserted the behavior this change removes; the rest are restated, with fast
+failures now conditioned on a nonempty effective pattern list.
+
+- command-queue: 自動リトライ機構 / エージェントクラッシュでの自動再実行
+  — the contradicted rule itself: a long unmatched exit 1 was retried for being
+  nonzero. Replaced by `Ordinary exit 1 is not a crash`.
+- command-queue: 実行時間による一時的エラー判定 / 起動直後のエラーで自動リトライ
+  — restated by `Short unmatched ordinary failure`.
+- command-queue: 実行時間による一時的エラー判定 / 長時間実行後のエラーはリトライしない
+  — restated, with the equal boundary, by `Equal or long unmatched ordinary failure`.
+- command-queue: 実行時間による一時的エラー判定 / エラーパターンマッチとOR条件で判定
+  — restated by `Long matching ordinary failure`.
+- command-queue: 実行時間による一時的エラー判定 / 両方の条件を満たさない場合
+  — restated by `Equal or long unmatched ordinary failure`.
+- command-queue: Streaming 対応リトライ / Streaming 実行でリトライが適用される
+  — restated by `Streaming emits notices only for admitted retries`.

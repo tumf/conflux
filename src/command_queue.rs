@@ -251,16 +251,28 @@ impl CommandQueue {
         })
     }
 
-    /// Determine if a command should be retried based on:
-    /// - Attempt count (must be under max_retries)
-    /// - Exit code (non-zero)
-    /// - Error pattern match OR short execution duration OR agent crash (exit code != 0)
+    /// Decide whether a completed child exit is retried.
+    ///
+    /// Every admitted retry still needs an attempt under `max_retries` (the first
+    /// attempt is numbered 1). After that:
+    ///
+    /// - a successful exit is never retried;
+    /// - an observed Unix signal termination qualifies on its own, independently
+    ///   of the pattern list and the duration;
+    /// - a numerical nonzero exit qualifies only when the effective pattern list
+    ///   is nonempty and either a pattern matches stderr or `duration` is strictly
+    ///   under the threshold. A shell-encoded `128 + signal` value is a numerical
+    ///   exit, and a missing code without a signal is not evidence of one.
+    ///
+    /// Callers must pass only the real status of a command that ended on its own:
+    /// a stop, shutdown, runtime limit, or inactivity termination is decided by
+    /// its own policy, never here.
     pub fn should_retry(
         &self,
         attempt: u32,
         duration: Duration,
         stderr: &str,
-        exit_code: i32,
+        status: ExitStatus,
     ) -> bool {
         // Check maximum retries
         if attempt >= self.config.max_retries {
@@ -268,31 +280,29 @@ impl CommandQueue {
         }
 
         // Don't retry successful commands
-        if exit_code == 0 {
+        if status.success() {
             return false;
         }
 
-        // Condition 1: Error pattern match
-        let matches_pattern = self.is_retryable_error(stderr);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            if status.signal().is_some() {
+                return true;
+            }
+        }
 
-        // Condition 2: Short execution (likely startup/environment issue)
-        let is_short_execution =
-            duration < Duration::from_secs(self.config.retry_if_duration_under_secs);
+        if status.code().is_none() || self.config.retry_error_patterns.is_empty() {
+            return false;
+        }
 
-        // Condition 3: Agent crash (non-zero exit code)
-        // All non-zero exits are considered crash candidates for retry
-        let is_crash = exit_code != 0;
-
-        // Retry if any condition is true (OR logic)
-        matches_pattern || is_short_execution || is_crash
+        self.is_retryable_error(stderr)
+            || duration < Duration::from_secs(self.config.retry_if_duration_under_secs)
     }
 
     /// Execute a command with automatic retry on transient errors
     ///
-    /// Retries command execution based on:
-    /// - Error pattern matching (e.g., "Cannot find module")
-    /// - Execution duration (short runs may indicate environment issues)
-    /// - Agent crash (non-zero exit code)
+    /// Retries exits admitted by [`Self::should_retry`].
     #[allow(dead_code)] // Public API for unified retry logic
     #[allow(clippy::redundant_closure)] // Closure needed to capture FnMut
     pub async fn execute_with_retry<F>(&self, mut command_fn: F) -> Result<std::process::ExitStatus>
@@ -327,7 +337,7 @@ impl CommandQueue {
             // Check if retry is needed
             let stderr = String::from_utf8_lossy(&output.stderr);
             let exit_code = output.status.code().unwrap_or(-1);
-            let should_retry = self.should_retry(attempt, duration, &stderr, exit_code);
+            let should_retry = self.should_retry(attempt, duration, &stderr, output.status);
 
             if should_retry {
                 warn!(
@@ -418,9 +428,30 @@ impl CommandQueue {
                 return Ok((status, stderr));
             }
 
+            // The inactivity kill is this helper's own decision, so its exit never
+            // reaches the retry classifier.
+            if inactivity_timeout_occurred {
+                let exit_str = match status.code() {
+                    Some(code) => format!("exit code {}", code),
+                    None => "terminated by signal (no exit code)".to_string(),
+                };
+                let context = match (operation_type, change_id) {
+                    (Some(op), Some(id)) => {
+                        format!(" (operation: {}, change_id: {})", op, id)
+                    }
+                    (Some(op), None) => format!(" (operation: {})", op),
+                    (None, Some(id)) => format!(" (change_id: {})", id),
+                    (None, None) => String::new(),
+                };
+                return Err(OrchestratorError::AgentCommand(format!(
+                    "Command terminated by inactivity timeout after {}s{}, {}",
+                    self.config.inactivity_timeout_secs, context, exit_str,
+                )));
+            }
+
             // Check if retry is needed
             let exit_code = status.code().unwrap_or(-1);
-            let should_retry = self.should_retry(attempt, duration, &stderr, exit_code);
+            let should_retry = self.should_retry(attempt, duration, &stderr, status);
 
             if should_retry {
                 warn!(
@@ -447,32 +478,12 @@ impl CommandQueue {
             }
 
             // Max retries exceeded or non-retryable error
-            let error_msg = if inactivity_timeout_occurred {
-                let exit_str = match status.code() {
-                    Some(code) => format!("exit code {}", code),
-                    None => "terminated by signal (no exit code)".to_string(),
-                };
-                let context = match (operation_type, change_id) {
-                    (Some(op), Some(id)) => {
-                        format!(" (operation: {}, change_id: {})", op, id)
-                    }
-                    (Some(op), None) => format!(" (operation: {})", op),
-                    (None, Some(id)) => format!(" (change_id: {})", id),
-                    (None, None) => String::new(),
-                };
-                format!(
-                    "Command terminated by inactivity timeout after {}s{}, {}",
-                    self.config.inactivity_timeout_secs, context, exit_str,
-                )
-            } else {
-                format!(
-                    "Command failed after {} attempt(s) with exit code {:?}: {}",
-                    attempt,
-                    status.code(),
-                    stderr.lines().next().unwrap_or("")
-                )
-            };
-            return Err(OrchestratorError::AgentCommand(error_msg));
+            return Err(OrchestratorError::AgentCommand(format!(
+                "Command failed after {} attempt(s) with exit code {:?}: {}",
+                attempt,
+                status.code(),
+                stderr.lines().next().unwrap_or("")
+            )));
         }
     }
 
@@ -973,14 +984,28 @@ mod tests {
         assert!(!queue.is_retryable_error("Test failed"));
     }
 
+    /// The status of a child that exited with `code`.
+    fn exited(code: i32) -> ExitStatus {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            ExitStatus::from_raw(code << 8)
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::ExitStatusExt;
+            ExitStatus::from_raw(code as u32)
+        }
+    }
+
     #[test]
     fn test_retry_on_retryable_error() {
         let queue = CommandQueue::new(test_config());
         let duration = Duration::from_secs(10); // Long duration
         let stderr = "Cannot find module 'test'";
-        let exit_code = 1;
+        let status = exited(1);
 
-        assert!(queue.should_retry(1, duration, stderr, exit_code));
+        assert!(queue.should_retry(1, duration, stderr, status));
     }
 
     #[test]
@@ -988,21 +1013,19 @@ mod tests {
         let queue = CommandQueue::new(test_config());
         let duration = Duration::from_secs(2); // Short duration
         let stderr = "Some unknown error";
-        let exit_code = 1;
+        let status = exited(1);
 
-        assert!(queue.should_retry(1, duration, stderr, exit_code));
+        assert!(queue.should_retry(1, duration, stderr, status));
     }
 
     #[test]
-    fn test_retry_on_agent_crash() {
-        // Now all non-zero exit codes trigger retry (agent crash condition)
+    fn test_no_retry_on_long_unmatched_exit() {
+        // A numerical nonzero exit is not a crash by itself.
         let queue = CommandQueue::new(test_config());
         let duration = Duration::from_secs(10); // Long duration
         let stderr = "Test assertion failed"; // No pattern match
-        let exit_code = 1;
 
-        // Should retry because exit_code != 0 (agent crash)
-        assert!(queue.should_retry(1, duration, stderr, exit_code));
+        assert!(!queue.should_retry(1, duration, stderr, exited(1)));
     }
 
     #[test]
@@ -1010,9 +1033,9 @@ mod tests {
         let queue = CommandQueue::new(test_config());
         let duration = Duration::from_secs(10); // Long duration
         let stderr = "ResolveMessage: module not found";
-        let exit_code = 1;
+        let status = exited(1);
 
-        assert!(queue.should_retry(1, duration, stderr, exit_code));
+        assert!(queue.should_retry(1, duration, stderr, status));
     }
 
     #[test]
@@ -1020,9 +1043,9 @@ mod tests {
         let queue = CommandQueue::new(test_config());
         let duration = Duration::from_secs(1);
         let stderr = "";
-        let exit_code = 0;
+        let status = exited(0);
 
-        assert!(!queue.should_retry(1, duration, stderr, exit_code));
+        assert!(!queue.should_retry(1, duration, stderr, status));
     }
 
     #[test]
@@ -1030,13 +1053,13 @@ mod tests {
         let queue = CommandQueue::new(test_config());
         let duration = Duration::from_secs(1);
         let stderr = "Cannot find module";
-        let exit_code = 1;
+        let status = exited(1);
 
         // First retry - should be allowed
-        assert!(queue.should_retry(1, duration, stderr, exit_code));
+        assert!(queue.should_retry(1, duration, stderr, status));
 
         // At max retries - should not retry
-        assert!(!queue.should_retry(2, duration, stderr, exit_code));
+        assert!(!queue.should_retry(2, duration, stderr, status));
     }
 
     #[tokio::test]
@@ -1138,8 +1161,7 @@ mod tests {
             )
             .await;
 
-        // With new crash retry logic, all non-zero exits trigger retry if attempt < max_retries
-        // Since max_retries=1, the first attempt (attempt=1) reaches the limit and doesn't retry
+        // max_retries=1: the first attempt (attempt=1) already reaches the limit.
         assert!(result.is_err());
     }
 
@@ -1430,5 +1452,367 @@ mod tests {
 
         // Should succeed: stderr bytes reset the inactivity timer
         assert!(status.success());
+    }
+
+    /// The shared exit decision, and the streaming helper that acts on it.
+    mod queue_retry_contract {
+        use super::*;
+
+        const SEC: Duration = Duration::from_secs(1);
+        const MATCH: &str = "boom: Cannot find module 'x'";
+        const OTHER: &str = "assertion failed";
+
+        /// (label, patterns, threshold, duration, stderr, code, admitted)
+        type Row<'a> = (&'a str, &'a [&'a str], u64, Duration, &'a str, i32, bool);
+
+        fn queue(patterns: &[&str], threshold_secs: u64, max_retries: u32) -> CommandQueue {
+            CommandQueue::new(CommandQueueConfig {
+                stagger_delay_ms: 0,
+                max_retries,
+                retry_delay_ms: 0,
+                retry_error_patterns: patterns.iter().map(|p| p.to_string()).collect(),
+                retry_if_duration_under_secs: threshold_secs,
+                ..test_config()
+            })
+        }
+
+        #[test]
+        fn numerical_exit_matrix() {
+            let pat: &[&str] = &["Cannot find module"];
+            let rows: &[Row] = &[
+                ("success, fast and matching", pat, 5, SEC, MATCH, 0, false),
+                ("fast unmatched", pat, 5, SEC / 2, OTHER, 1, true),
+                ("fast matching", pat, 5, SEC / 2, MATCH, 1, true),
+                ("equal unmatched", pat, 5, SEC * 5, OTHER, 1, false),
+                ("long unmatched", pat, 5, SEC * 30, OTHER, 1, false),
+                ("long matching", pat, 5, SEC * 30, MATCH, 1, true),
+                ("empty list, fast", &[], 5, SEC / 2, OTHER, 1, false),
+                (
+                    "empty list, fast matching",
+                    &[],
+                    5,
+                    SEC / 2,
+                    MATCH,
+                    1,
+                    false,
+                ),
+                (
+                    "empty list, long matching",
+                    &[],
+                    5,
+                    SEC * 30,
+                    MATCH,
+                    1,
+                    false,
+                ),
+                ("zero threshold", pat, 0, Duration::ZERO, OTHER, 1, false),
+                ("zero threshold matching", pat, 0, SEC * 30, MATCH, 1, true),
+                ("137, empty list", &[], 5, SEC / 2, OTHER, 137, false),
+                ("137, long unmatched", pat, 5, SEC * 30, OTHER, 137, false),
+                ("137, fast", pat, 5, SEC / 2, OTHER, 137, true),
+                // An invalid regex matches nothing but still makes a nonempty list.
+                ("invalid regex, long", &["["], 5, SEC * 30, "[", 1, false),
+                ("invalid regex, fast", &["["], 5, SEC / 2, "[", 1, true),
+                (
+                    "invalid beside valid",
+                    &["[", "boom"],
+                    5,
+                    SEC * 30,
+                    MATCH,
+                    1,
+                    true,
+                ),
+            ];
+            for (label, patterns, threshold, duration, stderr, code, admitted) in rows {
+                let queue = queue(patterns, *threshold, 3);
+                assert_eq!(
+                    queue.should_retry(1, *duration, stderr, exited(*code)),
+                    *admitted,
+                    "{label}"
+                );
+            }
+        }
+
+        #[test]
+        fn attempt_cap_outranks_every_eligible_exit() {
+            let mut statuses = vec![exited(1)];
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::ExitStatusExt;
+                statuses.push(ExitStatus::from_raw(9));
+            }
+            for status in statuses {
+                let admitted = |max_retries, attempt| {
+                    queue(&["Cannot find module"], 5, max_retries).should_retry(
+                        attempt,
+                        SEC / 2,
+                        MATCH,
+                        status,
+                    )
+                };
+                assert!(!admitted(0, 1), "{status:?}: zero cap");
+                assert!(
+                    !admitted(1, 1),
+                    "{status:?}: first attempt spends a cap of 1"
+                );
+                assert!(admitted(3, 2), "{status:?}: below the cap");
+                assert!(!admitted(3, 3), "{status:?}: exhausted");
+                assert!(!admitted(3, 4), "{status:?}: past the cap");
+            }
+        }
+
+        /// The *effective* list: omission means the built-in one, `[]` means none.
+        #[test]
+        fn omitted_patterns_are_the_defaults_and_explicit_empty_is_not() {
+            let queue_of = |patterns: Option<Vec<String>>| {
+                CommandQueue::new(CommandQueueConfig::from(&OrchestratorConfig {
+                    command_queue_retry_patterns: patterns,
+                    ..OrchestratorConfig::default()
+                }))
+            };
+            let omitted = queue_of(None);
+            let long = SEC * 30;
+            assert!(omitted.should_retry(1, long, "Lock acquisition failed", exited(1)));
+            assert!(omitted.should_retry(1, SEC / 2, OTHER, exited(1)));
+            assert!(!omitted.should_retry(1, SEC * 5, OTHER, exited(1)));
+            assert!(!omitted.should_retry(1, long, OTHER, exited(1)));
+
+            let empty = queue_of(Some(Vec::new()));
+            assert!(!empty.should_retry(1, long, "Lock acquisition failed", exited(1)));
+            assert!(!empty.should_retry(1, SEC / 2, "Lock acquisition failed", exited(1)));
+        }
+
+        /// A real wait status of a real signal death, against its shell encoding.
+        #[cfg(unix)]
+        #[test]
+        fn signal_evidence_is_the_wait_status_not_the_number() {
+            let run = |script: &str| {
+                std::process::Command::new("sh")
+                    .args(["-c", script])
+                    .status()
+                    .expect("sh runs")
+            };
+            let signalled = run("kill -KILL $$");
+            let encoded = run("exit 137");
+            assert_eq!(signalled.code(), None);
+            assert_eq!(encoded.code(), Some(137));
+
+            let queue = queue(&[], 0, 2);
+            assert!(queue.should_retry(1, SEC * 30, OTHER, signalled));
+            assert!(!queue.should_retry(1, SEC * 30, OTHER, encoded));
+            assert!(!queue.should_retry(2, SEC * 30, OTHER, signalled));
+        }
+
+        /// What one streaming invocation really did.
+        #[cfg(unix)]
+        struct Run {
+            /// Child processes that started, each recorded by the child itself.
+            starts: usize,
+            /// Runner retry lines the callback received.
+            notices: Vec<String>,
+            result: Result<(ExitStatus, String)>,
+        }
+
+        /// Run `script` through the streaming helper, bounded by a hang guard.
+        #[cfg(unix)]
+        async fn stream(queue: &CommandQueue, script: &str) -> Run {
+            use std::process::Stdio;
+            let dir = tempfile::TempDir::new().unwrap();
+            let starts = dir.path().join("starts");
+            let body = format!("echo $$ >> '{}'; {script}", starts.display());
+            let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let sink = lines.clone();
+            let callback = move |line: StreamingOutputLine| {
+                let sink = sink.clone();
+                async move {
+                    if let StreamingOutputLine::Stderr(text) = line {
+                        sink.lock().unwrap().push(text);
+                    }
+                }
+            };
+            let result = tokio::time::timeout(
+                Duration::from_secs(60),
+                queue.execute_with_retry_streaming(
+                    || {
+                        let mut cmd = Command::new("sh");
+                        cmd.args(["-c", &body])
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::piped())
+                            .stderr(Stdio::piped());
+                        crate::process_manager::configure_process_group(&mut cmd);
+                        cmd
+                    },
+                    Some(callback),
+                    Some("apply"),
+                    Some("change-a"),
+                ),
+            )
+            .await
+            .expect("hang guard");
+            let notices = lines
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|line| line.starts_with("[Retry "))
+                .cloned()
+                .collect();
+            Run {
+                starts: std::fs::read_to_string(&starts)
+                    .unwrap_or_default()
+                    .lines()
+                    .count(),
+                notices,
+                result,
+            }
+        }
+
+        #[cfg(unix)]
+        async fn assert_one_retry(queue: CommandQueue, script: &str) {
+            let run = stream(&queue, script).await;
+            assert_eq!(run.starts, 2, "{script}: one replacement process");
+            assert_eq!(
+                run.notices,
+                ["[Retry 1/2] Command crashed, retrying in 0ms..."],
+                "{script}"
+            );
+            let error = run.result.expect_err("both attempts failed").to_string();
+            assert!(
+                error.contains("Command failed after 2 attempt(s)"),
+                "{script}: {error}"
+            );
+        }
+
+        #[cfg(unix)]
+        async fn assert_no_retry(queue: CommandQueue, script: &str) {
+            let run = stream(&queue, script).await;
+            assert_eq!(run.starts, 1, "{script}: no replacement process");
+            assert!(run.notices.is_empty(), "{script}: {:?}", run.notices);
+            let error = run.result.expect_err("the attempt failed").to_string();
+            assert!(
+                error.contains("Command failed after 1 attempt(s)"),
+                "{script}: {error}"
+            );
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn streaming_admits_fast_and_matching_exits() {
+            assert_one_retry(queue(&["no-such-text"], 3600, 2), "exit 3").await;
+            assert_one_retry(
+                queue(&["Cannot find module"], 0, 2),
+                "echo 'Cannot find module x' >&2; exit 3",
+            )
+            .await;
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn streaming_refuses_unmatched_and_opted_out_exits() {
+            assert_no_retry(queue(&["no-such-text"], 0, 2), "exit 1").await;
+            assert_no_retry(
+                queue(&[], 3600, 2),
+                "echo 'Cannot find module x' >&2; exit 1",
+            )
+            .await;
+            assert_no_retry(queue(&[], 3600, 2), "exit 137").await;
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn streaming_admits_a_real_signal_until_the_cap() {
+            assert_one_retry(queue(&[], 0, 2), "kill -KILL $$").await;
+            assert_no_retry(queue(&[], 0, 1), "kill -KILL $$").await;
+            assert_no_retry(queue(&[], 0, 0), "kill -KILL $$").await;
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn streaming_success_is_never_retried() {
+            let run = stream(
+                &queue(&["Cannot find module"], 3600, 3),
+                "echo 'Cannot find module x' >&2; exit 0",
+            )
+            .await;
+            assert_eq!(run.starts, 1);
+            assert!(run.notices.is_empty(), "{:?}", run.notices);
+            assert!(run.result.unwrap().0.success());
+        }
+
+        /// The helper's own inactivity kill is a signal death, under a policy that
+        /// would admit both a signal and a fast exit. It is neither.
+        ///
+        /// Paused time fires the inactivity deadline as soon as the child is idle,
+        /// possibly before its shell ran, so the spawn itself is what is counted.
+        #[cfg(unix)]
+        #[tokio::test(start_paused = true)]
+        async fn streaming_inactivity_kill_is_not_retried() {
+            use std::process::Stdio;
+            use std::sync::atomic::{AtomicUsize, Ordering};
+
+            let mut config = queue(&["Cannot find module"], 3600, 3).config;
+            config.inactivity_timeout_secs = 1;
+            config.inactivity_kill_grace_secs = 0;
+            let queue = CommandQueue::new(config);
+            let spawns = AtomicUsize::new(0);
+            let notices = Arc::new(AtomicUsize::new(0));
+            let seen = notices.clone();
+
+            let error = queue
+                .execute_with_retry_streaming(
+                    || {
+                        spawns.fetch_add(1, Ordering::SeqCst);
+                        let mut cmd = Command::new("sleep");
+                        cmd.arg("300").stdout(Stdio::piped()).stderr(Stdio::piped());
+                        crate::process_manager::configure_process_group(&mut cmd);
+                        cmd
+                    },
+                    Some(move |_line: StreamingOutputLine| {
+                        seen.fetch_add(1, Ordering::SeqCst);
+                        std::future::ready(())
+                    }),
+                    Some("apply"),
+                    Some("change-a"),
+                )
+                .await
+                .expect_err("an inactivity kill is a failure")
+                .to_string();
+
+            assert_eq!(spawns.load(Ordering::SeqCst), 1);
+            assert_eq!(notices.load(Ordering::SeqCst), 0, "no retry notice");
+            assert!(
+                error.contains(
+                    "Command terminated by inactivity timeout after 1s \
+                     (operation: apply, change_id: change-a), \
+                     terminated by signal (no exit code)"
+                ),
+                "{error}"
+            );
+        }
+
+        /// After an inactivity timeout a numerical failure is still the timeout's
+        /// result, and a success is still a success.
+        #[cfg(unix)]
+        #[tokio::test]
+        #[cfg_attr(not(feature = "heavy-tests"), ignore)]
+        async fn streaming_inactivity_owns_numerical_failures_and_keeps_success() {
+            let mut config = queue(&["Cannot find module"], 3600, 3).config;
+            config.inactivity_timeout_secs = 1;
+            config.inactivity_kill_grace_secs = 0;
+            let queue = CommandQueue::new(config);
+
+            let failed = stream(&queue, "trap 'exit 3' TERM; sleep 300 & wait").await;
+            assert_eq!(failed.starts, 1);
+            assert!(failed.notices.is_empty(), "{:?}", failed.notices);
+            let error = failed.result.expect_err("a failure").to_string();
+            assert!(
+                error.contains("inactivity timeout") && error.contains("exit code 3"),
+                "{error}"
+            );
+
+            let ok = stream(&queue, "trap 'exit 0' TERM; sleep 300 & wait").await;
+            assert_eq!(ok.starts, 1);
+            assert!(ok.notices.is_empty(), "{:?}", ok.notices);
+            assert!(ok.result.expect("success handling is kept").0.success());
+        }
     }
 }
