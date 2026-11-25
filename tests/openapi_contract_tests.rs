@@ -335,6 +335,7 @@ fn contract_errors(doc: &Value) -> Vec<String> {
     errors.extend(command_vocabulary_errors(doc));
     errors.extend(error_code_errors(doc));
     errors.extend(event_vocabulary_errors(doc));
+    errors.extend(event_gap_errors(doc));
     errors.extend(reference_errors(doc));
     errors.extend(required_member_errors(doc));
     errors.extend(payload_errors(doc));
@@ -528,6 +529,53 @@ fn event_vocabulary_errors(doc: &Value) -> Vec<String> {
     }
     if !categories.contains("gap") {
         errors.push("the replay-gap category is what tells a client to resnapshot".into());
+    }
+    errors
+}
+
+/// Both stream transports publish how a gap changes the stream's lifetime.
+///
+/// The two gap conditions differ only in what follows the envelope, so a client
+/// author who cannot read that difference here would either wait forever on an
+/// ended stream or drop a live one.
+fn event_gap_errors(doc: &Value) -> Vec<String> {
+    const TRANSPORTS: &[(&str, &str, &[&str])] = &[
+        (
+            "/api/v2/events",
+            "200",
+            &[
+                "is the final application event and the response body then ends",
+                "initial cursor the stream stays open",
+            ],
+        ),
+        (
+            "/api/v2/ws",
+            "101",
+            &[
+                "is the final application frame and the session then ends",
+                "no particular close code or handshake",
+                "initial cursor the session stays open",
+            ],
+        ),
+    ];
+    const SHARED: &[&str] = &[
+        "replay_gap",
+        "live receiver overrun",
+        "without waiting for another publication",
+        "GET /api/v2/state",
+        "before applying further events",
+        "reconnect with that snapshot's `instance_id` and `event_sequence`",
+    ];
+    let mut errors = Vec::new();
+    for (path, status, specific) in TRANSPORTS {
+        let description = doc["paths"][*path]["get"]["responses"][*status]["description"]
+            .as_str()
+            .unwrap_or_default();
+        for phrase in SHARED.iter().chain(specific.iter()) {
+            if !description.contains(phrase) {
+                errors.push(format!("{path} does not publish `{phrase}`"));
+            }
+        }
     }
     errors
 }
@@ -982,6 +1030,11 @@ fn the_error_code_enum_covers_every_typed_error() {
 #[test]
 fn command_outcome_and_event_vocabularies_are_complete() {
     assert_eq!(event_vocabulary_errors(&generated()), Vec::<String>::new());
+}
+
+#[test]
+fn both_event_transports_publish_the_terminal_live_gap_and_its_recovery() {
+    assert_eq!(event_gap_errors(&generated()), Vec::<String>::new());
 }
 
 #[test]
@@ -2106,6 +2159,22 @@ fn incomplete_contracts_are_rejected_and_the_failure_names_what_is_missing() {
                     .as_array_mut()
                     .unwrap()
                     .retain(|member| member != "gap");
+            }),
+        ),
+        (
+            "the SSE terminal-gap contract is dropped",
+            "/api/v2/events does not publish",
+            Box::new(|doc| {
+                doc["paths"]["/api/v2/events"]["get"]["responses"]["200"]["description"] =
+                    json!("Ordered events with `gap` semantics.");
+            }),
+        ),
+        (
+            "the WebSocket terminal-gap contract is dropped",
+            "/api/v2/ws does not publish",
+            Box::new(|doc| {
+                doc["paths"]["/api/v2/ws"]["get"]["responses"]["101"]["description"] =
+                    json!("Ordered events with `gap` semantics.");
             }),
         ),
         (

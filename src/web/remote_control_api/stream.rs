@@ -6,6 +6,12 @@
 //! makes the seam lossless — an event published between the two steps arrives on
 //! the live feed instead of vanishing.
 //!
+//! Two different conditions produce a `replay_gap`, and only one of them is
+//! terminal. An unusable *initial cursor* is answered with a gap and the stream
+//! stays open for live delivery. A *live overrun* — the subscriber fell behind
+//! the fan-out buffer — is answered with one gap as the final envelope, and then
+//! the stream ends: anything delivered after a hole would be out of contract.
+//!
 //! Neither transport accepts a token anywhere but the `Authorization` header,
 //! which is why neither is usable from browser-native `EventSource`/`WebSocket`.
 //! The browser dashboard stays on legacy `/ws`.
@@ -63,7 +69,10 @@ fn initial_events(projection: &Projection, params: &StreamParams) -> Vec<EventEn
 }
 
 /// Merge a replay burst with the live feed, suppressing sequences already replayed.
-fn event_stream(
+///
+/// A live overrun ends the stream: one gap envelope, then end-of-stream on the
+/// very next poll, without waiting for another publication.
+pub(super) fn event_stream(
     projection: std::sync::Arc<Projection>,
     params: StreamParams,
 ) -> impl Stream<Item = EventEnvelope> {
@@ -72,30 +81,29 @@ fn event_stream(
     let replayed = initial_events(&projection, &params);
     let already_sent: HashSet<u64> = replayed.iter().map(|e| e.event_sequence).collect();
 
-    let live = stream::unfold(
-        (rx, projection, already_sent),
-        |(mut rx, projection, already_sent)| async move {
-            loop {
-                match rx.recv().await {
-                    Ok(event) => {
-                        if already_sent.contains(&event.event_sequence) {
-                            continue;
-                        }
-                        return Some((event, (rx, projection, already_sent)));
+    // `None` is the state after a live overrun: the receiver is already dropped
+    // and the only thing left to report is end-of-stream.
+    let live = stream::unfold(Some((rx, projection, already_sent)), |state| async move {
+        let (mut rx, projection, already_sent) = state?;
+        loop {
+            match rx.recv().await {
+                Ok(event) => {
+                    if already_sent.contains(&event.event_sequence) {
+                        continue;
                     }
-                    Err(RecvError::Lagged(skipped)) => {
-                        // The subscriber fell behind the fan-out buffer, so the
-                        // ordering guarantee is broken for this client. Say so
-                        // rather than silently delivering a hole.
-                        debug!("v2 event subscriber lagged by {skipped} events");
-                        let gap = projection.gap_envelope(0);
-                        return Some((gap, (rx, projection, already_sent)));
-                    }
-                    Err(RecvError::Closed) => return None,
+                    return Some((event, Some((rx, projection, already_sent))));
                 }
+                Err(RecvError::Lagged(skipped)) => {
+                    // The subscriber fell behind the fan-out buffer, so the
+                    // ordering guarantee is broken for this client. Say so
+                    // and stop, rather than delivering events past a hole.
+                    debug!("v2 event subscriber lagged by {skipped} events");
+                    return Some((projection.gap_envelope(0), None));
+                }
+                Err(RecvError::Closed) => return None,
             }
-        },
-    );
+        }
+    });
 
     stream::iter(replayed).chain(live)
 }
@@ -117,8 +125,14 @@ fn event_stream(
         (
             status = 200,
             description = "Ordered SSE stream read with fetch() response streaming. Each `data:` \
-                           frame is one EventEnvelope; a `gap` category means the requested cursor \
-                           is no longer replayable and the client must re-read GET /api/v2/state.",
+                           frame is one EventEnvelope; a `gap` category (`replay_gap`) means the \
+                           client cannot continue from its position and must re-read \
+                           GET /api/v2/state before \
+                           applying further events. For an unusable initial cursor the stream stays \
+                           open for live delivery after the gap. For a live receiver overrun the gap \
+                           is the final application event and the response body then ends without \
+                           waiting for another publication; reconnect with that snapshot's \
+                           `instance_id` and `event_sequence` (as `after_sequence`).",
             body = super::dto::EventEnvelope,
             content_type = "text/event-stream"
         ),
@@ -167,7 +181,14 @@ pub async fn events(
         (
             status = 101,
             description = "Switching protocols. Every subsequent text frame is one EventEnvelope, \
-                           in the same order and with the same `gap` semantics as the SSE stream."
+                           in the same order as the SSE stream; a `gap` category (`replay_gap`) \
+                           means the client cannot continue from its position and must re-read \
+                           GET /api/v2/state before applying further events. For an unusable initial \
+                           cursor the session stays open for live delivery after the gap. For a live \
+                           receiver overrun the gap is the final application frame and the session \
+                           then ends without waiting for another publication, with no particular \
+                           close code or handshake; reconnect with that snapshot's `instance_id` and \
+                           `event_sequence` (as `after_sequence`)."
         ),
         (status = 401, description = "Missing bearer header, or credentials in query/subprotocol", body = super::dto::ApiError)
     )

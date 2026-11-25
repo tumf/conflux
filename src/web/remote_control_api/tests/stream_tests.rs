@@ -4,17 +4,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::http::StatusCode;
-use futures_util::StreamExt;
+use futures_util::{FutureExt, StreamExt};
 use serde_json::json;
 use tokio_tungstenite::tungstenite;
 
 use crate::events::LogEntry;
 use crate::web::remote_control_api::auth::RemoteControlAuth;
-use crate::web::remote_control_api::dto::EventEnvelope;
-use crate::web::remote_control_api::projection::Projection;
+use crate::web::remote_control_api::dto::{EventCategory, EventEnvelope, MAX_EVENTS};
+use crate::web::remote_control_api::projection::{Projection, EVENT_CHANNEL_CAPACITY};
+use crate::web::remote_control_api::stream::{event_stream, StreamParams};
 use crate::web::remote_control_api::{router, RemoteControlState};
 
-use super::{get, harness, send, snapshot_with, RecordingExecutor};
+use super::{get, harness, send, snapshot_with, status_and_json, RecordingExecutor};
 
 const TOKEN: &str = "stream-token";
 
@@ -149,12 +150,17 @@ async fn serve(token: Option<&str>) -> (String, Arc<Projection>) {
         RecordingExecutor::new(),
     ));
 
+    (serve_router(app).await, projection)
+}
+
+/// Serve one router on an ephemeral loopback port.
+async fn serve_router(app: axum::Router) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
-    (format!("{addr}"), projection)
+    format!("{addr}")
 }
 
 #[tokio::test]
@@ -264,8 +270,6 @@ async fn a_disconnecting_client_does_not_disturb_the_projection() {
 /// retained replay included — ends on that poll, with no second notification.
 #[tokio::test]
 async fn sse_shutdown_precancelled() {
-    use futures_util::FutureExt;
-
     for retained in [true, false] {
         let projection = Arc::new(Projection::new());
         if retained {
@@ -297,5 +301,318 @@ async fn sse_shutdown_precancelled() {
             matches!(first, Some(None)),
             "retained={retained}: the first poll must be end-of-body, got {first:?}"
         );
+    }
+}
+
+// ── Terminal live gap ────────────────────────────────────────────────────────
+
+/// Hang safeguard only. Reaching it fails the test; it never stands in for EOF.
+const HANG: Duration = Duration::from_secs(30);
+
+/// Publish `count` events without yielding, so no subscriber task can drain them.
+fn publish(projection: &Projection, count: usize) {
+    for i in 0..count {
+        projection.apply_log(LogEntry::info(format!("burst {i}")));
+    }
+}
+
+/// Overrun a subscriber that has drained everything published so far.
+fn overrun(projection: &Projection) {
+    publish(projection, EVENT_CHANNEL_CAPACITY + 1);
+}
+
+fn cursor(after_sequence: u64, instance_id: Option<&str>) -> StreamParams {
+    StreamParams {
+        after_sequence: Some(after_sequence),
+        instance_id: instance_id.map(str::to_string),
+    }
+}
+
+/// The wire fields of the live gap, with `current` as the sequence it carries.
+fn assert_live_gap(gap: &EventEnvelope, projection: &Projection, current: u64) {
+    assert_eq!(gap.category, EventCategory::Gap);
+    assert_eq!(gap.event_type, "replay_gap");
+    assert_eq!(gap.instance_id, projection.instance_id());
+    assert_eq!(gap.event_sequence, current);
+    assert_eq!(gap.state_revision, projection.revision());
+    assert_eq!(gap.change_id, None);
+    assert_eq!(
+        gap.payload,
+        json!({
+            "requested_after": 0,
+            "oldest_retained": 1,
+            "recover_with": "GET /api/v2/state",
+        })
+    );
+}
+
+/// Initial cursors that cannot be replayed, against a ring that has overflowed.
+fn unusable_cursors() -> [(&'static str, String); 3] {
+    [
+        ("old", "after_sequence=1".to_string()),
+        ("future", format!("after_sequence={}", MAX_EVENTS * 10)),
+        (
+            "wrong instance",
+            format!("after_sequence={MAX_EVENTS}&instance_id={}", "0".repeat(32)),
+        ),
+    ]
+}
+
+/// One persistent SSE reader: unlike [`read_sse_frames`] it keeps the body open
+/// across reads and reports true end-of-body separately from a hang.
+struct SseReader {
+    body: axum::body::BodyDataStream,
+    buffer: String,
+}
+
+impl SseReader {
+    async fn open(router: &axum::Router, query: &str) -> Self {
+        let response = send(router, get(&format!("/api/v2/events?{query}"), Some(TOKEN))).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        Self {
+            body: response.into_body().into_data_stream(),
+            buffer: String::new(),
+        }
+    }
+
+    /// The next envelope, or `None` at real end-of-body.
+    async fn next(&mut self) -> Option<EventEnvelope> {
+        loop {
+            while let Some(end) = self.buffer.find("\n\n") {
+                let frame: String = self.buffer.drain(..end + 2).collect();
+                let data = frame.lines().find_map(|line| line.strip_prefix("data: "));
+                if let Some(data) = data {
+                    return Some(serde_json::from_str(data).expect("an envelope"));
+                }
+            }
+            match tokio::time::timeout(HANG, self.body.next())
+                .await
+                .expect("the SSE body neither produced data nor ended")
+            {
+                Some(chunk) => self
+                    .buffer
+                    .push_str(&String::from_utf8_lossy(&chunk.expect("a readable body"))),
+                None => {
+                    assert_eq!(self.buffer, "", "the body ended inside a frame");
+                    return None;
+                }
+            }
+        }
+    }
+
+    /// Whether the body is open with nothing deliverable right now.
+    fn is_idle(&mut self) -> bool {
+        self.buffer.is_empty() && self.body.next().now_or_never().is_none()
+    }
+}
+
+type WsClient =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn open_ws(addr: &str, query: &str) -> WsClient {
+    let request = tungstenite::handshake::client::Request::builder()
+        .uri(format!("ws://{addr}/api/v2/ws?{query}"))
+        .header("host", addr)
+        .header("connection", "Upgrade")
+        .header("upgrade", "websocket")
+        .header("sec-websocket-version", "13")
+        .header(
+            "sec-websocket-key",
+            tungstenite::handshake::client::generate_key(),
+        )
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .body(())
+        .unwrap();
+    tokio_tungstenite::connect_async(request).await.unwrap().0
+}
+
+/// The next envelope, or `None` once the session is over.
+///
+/// A Close frame, EOF, and a peer disconnect all count as the end — the contract
+/// promises no close handshake. A hang does not.
+async fn next_ws(socket: &mut WsClient) -> Option<EventEnvelope> {
+    loop {
+        match tokio::time::timeout(HANG, socket.next())
+            .await
+            .expect("the WebSocket session neither produced data nor ended")
+        {
+            Some(Ok(tungstenite::Message::Text(text))) => {
+                return Some(serde_json::from_str(&text).expect("an envelope"));
+            }
+            Some(Ok(tungstenite::Message::Ping(_) | tungstenite::Message::Pong(_))) => {}
+            Some(Ok(tungstenite::Message::Close(_))) | Some(Err(_)) | None => return None,
+            Some(Ok(other)) => panic!("unexpected application frame: {other:?}"),
+        }
+    }
+}
+
+/// What a reference client does with a gap: read the snapshot and adopt its cursor.
+async fn resnapshot(router: &axum::Router) -> (u64, String) {
+    let (status, state) =
+        status_and_json(send(router, get("/api/v2/state", Some(TOKEN))).await).await;
+    assert_eq!(status, StatusCode::OK);
+    let sequence = state["event_sequence"].as_u64().unwrap();
+    let instance_id = state["instance_id"].as_str().unwrap();
+    (
+        sequence,
+        format!("after_sequence={sequence}&instance_id={instance_id}"),
+    )
+}
+
+#[test]
+fn a_live_overrun_yields_one_gap_and_then_ends_the_generator() {
+    // Ending must not depend on a publication, and must not be undone by one.
+    for publish_after_gap in [false, true] {
+        let projection = Arc::new(Projection::new());
+        publish(&projection, 1);
+        let mut events = Box::pin(event_stream(projection.clone(), cursor(0, None)));
+        let first = events.next().now_or_never().flatten().unwrap();
+        assert_eq!(first.event_sequence, 1);
+
+        overrun(&projection);
+        let gap = events.next().now_or_never().flatten().unwrap();
+        assert_live_gap(&gap, &projection, 2 + EVENT_CHANNEL_CAPACITY as u64);
+
+        if publish_after_gap {
+            publish(&projection, 1);
+        }
+        assert!(
+            matches!(events.next().now_or_never(), Some(None)),
+            "publish_after_gap={publish_after_gap}: the poll after the gap must be end-of-stream"
+        );
+    }
+}
+
+#[test]
+fn a_full_but_not_overrun_live_buffer_is_delivered_in_order_and_stays_open() {
+    let projection = Arc::new(Projection::new());
+    publish(&projection, 1);
+    let mut events = Box::pin(event_stream(projection.clone(), cursor(0, None)));
+    publish(&projection, EVENT_CHANNEL_CAPACITY);
+
+    for expected in 1..=1 + EVENT_CHANNEL_CAPACITY as u64 {
+        let event = events.next().now_or_never().flatten().unwrap();
+        assert_eq!(event.category, EventCategory::Log);
+        assert_eq!(event.event_sequence, expected);
+    }
+    assert!(events.next().now_or_never().is_none(), "the stream is open");
+}
+
+#[test]
+fn an_overrun_while_the_replay_burst_is_being_read_still_ends_with_one_gap() {
+    let projection = Arc::new(Projection::new());
+    publish(&projection, 3);
+    let mut events = Box::pin(event_stream(projection.clone(), cursor(0, None)));
+    overrun(&projection);
+
+    for expected in 1..=3 {
+        let event = events.next().now_or_never().flatten().unwrap();
+        assert_eq!(event.event_sequence, expected);
+    }
+    let gap = events.next().now_or_never().flatten().unwrap();
+    assert_live_gap(&gap, &projection, 4 + EVENT_CHANNEL_CAPACITY as u64);
+    assert!(matches!(events.next().now_or_never(), Some(None)));
+}
+
+#[tokio::test]
+async fn an_sse_overrun_ends_the_body_after_the_gap_and_recovers_from_the_snapshot() {
+    let h = harness(Some(TOKEN), &[]);
+    publish(&h.projection, 1);
+    let mut reader = SseReader::open(&h.router, "after_sequence=0").await;
+    assert_eq!(reader.next().await.unwrap().event_sequence, 1);
+
+    overrun(&h.projection);
+    let gap = reader.next().await.expect("the gap precedes end-of-body");
+    assert_live_gap(&gap, &h.projection, 2 + EVENT_CHANNEL_CAPACITY as u64);
+    assert_eq!(reader.next().await, None, "the gap is the final event");
+
+    // One event lands between the snapshot and the reconnect, one after it.
+    let (sequence, query) = resnapshot(&h.router).await;
+    publish(&h.projection, 1);
+    let mut reader = SseReader::open(&h.router, &query).await;
+    publish(&h.projection, 1);
+    for expected in [sequence + 1, sequence + 2] {
+        let event = reader.next().await.unwrap();
+        assert_eq!(event.category, EventCategory::Log);
+        assert_eq!(event.event_sequence, expected);
+    }
+    assert!(
+        reader.is_idle(),
+        "nothing is duplicated and the body is open"
+    );
+}
+
+#[tokio::test]
+async fn a_websocket_overrun_ends_the_session_after_the_gap_and_recovers_from_the_snapshot() {
+    let h = harness(Some(TOKEN), &[]);
+    let addr = serve_router(h.router.clone()).await;
+    publish(&h.projection, 1);
+    let mut socket = open_ws(&addr, "after_sequence=0").await;
+    // Reading a retained event proves the server side has subscribed.
+    assert_eq!(next_ws(&mut socket).await.unwrap().event_sequence, 1);
+
+    // This runtime is current-thread, so the server task cannot run meanwhile.
+    overrun(&h.projection);
+    let gap = next_ws(&mut socket)
+        .await
+        .expect("the gap precedes the end");
+    assert_live_gap(&gap, &h.projection, 2 + EVENT_CHANNEL_CAPACITY as u64);
+    assert_eq!(
+        next_ws(&mut socket).await,
+        None,
+        "the gap is the last frame"
+    );
+
+    let (sequence, query) = resnapshot(&h.router).await;
+    publish(&h.projection, 1);
+    let mut socket = open_ws(&addr, &query).await;
+    let replayed = next_ws(&mut socket).await.unwrap();
+    assert_eq!(replayed.event_sequence, sequence + 1);
+    publish(&h.projection, 2);
+    for expected in [sequence + 2, sequence + 3] {
+        let event = next_ws(&mut socket).await.unwrap();
+        assert_eq!(event.category, EventCategory::Log);
+        assert_eq!(event.event_sequence, expected);
+    }
+    socket.close(None).await.unwrap();
+}
+
+#[tokio::test]
+async fn an_unusable_initial_cursor_signals_a_gap_and_stays_live_over_sse() {
+    for (case, query) in unusable_cursors() {
+        let h = harness(Some(TOKEN), &[]);
+        publish(&h.projection, MAX_EVENTS + 5);
+        let mut reader = SseReader::open(&h.router, &query).await;
+
+        let gap = reader.next().await.unwrap();
+        assert_eq!(gap.event_type, "replay_gap", "{case}");
+        assert!(
+            reader.is_idle(),
+            "{case}: the body stays open after the gap"
+        );
+
+        publish(&h.projection, 1);
+        let live = reader.next().await.unwrap();
+        assert_eq!(live.category, EventCategory::Log, "{case}");
+        assert_eq!(live.event_sequence, gap.event_sequence + 1, "{case}");
+    }
+}
+
+#[tokio::test]
+async fn an_unusable_initial_cursor_signals_a_gap_and_stays_live_over_websocket() {
+    for (case, query) in unusable_cursors() {
+        let h = harness(Some(TOKEN), &[]);
+        let addr = serve_router(h.router.clone()).await;
+        publish(&h.projection, MAX_EVENTS + 5);
+        let mut socket = open_ws(&addr, &query).await;
+
+        let gap = next_ws(&mut socket).await.unwrap();
+        assert_eq!(gap.event_type, "replay_gap", "{case}");
+
+        publish(&h.projection, 1);
+        let live = next_ws(&mut socket).await.unwrap();
+        assert_eq!(live.category, EventCategory::Log, "{case}");
+        assert_eq!(live.event_sequence, gap.event_sequence + 1, "{case}");
+        socket.close(None).await.unwrap();
     }
 }
