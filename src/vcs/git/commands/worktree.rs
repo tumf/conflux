@@ -2181,6 +2181,32 @@ mod tests {
         std::fs::set_permissions(path, permissions).unwrap();
     }
 
+    /// Write an executable script that the code under test will exec.
+    ///
+    /// Writing it in this process would open a writer on the script's inode,
+    /// and a child forked by a concurrent test in that window keeps the writer
+    /// until it execs, so the first exec can fail with ETXTBSY. A `cp` child
+    /// creates the target instead: its writer lives only in that child, which
+    /// is reaped before the script can run.
+    #[cfg(unix)]
+    fn write_executable_script(path: &Path, content: &str) {
+        let staging = TempDir::new().unwrap();
+        let source = staging.path().join("script");
+        std::fs::write(&source, content).unwrap();
+        let status = std::process::Command::new("cp")
+            .arg(&source)
+            .arg(path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "cp of test script failed: {status}");
+        set_executable(path);
+    }
+
+    #[cfg(not(unix))]
+    fn write_executable_script(path: &Path, content: &str) {
+        std::fs::write(path, content).unwrap();
+    }
+
     async fn init_test_repo(temp_dir: &TempDir) {
         let init = Command::new("git")
             .args(["init", "-b", "main"])
@@ -2234,13 +2260,7 @@ mod tests {
         let teardown_dir = worktree_path.join(".wt");
         std::fs::create_dir_all(&teardown_dir).unwrap();
         let teardown_script = teardown_dir.join("teardown");
-        std::fs::write(
-            &teardown_script,
-            "#!/bin/sh\nif [ \"$ROOT_WORKTREE_PATH\" = \"\" ]; then exit 9; fi\npwd > .teardown-cwd\nprintf 'ok' > .teardown-ran\n",
-        )
-        .unwrap();
-        #[cfg(unix)]
-        set_executable(&teardown_script);
+        write_executable_script(&teardown_script, "#!/bin/sh\nif [ \"$ROOT_WORKTREE_PATH\" = \"\" ]; then exit 9; fi\npwd > .teardown-cwd\nprintf 'ok' > .teardown-ran\n");
 
         worktree_remove(temp_dir.path(), worktree_path.to_str().unwrap())
             .await
@@ -2268,9 +2288,7 @@ mod tests {
         let teardown_dir = worktree_path.join(".wt");
         std::fs::create_dir_all(&teardown_dir).unwrap();
         let teardown_script = teardown_dir.join("teardown");
-        std::fs::write(&teardown_script, "#!/bin/sh\nprintf 'boom' 1>&2\nexit 13\n").unwrap();
-        #[cfg(unix)]
-        set_executable(&teardown_script);
+        write_executable_script(&teardown_script, "#!/bin/sh\nprintf 'boom' 1>&2\nexit 13\n");
 
         let err = worktree_remove(temp_dir.path(), worktree_path.to_str().unwrap())
             .await
@@ -2304,9 +2322,7 @@ mod tests {
         let teardown_dir = worktree_path.join(".wt");
         std::fs::create_dir_all(&teardown_dir).unwrap();
         let teardown_script = teardown_dir.join("teardown");
-        std::fs::write(&teardown_script, "#!/bin/sh\nexit 99\n").unwrap();
-        #[cfg(unix)]
-        set_executable(&teardown_script);
+        write_executable_script(&teardown_script, "#!/bin/sh\nexit 99\n");
 
         worktree_remove_with_options(
             temp_dir.path(),
@@ -2562,13 +2578,7 @@ mod tests {
         let wt_dir = repo_root.join(".wt");
         std::fs::create_dir_all(&wt_dir).expect("create .wt");
         let script = wt_dir.join("setup");
-        std::fs::write(&script, format!("#!/bin/sh\n{}\n", body)).expect("write setup");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
-                .expect("chmod setup");
-        }
+        write_executable_script(&script, &format!("#!/bin/sh\n{}\n", body));
     }
 
     #[tokio::test]
