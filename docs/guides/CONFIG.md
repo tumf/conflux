@@ -128,10 +128,10 @@ Command templates support these placeholders:
 | `propose_command` | string | No | unset | Enables proposal creation command |
 | `worktree_command` | string | No | unset | Enables proposal worktree command |
 | `command_queue_stagger_delay_ms` | integer | No | `2000` | Delay between command starts |
-| `command_queue_max_retries` | integer | No | `2` | Retry count for command failures |
+| `command_queue_max_retries` | integer | No | `2` | Attempt limit for ordinary exits and signal terminations: attempts are numbered from 1 and another one starts only while the current number is below the limit. `0` and `1` disable these retries |
 | `command_queue_retry_delay_ms` | integer | No | `5000` | Delay between command retries |
-| `command_queue_retry_patterns` | string[] | No | built-in regex list | Regexes that trigger retry |
-| `command_queue_retry_if_duration_under_secs` | integer | No | `5` | Retry only for quick failures |
+| `command_queue_retry_patterns` | string[] | No | built-in regex list | Regexes matched against stderr of a numerical nonzero exit. Omitted uses the built-in list; an explicit `[]` disables every retry of numerical exits, fast ones included. See [Command Retries](#command-retries) |
+| `command_queue_retry_if_duration_under_secs` | integer | No | `5` | With a nonempty pattern list, also retry a numerical nonzero exit that took strictly less than this, matched or not. `0` disables the duration rule |
 | `acceptance_max_continues` | integer | No | `10` | CONTINUE verdict retry cap |
 | `command_inactivity_timeout_secs` | integer | No | `900` | `0` disables inactivity timeout |
 | `command_inactivity_kill_grace_secs` | integer | No | `5` | Grace period before force kill |
@@ -142,6 +142,26 @@ Command templates support these placeholders:
 | `command_strict_process_cleanup` | boolean | No | `true` | Sweeps the full process group after completion and verifies that no members remain |
 | `lifecycle_integration` | object | No | unset | External lifecycle adapter (observability only) |
 | `judge_commands` | object | No | unset | Purpose-scoped judge commands (shadow observers only) |
+
+### Command Retries
+
+A completed command that exits on its own is retried by one rule, whichever
+caller ran it, while its attempt number (counted from 1) is below
+`command_queue_max_retries`:
+
+| How the child ended | Retried |
+|---|---|
+| Exit code `0` | Never |
+| Numerical nonzero exit, effective pattern list nonempty | When a `command_queue_retry_patterns` regex matches stderr, or the attempt took strictly less than `command_queue_retry_if_duration_under_secs` |
+| Numerical nonzero exit, `command_queue_retry_patterns: []` | Never, however fast it failed or whatever it printed |
+| Genuine Unix signal termination | Yes, independently of the patterns and the threshold |
+
+A shell-encoded `128 + signal` value such as `137` is a numerical exit, not a
+signal. A stop, shutdown, or runtime limit is never retried as a signal, even
+though it ends the process with one. An inactivity timeout follows
+`command_inactivity_timeout_max_retries` only; the legacy queue streaming helper
+does not retry an inactivity kill at all. The retry notice keeps its historical
+`crash` label for every admitted non-inactivity retry.
 
 ## Storage Roots
 

@@ -134,6 +134,9 @@ struct ScopeEntry {
     unproven_pids: Vec<u32>,
     /// Last actionable cleanup diagnostic recorded for this execution.
     detail: Option<String>,
+    /// [`RunCommandScope::force_stop_change`] signalled this execution, so the
+    /// signal its leader died of is a stop and not a failure of the command.
+    force_stopped: bool,
 }
 
 impl ScopeEntry {
@@ -368,13 +371,18 @@ impl RunCommandScope {
         budget: Duration,
     ) -> ChangeForceStopReport {
         let targets: Vec<(u64, ScopeEntry)> = {
-            let state = self.lock();
+            let mut state = self.lock();
             state
                 .entries
-                .iter()
+                .iter_mut()
                 .filter(|(_, entry)| entry.change_id.as_deref() == Some(change_id))
                 .filter(|(_, entry)| !entry.unproven_pids.is_empty())
-                .map(|(id, entry)| (*id, entry.clone()))
+                .map(|(id, entry)| {
+                    // Recorded before any signal, so the runner that reaps the
+                    // leader can never observe the kill without its cause.
+                    entry.force_stopped = true;
+                    (*id, entry.clone())
+                })
                 .collect()
         };
 
@@ -444,6 +452,7 @@ impl RunCommandScope {
                 phase: ExecutionPhase::WaitingToSpawn,
                 unproven_pids: Vec::new(),
                 detail: None,
+                force_stopped: false,
             },
         );
         drop(state);
@@ -1201,6 +1210,15 @@ impl ScopeExecution {
         self.scope.is_closed()
     }
 
+    /// Whether a targeted force-stop signalled this execution's process group.
+    fn is_force_stopped(&self) -> bool {
+        self.scope
+            .lock()
+            .entries
+            .get(&self.id)
+            .is_some_and(|entry| entry.force_stopped)
+    }
+
     fn cancel_token(&self) -> tokio_util::sync::CancellationToken {
         self.scope.cancel_token()
     }
@@ -1809,9 +1827,12 @@ impl AiCommandRunner {
     /// # Retry Behaviour
     ///
     /// Retries are governed by the `CommandQueueConfig`:
-    /// - Error pattern matching (`retry_error_patterns`)
-    /// - Short execution duration (`retry_if_duration_under_secs`)
-    /// - Non-zero exit code (agent crash)
+    /// - A numerical nonzero exit qualifies only with a nonempty
+    ///   `retry_error_patterns`, and then on a stderr match or a duration under
+    ///   `retry_if_duration_under_secs`
+    /// - A genuine Unix signal termination qualifies regardless of both
+    /// - Runner-controlled stop, shutdown, runtime-limit, and inactivity endings
+    ///   are never classified as either; inactivity has its own retry budget
     ///
     /// Retry notifications are emitted as stderr lines on the output channel.
     pub async fn execute_streaming_with_retry(
@@ -2946,10 +2967,32 @@ impl AiCommandRunner {
                     let exit_code = status.code().unwrap_or(-1);
                     let duration = start_time.elapsed();
 
+                    // A targeted force-stop kills the group before it cancels the
+                    // task, so its SIGKILL reaches this branch as an ordinary
+                    // exit. It is a stop: classify nothing and spawn nothing. The
+                    // invocation stays open for the cancellation expected next,
+                    // but only for the retry delay it used to sleep out: past
+                    // that the caller reads a cancelled, unsuccessful command.
+                    if scope_execution
+                        .as_ref()
+                        .is_some_and(ScopeExecution::is_force_stopped)
+                    {
+                        let _ = race_with_cancel(
+                            tokio::time::sleep(Duration::from_millis(retry_delay_ms)),
+                            &mut cancel_rx_opt,
+                            &mut cancel_observed,
+                            scoped,
+                        )
+                        .await;
+                        final_exit_status = Some(status);
+                        final_termination = CommandTermination::Cancelled;
+                        break 'retry;
+                    }
+
                     // Shutdown suppresses the ordinary retry branch as well: an
                     // observed closure is checked before the delay and again at
                     // final spawn admission.
-                    if command_queue.should_retry(attempt, duration, &stderr_collected, exit_code)
+                    if command_queue.should_retry(attempt, duration, &stderr_collected, status)
                         && !scope_execution
                             .as_ref()
                             .is_some_and(ScopeExecution::is_shutdown)
@@ -3740,8 +3783,8 @@ mod tests {
             stagger_delay_ms: 0,
             max_retries: 2,
             retry_delay_ms: 300,
-            retry_error_patterns: vec![],
-            retry_if_duration_under_secs: 5, // treat short exits as retryable
+            retry_error_patterns: vec!["retry-fixture".to_string()],
+            retry_if_duration_under_secs: 0,
             inactivity_timeout_secs: 0,
             inactivity_kill_grace_secs: 5,
             inactivity_timeout_max_retries: 0,
@@ -3761,7 +3804,7 @@ mod tests {
         // sleep 30 stays in the same PGID as sh and is the "orphan candidate" we verify
         // is killed by the retry cleanup before the next attempt begins.
         let cmd = format!(
-            "echo $$ >> {path}; sleep 30 >/dev/null 2>&1 </dev/null & exit 1",
+            "echo $$ >> {path}; echo retry-fixture >&2; sleep 30 >/dev/null 2>&1 </dev/null & exit 1",
             path = pgid_path
         );
 
@@ -3929,10 +3972,9 @@ mod tests {
                 stagger_delay_ms: 0,
                 max_retries: 5,
                 retry_delay_ms: 300,
-                retry_error_patterns: vec![],
-                // Treat the fast failing exit as retryable, so an unscoped run
-                // would keep going.
-                retry_if_duration_under_secs: 30,
+                // The failing exit matches, so an unscoped run would keep going.
+                retry_error_patterns: vec!["retry-fixture".to_string()],
+                retry_if_duration_under_secs: 0,
                 inactivity_timeout_secs: 0,
                 inactivity_kill_grace_secs: 1,
                 inactivity_timeout_max_retries: 0,
@@ -3941,7 +3983,10 @@ mod tests {
             };
             let (runner, scope) = scoped_runner(config, Arc::new(Mutex::new(None)));
 
-            let command = format!("echo attempt >> {}; exit 1", attempts.display());
+            let command = format!(
+                "echo attempt >> {}; echo retry-fixture >&2; exit 1",
+                attempts.display()
+            );
             let (mut handle, mut rx) = runner
                 .execute_streaming_with_retry(&command, None, Some("apply"), Some("change-a"))
                 .await
@@ -4409,7 +4454,8 @@ mod tests {
                 // Counts attempts: 3 admits two retries.
                 max_retries: 3,
                 retry_delay_ms,
-                retry_error_patterns: vec![],
+                // Failing fixtures print this marker, so every exit 3 is eligible.
+                retry_error_patterns: vec!["retry-fixture".to_string()],
                 retry_if_duration_under_secs: 0,
                 inactivity_timeout_secs: 0,
                 inactivity_kill_grace_secs: 1,
@@ -4569,7 +4615,10 @@ mod tests {
             let dir = tempfile::TempDir::new().unwrap();
             let pids_file = dir.path().join("pids");
             let (runner, scope) = scoped(config(60_000), Arc::new(Mutex::new(None)));
-            let command = format!("echo $$ >> '{}'; exit 3", pids_file.display());
+            let command = format!(
+                "echo $$ >> '{}'; echo retry-fixture >&2; exit 3",
+                pids_file.display()
+            );
 
             let (mut handle, out, mut notices) = runner
                 .execute_streaming_with_retry_observed(
@@ -4673,7 +4722,10 @@ mod tests {
             // parks in a 60 s stagger wait.
             cfg.stagger_delay_ms = 60_000;
             let (runner, scope) = scoped(cfg, Arc::new(Mutex::new(None)));
-            let command = format!("echo $$ >> '{}'; exit 3", pids_file.display());
+            let command = format!(
+                "echo $$ >> '{}'; echo retry-fixture >&2; exit 3",
+                pids_file.display()
+            );
 
             let (mut handle, out, mut notices) = runner
                 .execute_streaming_with_retry_observed(
@@ -4705,7 +4757,7 @@ mod tests {
             let stagger: SharedStaggerState = Arc::new(Mutex::new(None));
             let (runner, scope) = scoped(config(0), stagger.clone());
             let command = format!(
-                "echo $$ >> '{}'; read x < '{}'; exit 3",
+                "echo $$ >> '{}'; read x < '{}'; echo retry-fixture >&2; exit 3",
                 pids_file.display(),
                 barrier.display()
             );
@@ -4811,7 +4863,10 @@ mod tests {
             // The delay does not race scope shutdown (unchanged): the loop head
             // refuses once it ends, so the delay is kept short.
             let (runner, scope) = scoped(config(1_000), Arc::new(Mutex::new(None)));
-            let command = format!("echo $$ >> '{}'; exit 3", pids_file.display());
+            let command = format!(
+                "echo $$ >> '{}'; echo retry-fixture >&2; exit 3",
+                pids_file.display()
+            );
 
             let (mut handle, out, mut notices) = runner
                 .execute_streaming_with_retry_observed(
@@ -4855,7 +4910,7 @@ mod tests {
             // Attempt 1 waits on the barrier and crashes; attempt 2 (the FIFO
             // is gone by then) runs until it is cancelled.
             let command = format!(
-                "echo $$ >> '{pids}'; if [ -p '{b}' ]; then read x < '{b}'; rm -f '{b}'; exit 3; fi; sleep 60",
+                "echo $$ >> '{pids}'; if [ -p '{b}' ]; then read x < '{b}'; rm -f '{b}'; echo retry-fixture >&2; exit 3; fi; sleep 60",
                 pids = pids_file.display(),
                 b = barrier.display()
             );
@@ -4942,7 +4997,10 @@ mod tests {
             let mut cfg = config(300);
             cfg.max_retries = 2;
             let runner = AiCommandRunner::new(cfg, Arc::new(Mutex::new(None)));
-            let command = format!("echo $$ >> '{}'; exit 3", pids_file.display());
+            let command = format!(
+                "echo $$ >> '{}'; echo retry-fixture >&2; exit 3",
+                pids_file.display()
+            );
 
             let (handle, mut rx) = runner
                 .execute_streaming_with_retry(&command, None, Some("apply"), Some("change-a"))
@@ -4970,6 +5028,382 @@ mod tests {
                 pid_lines(&pids_file).len(),
                 2,
                 "a dropped handle on an unscoped runner does not stop the retry"
+            );
+        }
+    }
+
+    /// The managed runner's side of the retry contract: which endings reach the
+    /// shared decision, and what an admitted or refused one really spawns.
+    #[cfg(unix)]
+    mod runner_retry_contract {
+        use super::*;
+
+        /// Bounds a hang; never a correctness threshold.
+        const HANG_GUARD: Duration = Duration::from_secs(60);
+
+        /// `max_attempts` counts attempts: 2 admits one retry.
+        fn config(patterns: &[&str], max_attempts: u32) -> CommandQueueConfig {
+            CommandQueueConfig {
+                acceptance_max_runtime_secs:
+                    crate::config::defaults::DEFAULT_ACCEPTANCE_MAX_RUNTIME_SECS,
+                stagger_delay_ms: 0,
+                max_retries: max_attempts,
+                retry_delay_ms: 0,
+                retry_error_patterns: patterns.iter().map(|p| p.to_string()).collect(),
+                retry_if_duration_under_secs: 0,
+                inactivity_timeout_secs: 0,
+                inactivity_kill_grace_secs: 0,
+                inactivity_timeout_max_retries: 0,
+                strict_process_cleanup: true,
+                max_runtime_secs: 0,
+            }
+        }
+
+        /// One observed invocation whose child records each real process start.
+        struct Invocation {
+            handle: StreamingChildHandle,
+            notices: mpsc::UnboundedReceiver<RunnerNotice>,
+            scope: RunCommandScope,
+            starts: std::path::PathBuf,
+            _dir: tempfile::TempDir,
+        }
+
+        impl Invocation {
+            async fn launch(config: CommandQueueConfig, script: &str) -> Self {
+                let dir = tempfile::TempDir::new().unwrap();
+                let starts = dir.path().join("starts");
+                let scope = RunCommandScope::new();
+                let mut runner = AiCommandRunner::new(config, Arc::new(Mutex::new(None)));
+                runner.set_run_command_scope(scope.clone());
+                let (handle, mut out, notices) = runner
+                    .execute_streaming_with_retry_observed(
+                        &format!("echo $$ >> '{}'; {script}", starts.display()),
+                        None,
+                        Some("apply"),
+                        Some("change-a"),
+                    )
+                    .await
+                    .expect("admitted");
+                // Drained in the background so the runner never blocks on it.
+                tokio::spawn(async move { while out.recv().await.is_some() {} });
+                Self {
+                    handle,
+                    notices,
+                    scope,
+                    starts,
+                    _dir: dir,
+                }
+            }
+
+            fn starts(&self) -> usize {
+                std::fs::read_to_string(&self.starts)
+                    .unwrap_or_default()
+                    .lines()
+                    .count()
+            }
+
+            /// Wait until the first child's own shell has started.
+            async fn running(&self) {
+                tokio::time::timeout(HANG_GUARD, async {
+                    while self.starts() == 0 {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("the child never started");
+            }
+
+            async fn next_notice(&mut self) -> Option<RunnerNotice> {
+                tokio::time::timeout(HANG_GUARD, self.notices.recv())
+                    .await
+                    .expect("hang guard")
+            }
+
+            /// Every notice until the runner task ends.
+            async fn drain(&mut self) -> Vec<RunnerNotice> {
+                let mut seen = Vec::new();
+                while let Some(notice) = self.next_notice().await {
+                    seen.push(notice);
+                }
+                seen
+            }
+        }
+
+        fn started(notices: &[RunnerNotice]) -> Vec<u32> {
+            notices
+                .iter()
+                .filter_map(|n| match n {
+                    RunnerNotice::AttemptStarted { attempt } => Some(*attempt),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn retries(notices: &[RunnerNotice]) -> Vec<&RunnerNotice> {
+            notices
+                .iter()
+                .filter(|n| matches!(n, RunnerNotice::RetryScheduled { .. }))
+                .collect()
+        }
+
+        /// `(exit_code, signal)` of every reaped leader, in attempt order.
+        fn reaped(notices: &[RunnerNotice]) -> Vec<(Option<i32>, Option<i32>)> {
+            notices
+                .iter()
+                .filter_map(|n| match n {
+                    RunnerNotice::LeaderReaped {
+                        exit_code, signal, ..
+                    } => Some((*exit_code, *signal)),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn crash_retry(max_attempts: u32, delay_ms: u64) -> RunnerNotice {
+            RunnerNotice::RetryScheduled {
+                next_attempt: 2,
+                max_attempts,
+                cause: RetryCause::Crash,
+                delay_ms,
+            }
+        }
+
+        async fn assert_single_attempt(config: CommandQueueConfig, script: &str, code: i32) {
+            let mut run = Invocation::launch(config, script).await;
+            let notices = run.drain().await;
+            assert_eq!(started(&notices), [1], "{script}: {notices:?}");
+            assert!(retries(&notices).is_empty(), "{script}: {notices:?}");
+            assert_eq!(reaped(&notices), [(Some(code), None)], "{script}");
+            assert_eq!(run.starts(), 1, "{script}: exactly one process");
+            assert_eq!(run.handle.wait().await.unwrap().code(), Some(code));
+            assert_eq!(run.handle.termination().await, CommandTermination::Exited);
+        }
+
+        #[tokio::test]
+        async fn ineligible_numerical_failures_run_once() {
+            // A nonempty list that does not match, with the duration rule off.
+            assert_single_attempt(config(&["retry-fixture"], 3), "exit 3", 3).await;
+            // Opted out: neither a match, a fast exit, nor a shell-encoded signal.
+            let mut opted_out = config(&[], 3);
+            opted_out.retry_if_duration_under_secs = 3600;
+            assert_single_attempt(opted_out.clone(), "echo retry-fixture >&2; exit 3", 3).await;
+            assert_single_attempt(opted_out, "exit 137", 137).await;
+        }
+
+        async fn assert_exactly_one_retry(
+            config: CommandQueueConfig,
+            script: &str,
+            ending: (Option<i32>, Option<i32>),
+        ) {
+            let mut run = Invocation::launch(config, script).await;
+            let notices = run.drain().await;
+            assert_eq!(started(&notices), [1, 2], "{script}: {notices:?}");
+            assert_eq!(retries(&notices), [&crash_retry(2, 0)], "{script}");
+            assert_eq!(reaped(&notices), [ending, ending], "{script}");
+            assert_eq!(run.starts(), 2, "{script}: exactly two processes");
+            let status = run.handle.wait().await.unwrap();
+            assert_eq!(status.code(), ending.0);
+            assert_eq!(run.handle.termination().await, CommandTermination::Exited);
+        }
+
+        #[tokio::test]
+        async fn eligible_numerical_failures_are_retried_once() {
+            assert_exactly_one_retry(
+                config(&["retry-fixture"], 2),
+                "echo retry-fixture >&2; exit 3",
+                (Some(3), None),
+            )
+            .await;
+            let mut fast = config(&["no-such-text"], 2);
+            fast.retry_if_duration_under_secs = 3600;
+            assert_exactly_one_retry(fast, "exit 3", (Some(3), None)).await;
+        }
+
+        #[tokio::test]
+        async fn real_signal_failure_is_retried_once_despite_an_empty_list() {
+            assert_exactly_one_retry(config(&[], 2), "kill -KILL $$", (None, Some(9))).await;
+        }
+
+        #[tokio::test]
+        async fn text_entry_point_prints_one_retry_line_only_when_admitted() {
+            for (script, expected) in [
+                (
+                    "kill -KILL $$",
+                    vec!["[Retry 1/2] Command crashed, retrying in 0ms...".to_string()],
+                ),
+                ("exit 137", vec![]),
+            ] {
+                let runner = AiCommandRunner::new(config(&[], 2), Arc::new(Mutex::new(None)));
+                let (mut handle, mut rx) = runner
+                    .execute_streaming_with_retry(script, None, Some("apply"), Some("change-a"))
+                    .await
+                    .expect("admitted");
+                let mut lines = Vec::new();
+                while let Some(line) = tokio::time::timeout(HANG_GUARD, rx.recv())
+                    .await
+                    .expect("hang guard")
+                {
+                    if let OutputLine::Stderr(text) = line {
+                        if text.starts_with("[Retry ") {
+                            lines.push(text);
+                        }
+                    }
+                }
+                assert_eq!(lines, expected, "{script}");
+                assert!(!handle.wait().await.unwrap().success());
+            }
+        }
+
+        #[tokio::test]
+        async fn admitted_retry_cancelled_before_spawn_invents_no_attempt() {
+            let mut cfg = config(&[], 2);
+            cfg.retry_delay_ms = 600_000;
+            let mut run = Invocation::launch(cfg, "kill -KILL $$").await;
+            let mut notices = Vec::new();
+            while retries(&notices).is_empty() {
+                notices.push(run.next_notice().await.expect("a retry is scheduled"));
+            }
+            run.handle.terminate().unwrap();
+            notices.extend(run.drain().await);
+
+            assert_eq!(retries(&notices), [&crash_retry(2, 600_000)]);
+            assert_eq!(started(&notices), [1], "{notices:?}");
+            assert_eq!(
+                notices.last(),
+                Some(&RunnerNotice::StopRefusedAttempt {
+                    next_attempt: 2,
+                    stage: "retry"
+                })
+            );
+            assert_eq!(run.starts(), 1);
+            assert_eq!(
+                run.handle.termination().await,
+                CommandTermination::Cancelled
+            );
+        }
+
+        /// A stop and a scope shutdown both end the child by signal, under a
+        /// policy that retries every signal death. Neither is one.
+        #[tokio::test]
+        async fn stop_and_shutdown_are_not_signal_failures() {
+            for shutdown in [false, true] {
+                let mut run = Invocation::launch(config(&[], 5), "exec sleep 300").await;
+                run.running().await;
+                if shutdown {
+                    run.scope.close();
+                } else {
+                    run.handle.terminate().unwrap();
+                }
+                let notices = run.drain().await;
+                assert_eq!(started(&notices), [1], "{notices:?}");
+                assert!(retries(&notices).is_empty(), "{notices:?}");
+                assert_eq!(reaped(&notices), [(None, Some(15))]);
+                assert_eq!(run.starts(), 1);
+                assert_eq!(
+                    run.handle.termination().await,
+                    CommandTermination::Cancelled
+                );
+                assert_eq!(run.scope.active_executions(), 0);
+            }
+        }
+
+        /// A targeted force-stop signals the group before anything cancels the
+        /// invocation, so its SIGKILL is the one stop that reaches the ordinary
+        /// exit branch. It schedules nothing, with or without that cancellation.
+        #[tokio::test]
+        async fn targeted_force_stop_is_not_a_signal_failure() {
+            for cancelled in [false, true] {
+                let mut cfg = config(&[], 5);
+                // Held open for the cancellation; zero lets it end on its own.
+                cfg.retry_delay_ms = if cancelled { 600_000 } else { 0 };
+                let mut run = Invocation::launch(cfg, "exec sleep 300").await;
+                run.running().await;
+                let report = run
+                    .scope
+                    .force_stop_change("change-a", FORCE_STOP_CHANGE_KILL_BUDGET)
+                    .await;
+                assert!(report.is_confirmed(), "{}", report.diagnostics());
+                assert_eq!(report.identities, 1);
+                if cancelled {
+                    assert_eq!(run.scope.active_executions(), 1, "held for its cancel");
+                    run.handle.terminate().unwrap();
+                }
+                let notices = run.drain().await;
+                assert_eq!(started(&notices), [1], "{notices:?}");
+                assert!(retries(&notices).is_empty(), "{notices:?}");
+                assert_eq!(reaped(&notices), [(None, Some(9))]);
+                assert_eq!(run.starts(), 1);
+                assert_eq!(
+                    run.handle.termination().await,
+                    CommandTermination::Cancelled
+                );
+                assert_eq!(run.scope.active_executions(), 0);
+            }
+        }
+
+        /// Inactivity spends its own budget and no other: none configured means
+        /// no retry however generous the ordinary cap is, and one configured
+        /// means one retry even where the ordinary cap admits none.
+        ///
+        /// Paused time fires each deadline once the child is idle, possibly
+        /// before its shell recorded a start, so the runner's own spawn notices
+        /// are what is counted.
+        #[tokio::test(start_paused = true)]
+        async fn managed_inactivity_stays_on_its_own_budget() {
+            for (ordinary_cap, inactivity_budget, attempts) in
+                [(5, 0, vec![1u32]), (1, 1, vec![1, 2])]
+            {
+                let mut cfg = config(&["retry-fixture"], ordinary_cap);
+                cfg.retry_if_duration_under_secs = 3600;
+                cfg.inactivity_timeout_secs = 1;
+                cfg.inactivity_timeout_max_retries = inactivity_budget;
+                let mut run = Invocation::launch(cfg, "exec sleep 300").await;
+                let mut notices = Vec::new();
+                // Unguarded on purpose: a virtual hang guard would fire at once.
+                while let Some(notice) = run.notices.recv().await {
+                    notices.push(notice);
+                }
+                assert_eq!(started(&notices), attempts, "{notices:?}");
+                let causes: Vec<_> = notices
+                    .iter()
+                    .filter_map(|n| match n {
+                        RunnerNotice::RetryScheduled { cause, .. } => Some(*cause),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(
+                    causes,
+                    vec![RetryCause::InactivityTimeout; inactivity_budget as usize],
+                    "{notices:?}"
+                );
+                assert!(
+                    reaped(&notices).iter().all(|(_, signal)| signal.is_some()),
+                    "every attempt died of the runner's own signal: {notices:?}"
+                );
+                assert_eq!(
+                    run.handle.termination().await,
+                    CommandTermination::InactivityTimeout
+                );
+            }
+        }
+
+        /// The absolute limit ends the child by signal and closes retry admission.
+        ///
+        /// Real time: a paused clock would race the cleanup deadlines past the reap.
+        #[tokio::test]
+        #[cfg_attr(not(feature = "heavy-tests"), ignore)]
+        async fn runtime_limit_is_not_a_signal_failure() {
+            let mut cfg = config(&[], 5);
+            cfg.max_runtime_secs = 1;
+            let mut run = Invocation::launch(cfg, "exec sleep 300").await;
+            let notices = run.drain().await;
+            assert_eq!(started(&notices), [1], "{notices:?}");
+            assert!(retries(&notices).is_empty(), "{notices:?}");
+            assert_eq!(reaped(&notices), [(None, Some(15))]);
+            assert_eq!(run.starts(), 1);
+            assert_eq!(
+                run.handle.termination().await,
+                CommandTermination::RuntimeLimit
             );
         }
     }

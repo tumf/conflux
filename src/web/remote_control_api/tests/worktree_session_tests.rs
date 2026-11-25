@@ -250,6 +250,10 @@ impl Wired {
             command_queue_stagger_delay_ms: Some(seams.stagger_delay_ms),
             command_queue_max_retries: Some(options.retries),
             command_queue_retry_delay_ms: Some(seams.retry_delay_ms),
+            // Crashing fixtures print this marker, so their exits are eligible
+            // however long a loaded machine takes to reap them.
+            command_queue_retry_patterns: Some(vec!["first".to_string()]),
+            command_queue_retry_if_duration_under_secs: Some(0),
             command_inactivity_timeout_secs: inactivity_secs,
             command_inactivity_kill_grace_secs: inactivity_grace,
             command_inactivity_timeout_max_retries: inactivity_retries,
@@ -914,7 +918,7 @@ async fn remote_worktree_session_configured_retry_stays_inside_one_session() {
     let script = fixture.script(
         "flaky.sh",
         &format!(
-            "if [ -e '{m}' ]; then echo second; exit 0; fi\ntouch '{m}'\necho first\nexit 3\n",
+            "if [ -e '{m}' ]; then echo second; exit 0; fi\ntouch '{m}'\necho first >&2\nexit 3\n",
             m = marker.display()
         ),
     );
@@ -1480,7 +1484,7 @@ async fn remote_contract_gap_session_real_retry_is_typed_and_tail_is_child_only(
     let script = fixture.script(
         "flaky.sh",
         &format!(
-            "if [ -e '{m}' ]; then echo second; exit 0; fi\ntouch '{m}'\necho first\nexit 3\n",
+            "if [ -e '{m}' ]; then echo second; exit 0; fi\ntouch '{m}'\necho first >&2\nexit 3\n",
             m = marker.display()
         ),
     );
@@ -1618,7 +1622,7 @@ async fn remote_contract_gap_session_notices_disclose_no_path_or_template() {
     let script = fixture.script(
         "crash.sh",
         &format!(
-            "if [ -e '{m}' ]; then exit 0; fi\ntouch '{m}'\nexit 3\n",
+            "if [ -e '{m}' ]; then exit 0; fi\ntouch '{m}'\necho first >&2\nexit 3\n",
             m = marker.display()
         ),
     );
@@ -1785,7 +1789,10 @@ async fn session_retry_stop_crash_delay_stop_spawns_nothing() {
     let pids_file = fixture.file("crash.pids");
     let script = fixture.script(
         "crash.sh",
-        &format!("echo $$ >> '{}'\necho first\nexit 3\n", pids_file.display()),
+        &format!(
+            "echo $$ >> '{}'\necho first >&2\nexit 3\n",
+            pids_file.display()
+        ),
     );
     let worktree = fixture.add_worktree("crash-delay");
     let wired = Wired::with_seams(
@@ -1893,7 +1900,10 @@ async fn session_retry_stop_stagger_before_retry_spawns_nothing() {
     let pids_file = fixture.file("stagger.pids");
     let script = fixture.script(
         "stagger.sh",
-        &format!("echo $$ >> '{}'\nexit 3\n", pids_file.display()),
+        &format!(
+            "echo $$ >> '{}'\necho first >&2\nexit 3\n",
+            pids_file.display()
+        ),
     );
     let worktree = fixture.add_worktree("stagger-retry");
     // Attempt 1 claims the empty slot and arms the stagger, so attempt 2
@@ -1935,7 +1945,7 @@ async fn session_retry_stop_racing_the_spawn_boundary_spawns_nothing() {
     let script = fixture.script(
         "race.sh",
         &format!(
-            "echo $$ >> '{}'\nread x < '{}'\necho first\nexit 3\n",
+            "echo $$ >> '{}'\nread x < '{}'\necho first >&2\nexit 3\n",
             pids_file.display(),
             barrier.display()
         ),
@@ -2076,7 +2086,10 @@ async fn session_retry_stop_shutdown_during_delay_is_shutdown_refused() {
     let pids_file = fixture.file("shutdown.pids");
     let script = fixture.script(
         "shutdown.sh",
-        &format!("echo $$ >> '{}'\nexit 3\n", pids_file.display()),
+        &format!(
+            "echo $$ >> '{}'\necho first >&2\nexit 3\n",
+            pids_file.display()
+        ),
     );
     let worktree = fixture.add_worktree("shutdown-delay");
     // Scope shutdown does not race the delay (unchanged): the loop head
@@ -2108,7 +2121,7 @@ async fn session_retry_stop_shutdown_during_delay_is_shutdown_refused() {
 #[cfg_attr(not(feature = "heavy-tests"), ignore)]
 async fn session_retry_stop_notices_disclose_no_path_or_template() {
     let fixture = Fixture::new();
-    let script = fixture.script("secret-crash.sh", "exit 3\n");
+    let script = fixture.script("secret-crash.sh", "echo first >&2\nexit 3\n");
     let root = fixture.root();
     let worktree = fixture.add_worktree("secret-stop");
     let template = format!(
