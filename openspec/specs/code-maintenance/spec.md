@@ -840,3 +840,13 @@ The repository MUST implement extract shared parallel test support within the de
 **Given**: code and contracts outside the declared change boundary
 **When**: this change is implemented and archived
 **Then**: public formats and unrelated lifecycle behavior remain unchanged
+
+### Requirement: Test-only WebSocket client dependency
+
+The root `cflx` package SHALL declare `tokio-tungstenite` directly only as a dev-dependency.
+
+#### Scenario: Resolving the root manifest
+
+- **WHEN** Cargo resolves the root package manifest
+- **THEN** the test WebSocket client has a direct development edge and no direct normal edge
+- **AND** production stream support retains its normal `futures-util` dependency while the existing WebSocket tests can still use the client.
