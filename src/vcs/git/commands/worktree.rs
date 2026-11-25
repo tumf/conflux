@@ -2173,13 +2173,10 @@ mod tests {
         let teardown_dir = worktree_path.join(".wt");
         std::fs::create_dir_all(&teardown_dir).unwrap();
         let teardown_script = teardown_dir.join("teardown");
-        std::fs::write(
+        install_test_script(
             &teardown_script,
-            "#!/bin/sh\nif [ \"$ROOT_WORKTREE_PATH\" = \"\" ]; then exit 9; fi\npwd > .teardown-cwd\nprintf 'ok' > .teardown-ran\n",
-        )
-        .unwrap();
-        #[cfg(unix)]
-        set_executable(&teardown_script);
+            "if [ \"$ROOT_WORKTREE_PATH\" = \"\" ]; then exit 9; fi\npwd > .teardown-cwd\nprintf 'ok' > .teardown-ran",
+        );
 
         worktree_remove(temp_dir.path(), worktree_path.to_str().unwrap())
             .await
@@ -2207,9 +2204,7 @@ mod tests {
         let teardown_dir = worktree_path.join(".wt");
         std::fs::create_dir_all(&teardown_dir).unwrap();
         let teardown_script = teardown_dir.join("teardown");
-        std::fs::write(&teardown_script, "#!/bin/sh\nprintf 'boom' 1>&2\nexit 13\n").unwrap();
-        #[cfg(unix)]
-        set_executable(&teardown_script);
+        install_test_script(&teardown_script, "printf 'boom' 1>&2\nexit 13");
 
         let err = worktree_remove(temp_dir.path(), worktree_path.to_str().unwrap())
             .await
@@ -2497,17 +2492,55 @@ mod tests {
     // the diagnostics describe.
 
     /// Write an executable `.wt/setup` test double into `repo_root`.
+    /// Installs an executable `#!/bin/sh` test script at `path` that is safe
+    /// to exec immediately. The script is written under a staging name and
+    /// probed with `--cflx-probe` (a no-op guard ahead of `body`) before it is
+    /// renamed into place: a child forked by a concurrent test while the write
+    /// was open keeps a writer reference until it execs, so the first exec of
+    /// a fresh script can fail with ETXTBSY. Once one exec succeeds no writer
+    /// remains and none can appear (rename keeps the inode).
+    fn install_test_script(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let mut staging_name = path.file_name().expect("script name").to_os_string();
+        staging_name.push(".staging");
+        let staging = path.with_file_name(staging_name);
+        std::fs::write(
+            &staging,
+            format!(
+                "#!/bin/sh\n[ \"$1\" = \"--cflx-probe\" ] && exit 0\n{}\n",
+                body
+            ),
+        )
+        .expect("write test script");
+        std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod test script");
+        let mut ready = false;
+        for _ in 0..1000 {
+            match std::process::Command::new(&staging)
+                .arg("--cflx-probe")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+            {
+                Ok(_) => {
+                    ready = true;
+                    break;
+                }
+                Err(err) if err.raw_os_error() == Some(libc::ETXTBSY) => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(err) => panic!("test script probe failed: {err}"),
+            }
+        }
+        assert!(ready, "test script stayed busy");
+        std::fs::rename(&staging, path).expect("install test script");
+    }
+
     fn write_setup_script(repo_root: &Path, body: &str) {
         let wt_dir = repo_root.join(".wt");
         std::fs::create_dir_all(&wt_dir).expect("create .wt");
-        let script = wt_dir.join("setup");
-        std::fs::write(&script, format!("#!/bin/sh\n{}\n", body)).expect("write setup");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
-                .expect("chmod setup");
-        }
+        install_test_script(&wt_dir.join("setup"), body);
     }
 
     #[tokio::test]
