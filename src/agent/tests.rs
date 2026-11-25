@@ -77,8 +77,14 @@ async fn test_run_apply_with_runner_echo_command() {
     assert!(status.success());
 }
 
+// The runner resolves `git rev-parse HEAD` in the process cwd, so the guard
+// must span the awaits: it keeps a concurrent test from moving the cwd away.
+#[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn test_with_runner_paths_preserve_prompt_and_output() {
+    let _lock = crate::test_support::cwd_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let config = OrchestratorConfig {
         apply_command: Some("echo apply:{change_id}:{prompt}".to_string()),
         apply_prompt: Some("apply-marker".to_string()),

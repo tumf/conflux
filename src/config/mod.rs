@@ -731,6 +731,9 @@ mod tests {
         // Point XDG_CONFIG_HOME and HOME to temp directory (where no configs exist)
         set_env_var("XDG_CONFIG_HOME", temp_dir.path().join("config"));
         set_env_var("HOME", temp_dir.path());
+        let _cwd_lock = crate::test_support::cwd_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         env::set_current_dir(temp_dir.path()).unwrap();
 
         // Load config - should fail validation due to missing required commands
@@ -786,6 +789,9 @@ mod tests {
         // Point XDG_CONFIG_HOME and HOME to temp directory (where no global configs exist)
         set_env_var("XDG_CONFIG_HOME", temp_dir.path().join("config"));
         set_env_var("HOME", temp_dir.path());
+        let _cwd_lock = crate::test_support::cwd_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         env::set_current_dir(temp_dir.path()).unwrap();
 
         // Load config (should use project config)
@@ -2267,6 +2273,9 @@ mod tests {
 
         // Set XDG_CONFIG_HOME and change to work directory (no project config)
         set_env_var("XDG_CONFIG_HOME", xdg_dir.path());
+        let _cwd_lock = crate::test_support::cwd_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         env::set_current_dir(work_dir.path()).unwrap();
 
         // Load config - should prefer XDG path
@@ -2305,6 +2314,9 @@ mod tests {
         // Set XDG_CONFIG_HOME to non-existent path
         let nonexistent = work_dir.path().join("nonexistent");
         set_env_var("XDG_CONFIG_HOME", &nonexistent);
+        let _cwd_lock = crate::test_support::cwd_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         env::set_current_dir(work_dir.path()).unwrap();
 
         // Load config - should fail due to missing required commands
@@ -2364,6 +2376,9 @@ mod tests {
 
         // Set XDG_CONFIG_HOME and change to work directory
         set_env_var("XDG_CONFIG_HOME", xdg_dir.path());
+        let _cwd_lock = crate::test_support::cwd_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         env::set_current_dir(work_dir.path()).unwrap();
 
         // Load config - should prefer project config for apply_command
@@ -2429,6 +2444,9 @@ mod tests {
 
         // Set XDG_CONFIG_HOME and work directory
         set_env_var("XDG_CONFIG_HOME", xdg_dir.path());
+        let _cwd_lock = crate::test_support::cwd_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         env::set_current_dir(work_dir.path()).unwrap();
 
         // Load config (should merge project and global)
@@ -2507,6 +2525,9 @@ mod tests {
 
         // Set XDG_CONFIG_HOME and work directory
         set_env_var("XDG_CONFIG_HOME", xdg_dir.path());
+        let _cwd_lock = crate::test_support::cwd_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         env::set_current_dir(work_dir.path()).unwrap();
 
         // Load config (should deep merge hooks)
@@ -2618,6 +2639,9 @@ mod tests {
 
         // Set current dir to temp dir
         let original_dir = env::current_dir().unwrap();
+        let _cwd_lock = crate::test_support::cwd_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         env::set_current_dir(temp_dir.path()).unwrap();
 
         // Load should fail due to missing commands
@@ -2687,6 +2711,9 @@ mod tests {
         // Set XDG_CONFIG_HOME (env) and HOME (for default path)
         set_env_var("XDG_CONFIG_HOME", xdg_env_dir.path());
         set_env_var("HOME", xdg_default_dir.path());
+        let _cwd_lock = crate::test_support::cwd_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         env::set_current_dir(work_dir.path()).unwrap();
 
         // Load config - XDG env should take priority over XDG default

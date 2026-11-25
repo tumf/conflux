@@ -302,7 +302,9 @@ curl http://127.0.0.1:PORT/api/v2/openapi.yaml   # same document, live
 ```
 
 Because there is no artifact to diff, `tests/openapi_contract_tests.rs` is what
-keeps the generated document honest, and CI runs it on every pull request:
+keeps the generated document honest. CI runs it on every pull request as part
+of the default `cargo test --locked` suite (default features enable
+`web-monitoring`); to run it alone locally:
 
 ```bash
 cargo test --features web-monitoring --test openapi_contract_tests

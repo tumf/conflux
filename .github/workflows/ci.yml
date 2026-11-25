@@ -59,8 +59,8 @@ jobs:
           python -m pip install pre-commit
           pre-commit run --all-files || pre-commit run --all-files
 
-      # The API contract is generated, not tracked, so there is no artifact to
-      # diff. These assertions are what keeps the generated document honest
-      # against the executable surface, and they must run on every pull request.
-      - name: Run OpenAPI contract tests
-        run: cargo test --features web-monitoring --test openapi_contract_tests
+      # The default suite includes the OpenAPI contract target (default
+      # features enable web-monitoring), so it is not invoked separately.
+      # heavy-tests stays on its own opt-in path.
+      - name: Run default Rust test suite
+        run: cargo test --locked

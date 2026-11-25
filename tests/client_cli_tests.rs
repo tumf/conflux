@@ -3536,11 +3536,14 @@ mod enabled {
         ));
 
         // Locally integrated but not published: that is not the owner's terminal
-        // success, so the wait must expire instead of succeeding.
-        let unpublished = wait_for(&owner, repo.path(), "alpha", "300ms").await;
+        // success. A settled `merged` row whose certification still fails after
+        // its one bounded re-observation releases the caller with
+        // `change_requires_action` instead of succeeding or holding forever.
+        let unpublished = wait_for(&owner, repo.path(), "alpha", "30s").await;
         let parsed = envelope(&unpublished);
-        assert_eq!(parsed["outcome"], "timeout");
-        assert_eq!(unpublished.status.code(), Some(19));
+        assert_eq!(parsed["outcome"], "change_requires_action");
+        assert_eq!(unpublished.status.code(), Some(27));
+        assert_eq!(parsed["detail"]["commands_submitted"], 0);
 
         repo.git(&["push", "upstream", "main"]);
         let published = wait_for(&owner, repo.path(), "alpha", "30s").await;

@@ -704,6 +704,9 @@ mod tests {
         // A temporary directory outside any repository is the only way to
         // observe the no-identity refusal, and the directory is restored before
         // the assertion so a failure cannot strand the test process.
+        let _cwd_lock = crate::test_support::cwd_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         std::env::set_current_dir(tmp.path()).unwrap();
         let resolved = Connection::resolve_route(&RouteSelector::Default, None);
         std::env::set_current_dir(previous).unwrap();

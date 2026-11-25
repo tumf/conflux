@@ -1275,6 +1275,9 @@ async fn artifact_is_owner_read_only_by_default_and_is_never_read_back() {
     let instance_id = owner.instance_id();
     let dir = tempfile::tempdir().expect("temp dir");
 
+    // The write probe runs in a subshell: a redirection failure on the special
+    // built-in `:` makes a POSIX non-interactive shell (dash) exit outright,
+    // which would cut the record short before its end sentinel.
     let script = dir.path().join("mutate.sh");
     std::fs::write(
         &script,
@@ -1283,7 +1286,7 @@ async fn artifact_is_owner_read_only_by_default_and_is_never_read_back() {
          echo \"event_path=$CFLX_EVENT_PATH\"\n\
          echo \"perm=$(ls -l \"$CFLX_EVENT_PATH\" | cut -c1-10)\"\n\
          echo \"dir_perm=$(ls -ld \"$(dirname \"$CFLX_EVENT_PATH\")\" | cut -c1-10)\"\n\
-         if : > \"$CFLX_EVENT_PATH\" 2>/dev/null; then\n\
+         if ( : > \"$CFLX_EVENT_PATH\" ) 2>/dev/null; then\n\
          echo 'write=allowed'\n\
          else\n\
          echo 'write=refused'\n\
