@@ -1,0 +1,5 @@
+## 1. Worktree-add recovery
+
+- [ ] Make PathExists terminal, preserve original diagnostics and path, and remove obsolete stale-path recovery code and messages. (verification: integration: cargo test --lib --features heavy-tests vcs::git::commands::worktree::; verification-id: collision-refusal)
+- [ ] Replace stale-path success expectations (including post-prune attach) with isolated, non-destructive refusal tests: verify sentinel bytes and entry identity, link and target preservation, no prune/add retry or repository metadata mutation during recovery; cover registered and unregistered cases via controlled Git responses. (verification: integration: cargo test --lib --features heavy-tests vcs::git::commands::worktree::; verification-id: collision-refusal)
+- [ ] Retain controls for a successful fresh add and independent BranchExists attach (unattached versus checked out elsewhere); assert the focused suite executes the named tests, not zero matches. (verification: integration: cargo test --lib --features heavy-tests vcs::git::commands::worktree::; verification-id: collision-refusal)
