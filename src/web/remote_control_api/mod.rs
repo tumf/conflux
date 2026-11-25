@@ -602,6 +602,13 @@ pub struct RemoteControlState {
     /// read routes answer an empty list and the capability reports
     /// `available: false`.
     pub worktree_sessions: Arc<worktree_sessions::WorktreeSessionHandle>,
+    /// Listener-group graceful-shutdown signal.
+    ///
+    /// `GET /api/v2/events` ends its whole replay-plus-live body when this is
+    /// cancelled, so a connected SSE reader cannot hold the listener join open
+    /// after the owner stops. A router not built by `start_listeners` gets a
+    /// fresh token that nothing ever cancels.
+    pub shutdown: tokio_util::sync::CancellationToken,
 }
 
 impl RemoteControlState {
@@ -630,7 +637,14 @@ impl RemoteControlState {
             refresh_paths: None,
             text_edit: None,
             worktree_sessions: Arc::new(worktree_sessions::WorktreeSessionHandle::default()),
+            shutdown: tokio_util::sync::CancellationToken::new(),
         }
+    }
+
+    /// Attach the listener-group shutdown token the SSE transport ends on.
+    pub fn with_shutdown(mut self, shutdown: tokio_util::sync::CancellationToken) -> Self {
+        self.shutdown = shutdown;
+        self
     }
 
     /// Attach the owner-side facts the text surface reads.

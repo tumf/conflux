@@ -313,6 +313,10 @@ pub struct CompletionSinkRegistry {
     /// Test-only hold between shutdown cancellation and the kill-and-reap it
     /// forces; `None` in every production path.
     reap_gate: Mutex<Option<Arc<ReapGate>>>,
+    /// Test-only hold at the start of `owner_stopping`, so a listener test can
+    /// observe what the owner still serves while notification is pending;
+    /// `None` in every production path.
+    stopping_gate: Mutex<Option<Arc<ReapGate>>>,
 }
 
 /// Test-only synchronization around the kill-and-reap shutdown cancellation
@@ -408,6 +412,7 @@ impl CompletionSinkRegistry {
                 cancel: CancellationToken::new(),
                 limits: Mutex::new(Limits::default()),
                 reap_gate: Mutex::new(None),
+                stopping_gate: Mutex::new(None),
             }),
             tasks: rx,
         }
@@ -824,6 +829,14 @@ impl CompletionSinkRegistry {
     /// is not.
     pub async fn owner_stopping(&self) {
         self.stopping.store(true, Ordering::SeqCst);
+        let stopping_gate = self
+            .stopping_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(gate) = stopping_gate {
+            gate.hold().await;
+        }
         let (done, mut wait) = tokio::sync::oneshot::channel();
         if self.tasks.send(Task::Stopping(done)).is_err() {
             // The dispatcher is gone and can no longer be asked anything. It is
@@ -907,6 +920,20 @@ impl CompletionSinkRegistry {
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn set_reap_gate(&self, gate: Arc<ReapGate>) {
         *self.lock_reap_gate() = Some(gate);
+    }
+
+    /// Install the test-only gate held at the start of `owner_stopping`.
+    ///
+    /// `reached` resolves once notification has been entered, and the owner
+    /// does not continue — and so does not signal its listeners — until the
+    /// test calls `release`.
+    // Read by the listener tests, which link the library rather than the binary.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn set_stopping_gate(&self, gate: Arc<ReapGate>) {
+        *self
+            .stopping_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(gate);
     }
 
     /// Shorten the per-callback runtime ceiling.
