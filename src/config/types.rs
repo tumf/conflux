@@ -1504,6 +1504,25 @@ impl OrchestratorConfig {
         )))
     }
 
+    /// Reject a merged `max_concurrent_workspaces` of zero.
+    ///
+    /// This runs on the merged value only, so the last layer that specifies the
+    /// key decides: a lower zero overridden by a positive value loads, and a
+    /// winning zero is refused rather than reaching admission with no slot.
+    /// An omitted key keeps the default; every positive value is unchanged.
+    pub fn validate_max_concurrent_workspaces(&self) -> Result<()> {
+        const MIN: usize = 1;
+        match self.max_concurrent_workspaces {
+            Some(configured) if configured < MIN => Err(OrchestratorError::ConfigLoad(format!(
+                "Configuration error: `max_concurrent_workspaces` must be at least {MIN} \
+                 (got {configured}). A zero workspace limit leaves no slot for work; omit the \
+                 key to use the default of {}.",
+                defaults::DEFAULT_MAX_CONCURRENT_WORKSPACES
+            ))),
+            _ => Ok(()),
+        }
+    }
+
     /// Get whether stream-json output textification is enabled.
     /// Default: true (convert stream-json events to human-readable text)
     pub fn get_stream_json_textify(&self) -> bool {
@@ -1567,6 +1586,7 @@ impl OrchestratorConfig {
         self.validate_operation_skills()?;
         self.validate_lifecycle_integration()?;
         self.validate_acceptance_max_runtime_secs()?;
+        self.validate_max_concurrent_workspaces()?;
         self.validate_acceptance_escalation()?;
         self.validate_judge_commands()?;
 
