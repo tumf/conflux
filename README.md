@@ -186,7 +186,7 @@ status. The successes are narrow: `observed`, `marked`, `unmarked`, `unchanged`,
 `refresh_refused` — is a non-zero refusal. `previewed`, `refreshed`, and
 `refresh_refused` (exit `28`) belong to `cflx client refresh-proposal`, which
 carries one corrected `proposal.md` from an explicit `--source-ref` into an
-already-applied candidate as a single hook-retaining commit; see `AGENTS.md`.
+already-applied candidate as a single hook-retaining commit; see `docs/client-delegation.md`.
 
 **`wait` waits for the owner, not for you.** It holds while the owner can still
 advance the change on its own — `not queued`, `queued`, `blocked`, `applying`,
