@@ -444,7 +444,11 @@ async fn record_rejection_marker(change_id: &str, reason: &str, repo_root: &Path
         .success();
     let marker_status = git_stdout(
         repo_root,
-        &["status", "--porcelain", "--", &relative_rejected_path],
+        &crate::vcs::git::commands::status_policy::read_only_status_argv(&[
+            "--porcelain",
+            "--",
+            &relative_rejected_path,
+        ]),
         &format!("git status for '{}'", relative_rejected_path),
     )
     .await?;
