@@ -1346,7 +1346,7 @@ impl ParallelExecutor {
                 .is_some()
             {
                 info!(
-                    "Change '{}' dependencies resolved, forcing fresh workspace recreation",
+                    "Change '{}' dependencies resolved, requesting fresh workspace recreation",
                     change_id
                 );
                 self.force_recreate_worktree.insert(change_id.clone());
