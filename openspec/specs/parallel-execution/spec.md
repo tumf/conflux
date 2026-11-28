@@ -4146,6 +4146,14 @@ The monitoring query MUST continue to classify active change paths from staged, 
 **And**: Process-wide `GIT_OPTIONAL_LOCKS` is not set by this policy
 **And**: Mutating commands retain Git's normal lock semantics
 
+#### Scenario: Rejection marker inspection does not request an optional index lock
+
+**Given**: The rejection flow inspects whether `openspec/changes/{change_id}/REJECTED.md` differs from the base branch `HEAD` in the main repository
+**When**: It runs its path-scoped porcelain status observation for that marker path
+**Then**: The child command passes `--no-optional-locks` before `status`
+**And**: The `--porcelain` output shape and the single-path pathspec scope are unchanged
+**And**: The repository-wide scan of production status argv construction reports no call site outside the shared status policy
+
 ### Requirement: Acceptance command failures MUST use bounded Acceptance-only recovery
 
 Managed-worktree execution MUST treat configured Acceptance command launch or execution failure as Acceptance-only recovery on the same applied clean workspace. It MUST allow at most two retries after the initial failure and return terminal error after the third consecutive failure. This counter MUST remain independent from protocol correction, explicit CONTINUE, FAIL-to-Apply cycles, and the outer cycle ceiling; retry MUST NOT rerun Apply or cleanup-review.
