@@ -293,48 +293,140 @@ async fn test_get_or_create_workspace_no_resume_creates_fresh() {
     );
 }
 
-/// dependency resolved 直後に force_recreate 指定された change は
-/// 既存 workspace があっても再利用せず新規作成する。
-#[tokio::test]
-async fn test_get_or_create_workspace_force_recreate_bypasses_reuse() {
+// ---------------------------------------------------------------------------
+// force_recreate guard: dependency-resolved recreation must not destroy work
+// ---------------------------------------------------------------------------
+
+fn git(cwd: &Path, args: &[&str]) -> String {
+    let out = StdCommand::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {:?} failed: {:?}", args, out);
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+/// Repo with one base commit and a worktree on `ws-my-change`.
+/// Returns (tempdir, worktree path, base commit hash).
+fn repo_with_worktree() -> (TempDir, PathBuf, String) {
     let tmp = TempDir::new().unwrap();
-    let workspace_info = WorkspaceInfo {
-        workspace_name: "ws-my-change".to_string(),
-        path: tmp.path().to_path_buf(),
-        change_id: "my-change".to_string(),
-        last_modified: SystemTime::UNIX_EPOCH,
-    };
+    let repo = tmp.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    init_git_repo(&repo);
+    git_commit(&repo, "Initial commit");
+    let wt = tmp.path().join("wt");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "ws-my-change",
+            wt.to_str().unwrap(),
+        ],
+    );
+    let base = git(&repo, &["rev-parse", "HEAD"]);
+    (tmp, wt, base)
+}
+
+async fn run_force_recreate(
+    path: PathBuf,
+    base: &str,
+) -> (bool, ResumeTestManager, Vec<ParallelEvent>) {
     let mut manager = ResumeTestManager {
-        existing: Some(workspace_info),
-        workspace_path: tmp.path().to_path_buf(),
+        existing: Some(WorkspaceInfo {
+            workspace_name: "ws-my-change".to_string(),
+            path: path.clone(),
+            change_id: "my-change".to_string(),
+            last_modified: SystemTime::UNIX_EPOCH,
+        }),
+        workspace_path: path,
         cleanup_calls: vec![],
     };
-    let (tx, _rx) = mpsc::channel::<ParallelEvent>(16);
+    let (tx, mut rx) = mpsc::channel::<ParallelEvent>(16);
     let event_tx = Some(tx);
-
-    let mut force_recreate = HashSet::new();
-    force_recreate.insert("my-change".to_string());
-
+    let force_recreate: HashSet<String> = ["my-change".to_string()].into();
     let (_ws, was_resumed) = get_or_create_workspace(
         &mut manager,
         "my-change",
-        "base-rev",
+        base,
         false,
         &force_recreate,
         &event_tx,
     )
     .await
     .expect("get_or_create_workspace should succeed");
+    drop(event_tx);
+    let mut events = vec![];
+    while let Some(ev) = rx.recv().await {
+        events.push(ev);
+    }
+    (was_resumed, manager, events)
+}
 
+fn assert_preserved(events: &[ParallelEvent], reason: &str) {
+    assert!(events
+        .iter()
+        .any(|e| matches!(e, ParallelEvent::WorkspaceResumed { change_id, .. } if change_id == "my-change")));
     assert!(
-        !was_resumed,
-        "force_recreate 対象は既存 workspace を再利用してはならない"
+        events.iter().any(|e| matches!(e, ParallelEvent::Log(entry)
+            if entry.level == crate::events::LogLevel::Warn
+                && entry.change_id.as_deref() == Some("my-change")
+                && entry.message.contains(reason))),
+        "expected warn log containing {reason:?}"
     );
-    assert_eq!(
-        manager.cleanup_calls,
-        vec!["ws-my-change".to_string()],
-        "force_recreate 対象は stale workspace を cleanup してから fresh recreate すべき"
-    );
+}
+
+#[tokio::test]
+async fn force_recreate_recreates_clean_worktree_with_nothing_ahead() {
+    let (_tmp, wt, base) = repo_with_worktree();
+    let (was_resumed, manager, _) = run_force_recreate(wt, &base).await;
+    assert!(!was_resumed);
+    assert_eq!(manager.cleanup_calls, vec!["ws-my-change".to_string()]);
+}
+
+#[tokio::test]
+async fn force_recreate_recreates_clean_worktree_on_older_base() {
+    let (tmp, wt, _old_base) = repo_with_worktree();
+    let repo = tmp.path().join("repo");
+    git_commit(&repo, "Dependency merged");
+    let new_base = git(&repo, &["rev-parse", "HEAD"]);
+    let (was_resumed, manager, _) = run_force_recreate(wt, &new_base).await;
+    assert!(!was_resumed);
+    assert_eq!(manager.cleanup_calls.len(), 1);
+}
+
+#[tokio::test]
+async fn force_recreate_preserves_dirty_worktree() {
+    let (_tmp, wt, base) = repo_with_worktree();
+    let file = wt.join("untracked.txt");
+    fs::write(&file, "work in progress").unwrap();
+    let (was_resumed, manager, events) = run_force_recreate(wt, &base).await;
+    assert!(was_resumed);
+    assert!(manager.cleanup_calls.is_empty());
+    assert!(file.exists());
+    assert_preserved(&events, "uncommitted changes");
+}
+
+#[tokio::test]
+async fn force_recreate_preserves_worktree_with_commits_ahead() {
+    let (_tmp, wt, base) = repo_with_worktree();
+    git_commit(&wt, "WIP commit");
+    let (was_resumed, manager, events) = run_force_recreate(wt, &base).await;
+    assert!(was_resumed);
+    assert!(manager.cleanup_calls.is_empty());
+    assert_preserved(&events, "1 commit(s) ahead of base");
+}
+
+#[tokio::test]
+async fn force_recreate_preserves_worktree_when_git_inspection_fails() {
+    let tmp = TempDir::new().unwrap();
+    let missing = tmp.path().join("does-not-exist");
+    let (was_resumed, manager, events) = run_force_recreate(missing, "base-rev").await;
+    assert!(was_resumed);
+    assert!(manager.cleanup_calls.is_empty());
+    assert_preserved(&events, "git inspection failed");
 }
 
 // ---------------------------------------------------------------------------

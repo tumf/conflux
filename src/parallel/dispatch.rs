@@ -1683,13 +1683,13 @@ impl ParallelExecutor {
         let force_recreate = self.force_recreate_worktree.remove(&change_id);
         if force_recreate {
             info!(
-                "Dispatching '{}' with forced fresh workspace recreation after dependency resolution",
+                "Dependency resolved: checking existing workspace for {}",
                 change_id
             );
             send_event(
                 &self.event_tx,
                 ParallelEvent::Log(LogEntry::info(format!(
-                    "Dependency resolved: forcing fresh workspace for {}",
+                    "Dependency resolved: checking existing workspace for {}",
                     change_id
                 ))),
             )
