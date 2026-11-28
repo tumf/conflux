@@ -28,6 +28,12 @@ pub const OPENSPEC_GIT_COMMIT_NO_VERIFY_ENV: &str = "OPENSPEC_GIT_COMMIT_NO_VERI
 /// Maximum bytes of hook output to display before truncating
 pub const HOOK_OUTPUT_TRUNCATE_BYTES: usize = 1024;
 
+/// Maximum bytes of each hook output stream kept in memory; the rest is read and discarded.
+const HOOK_OUTPUT_CAPTURE_LIMIT_BYTES: usize = 1024 * 1024;
+
+/// How long to keep reading output after the hook process exits while a pipe is still held open.
+const HOOK_OUTPUT_DRAIN_GRACE: Duration = Duration::from_millis(250);
+
 /// Types of hooks that can be executed
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[allow(dead_code)]
@@ -980,50 +986,89 @@ impl HookRunner {
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        // Own process group so a timed-out hook can be killed with its descendants.
+        cmd.kill_on_drop(true);
+        crate::process_manager::configure_process_group(&mut cmd);
 
-        let mut child = cmd.spawn().map_err(|e| OrchestratorError::HookFailed {
+        let spawn_failed = |e: std::io::Error| OrchestratorError::HookFailed {
             hook_type: hook_type.to_string(),
             message: format!("Failed to spawn hook process: {}", e),
-        })?;
-
-        // Capture output asynchronously
+        };
+        let mut child = cmd.spawn().map_err(spawn_failed)?;
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
+        let mut managed = crate::process_manager::ManagedChild::new(child).map_err(spawn_failed)?;
 
-        // Wait with timeout
-        match timeout(timeout_duration, child.wait()).await {
+        let mut stdout_buf = Vec::new();
+        let mut stderr_buf = Vec::new();
+        // Drain futures borrow the buffers, so bytes read stay available if a drain is abandoned.
+        let waited = {
+            let out_drain = drain_hook_output(stdout, &mut stdout_buf);
+            let err_drain = drain_hook_output(stderr, &mut stderr_buf);
+            tokio::pin!(out_drain, err_drain);
+            let mut out_done = false;
+            let mut err_done = false;
+
+            let waited = timeout(timeout_duration, async {
+                loop {
+                    tokio::select! {
+                        status = managed.wait() => break status,
+                        _ = &mut out_drain, if !out_done => out_done = true,
+                        _ = &mut err_drain, if !err_done => err_done = true,
+                    }
+                }
+            })
+            .await;
+
+            if waited.is_ok() && !(out_done && err_done) {
+                // The hook exited; a background process may still hold a pipe open.
+                let drained = timeout(HOOK_OUTPUT_DRAIN_GRACE, async {
+                    tokio::join!(
+                        async {
+                            if !out_done {
+                                (&mut out_drain).await
+                            }
+                        },
+                        async {
+                            if !err_done {
+                                (&mut err_drain).await
+                            }
+                        }
+                    )
+                })
+                .await;
+                if drained.is_err() {
+                    warn!(
+                        module = module_path!(),
+                        "{} hook exited but its output pipe is still held open; returning output read so far",
+                        hook_type
+                    );
+                }
+            }
+            waited
+        };
+
+        match waited {
             Ok(result) => {
                 let status = result.map_err(|e| OrchestratorError::HookFailed {
                     hook_type: hook_type.to_string(),
                     message: format!("Failed to wait for hook process: {}", e),
                 })?;
-
-                // Read stdout and stderr separately to preserve stream identity
-                let mut stdout_output = String::new();
-                if let Some(mut stdout_pipe) = stdout {
-                    let mut buf = Vec::new();
-                    if (stdout_pipe.read_to_end(&mut buf).await).is_ok() {
-                        if let Ok(s) = String::from_utf8(buf) {
-                            stdout_output = s;
-                        }
-                    }
-                }
-                let mut stderr_output = String::new();
-                if let Some(mut stderr_pipe) = stderr {
-                    let mut buf = Vec::new();
-                    if (stderr_pipe.read_to_end(&mut buf).await).is_ok() {
-                        if let Ok(s) = String::from_utf8(buf) {
-                            stderr_output = s;
-                        }
-                    }
-                }
-
-                Ok((status.success(), stdout_output, stderr_output))
+                Ok((
+                    status.success(),
+                    String::from_utf8_lossy(&stdout_buf).into_owned(),
+                    String::from_utf8_lossy(&stderr_buf).into_owned(),
+                ))
             }
-            Err(_) => Err(OrchestratorError::HookTimeout {
-                hook_type: hook_type.to_string(),
-                timeout_secs: timeout_duration.as_secs(),
-            }),
+            Err(_) => {
+                // Kill the whole group and reap before returning, so a retry never overlaps.
+                let _ = managed.force_kill().await;
+                let _ = managed.wait().await;
+                Err(OrchestratorError::HookTimeout {
+                    hook_type: hook_type.to_string(),
+                    timeout_secs: timeout_duration.as_secs(),
+                })
+            }
         }
     }
 
@@ -1032,6 +1077,21 @@ impl HookRunner {
     #[allow(dead_code)]
     pub fn config(&self) -> &HooksConfig {
         &self.config
+    }
+}
+
+/// Read `pipe` to end-of-file, keeping at most `HOOK_OUTPUT_CAPTURE_LIMIT_BYTES` and discarding the rest.
+async fn drain_hook_output<R: tokio::io::AsyncRead + Unpin>(pipe: Option<R>, buf: &mut Vec<u8>) {
+    let Some(mut pipe) = pipe else { return };
+    let mut chunk = [0u8; 8192];
+    loop {
+        match pipe.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let room = HOOK_OUTPUT_CAPTURE_LIMIT_BYTES.saturating_sub(buf.len());
+                buf.extend_from_slice(&chunk[..n.min(room)]);
+            }
+        }
     }
 }
 
@@ -1244,6 +1304,98 @@ mod tests {
         } else {
             panic!("Expected HookTimeout error");
         }
+    }
+
+    async fn exec_hook_for_test(command: &str) -> (bool, String, String) {
+        HookRunner::new(HooksConfig::default(), ".")
+            .execute_hook(
+                HookType::OnStart,
+                command,
+                &HashMap::new(),
+                Duration::from_secs(30),
+            )
+            .await
+            .expect("hook should run")
+    }
+
+    #[tokio::test]
+    async fn hook_exec_large_output_is_fully_captured() {
+        let (ok, stdout, stderr) = exec_hook_for_test(
+            "head -c 200000 /dev/zero | tr '\\0' y >&2; head -c 200000 /dev/zero | tr '\\0' x",
+        )
+        .await;
+        assert!(ok);
+        assert_eq!(stdout.len(), 200_000);
+        assert_eq!(stderr.len(), 200_000);
+    }
+
+    #[tokio::test]
+    async fn hook_exec_output_capture_is_capped() {
+        let (ok, stdout, _) = exec_hook_for_test("head -c 1100000 /dev/zero | tr '\\0' x").await;
+        assert!(ok);
+        assert_eq!(stdout.len(), 1024 * 1024);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hook_exec_returns_when_background_child_holds_pipe() {
+        let (ok, stdout, _) = exec_hook_for_test("echo before; sleep 300 & echo $!").await;
+        let mut lines = stdout.lines();
+        let first = lines.next();
+        let pid: i32 = lines
+            .next()
+            .and_then(|l| l.trim().parse().ok())
+            .expect("background pid");
+        // Leave no process behind; it may already be gone.
+        let _ = nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(pid),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+        assert!(ok);
+        assert_eq!(first, Some("before"));
+    }
+
+    #[tokio::test]
+    async fn hook_exec_non_utf8_output_is_lossy() {
+        let (_, stdout, _) = exec_hook_for_test("printf 'a\\377b'").await;
+        assert_eq!(stdout, "a\u{FFFD}b");
+    }
+
+    #[cfg(all(unix, feature = "heavy-tests"))]
+    #[tokio::test]
+    async fn hook_exec_timeout_kills_process_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("hook.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let mut receiver = tokio::net::unix::pipe::OpenOptions::new()
+            .open_receiver(&fifo)
+            .unwrap();
+
+        let command = format!(
+            "exec 3>'{}'; echo started >&3; sleep 300 & wait",
+            fifo.display()
+        );
+        let config: HooksConfig = serde_json::from_value(serde_json::json!({
+            "on_start": {"command": command, "timeout": 3, "continue_on_failure": false}
+        }))
+        .unwrap();
+        let runner = HookRunner::new(config, ".");
+        let result = runner
+            .run_hook(HookType::OnStart, &HookContext::default())
+            .await;
+        assert!(matches!(result, Err(OrchestratorError::HookTimeout { .. })));
+
+        // EOF proves both the shell and the background sleep (holding fd 3) are dead.
+        let mut buf = Vec::new();
+        tokio::time::timeout(Duration::from_secs(30), receiver.read_to_end(&mut buf))
+            .await
+            .expect("hook process group still holds the fifo")
+            .unwrap();
+        assert_eq!(buf, b"started\n");
     }
 
     #[tokio::test]
