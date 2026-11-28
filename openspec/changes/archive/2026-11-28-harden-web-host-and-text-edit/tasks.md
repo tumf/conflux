@@ -12,7 +12,7 @@
 
 ## 3. Documentation
 
-- [x] 3.1 Update `docs/guides/USAGE.md` (cross-origin client note and the "Excluded paths" bullet), `docs/guides/WEBUI.md` (after the non-loopback bind paragraph), and the `AGENTS.md` "Local API socket" list with the rule exactly as stated in `proposal.md` sections 1 and 2: TCP requests whose `Host` is not an IP literal, `localhost`, or a `--web-allowed-origin` host get 403 `forbidden` (DNS rebinding defense), the Unix socket is unaffected, and remote text edit refuses `.cflx.jsonc` at any depth, case-insensitively, as `conflux_owned_path`. Done when each of the three files contains both the phrase "DNS rebinding" and `.cflx.jsonc` in those sections. (verification: manual - documentation text is not executable, reviewers confirm the three sections against proposal sections 1 and 2; `grep -n -i "dns rebinding" docs/guides/WEBUI.md docs/guides/USAGE.md AGENTS.md`; verification-id: host-rule-docs)
+- [x] 3.1 Update `docs/guides/USAGE.md` (cross-origin client note and the "Excluded paths" bullet), `docs/guides/WEBUI.md` (after the non-loopback bind paragraph), and the `AGENTS.md` "Local API socket" list with the rule exactly as stated in `proposal.md` sections 1 and 2: TCP requests whose `Host` is not an IP literal, `localhost`, or a `--web-allowed-origin` host get 403 `forbidden` (DNS rebinding defense), the Unix socket is unaffected, and remote text edit refuses `.cflx.jsonc` at any depth, case-insensitively, as `conflux_owned_path`. Done when each of the three files contains both the phrase "DNS rebinding" and `.cflx.jsonc` in those sections. (verification: manual - `grep -n -i -e "dns rebinding" -e ".cflx.jsonc" docs/guides/WEBUI.md docs/guides/USAGE.md AGENTS.md`; verification-id: host-rule-docs)
 
 ## Future Work
 
