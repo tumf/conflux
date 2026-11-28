@@ -786,6 +786,14 @@ async fn gate(State(state): State<RemoteControlState>, request: Request, next: N
         Err(error) => return error.into_response(),
     };
 
+    // Only the TCP listener is reachable from a browser, so only it can receive
+    // a DNS-rebound request; the Unix socket and unmarked test routers skip this.
+    if request.extensions().get::<ApiTransport>() == Some(&ApiTransport::Tcp) {
+        if let Err(error) = state.auth.check_host(request.headers(), &correlation) {
+            return error.into_response();
+        }
+    }
+
     let allowed_origin = match state.auth.check_origin(request.headers(), &correlation) {
         Ok(origin) => origin,
         Err(error) => return error.into_response(),

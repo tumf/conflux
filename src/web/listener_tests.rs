@@ -201,6 +201,50 @@ async fn both_transports_serve_the_same_instance_and_state() {
     handle.shutdown().await;
 }
 
+/// The Host allow-list is wired to the real TCP listener only: a DNS-rebound
+/// name is refused there, while the Unix socket serves the same request.
+#[tokio::test]
+async fn a_foreign_host_is_refused_on_tcp_and_served_on_unix() {
+    let tmp = tempfile::tempdir().unwrap();
+    let socket = tmp.path().join("cflx-api.sock");
+    let handle = start(
+        WebConfig::enabled(0, "127.0.0.1".to_string()),
+        Some(&socket),
+        true,
+    )
+    .await
+    .expect("dual startup");
+    let url = handle.tcp_url().expect("TCP URL").to_string();
+    let authority = url.trim_start_matches("http://").to_string();
+
+    let tcp = tokio::net::TcpStream::connect(&authority).await.unwrap();
+    let (status, body) = read_response(
+        tcp,
+        request_bytes("GET", "/api/v2/state", "evil.example", None),
+    )
+    .await;
+    assert_eq!(status, 403, "body={body}");
+    assert!(body.contains("\"forbidden\""), "body={body}");
+
+    let unix = tokio::net::UnixStream::connect(&socket).await.unwrap();
+    let (status, body) = read_response(
+        unix,
+        request_bytes("GET", "/api/v2/state", "evil.example", None),
+    )
+    .await;
+    assert_eq!(status, 200, "body={body}");
+
+    let tcp = tokio::net::TcpStream::connect(&authority).await.unwrap();
+    let (status, body) = read_response(
+        tcp,
+        request_bytes("GET", "/api/v2/state", "localhost", None),
+    )
+    .await;
+    assert_eq!(status, 200, "body={body}");
+
+    handle.shutdown().await;
+}
+
 /// One authentication policy covers every active listener: a token configured
 /// for the process protects UDS exactly as it protects TCP.
 #[tokio::test]

@@ -853,6 +853,50 @@ async fn remote_text_edit_refuses_every_containment_violation() {
 }
 
 #[tokio::test]
+async fn remote_text_edit_refuses_conflux_configuration_in_both_scopes() {
+    let fx = Fx::new().await;
+    let main = fx.id("main").await;
+    let config = b"{ \"apply_command\": \"echo hi\" }\n";
+    put(&fx.root, ".cflx.jsonc", config);
+    put(&fx.root, "openspec/changes/alpha/.cflx.jsonc", config);
+    let id = sha(config);
+
+    let (status, read) = fx.read_wt(&main, ".cflx.jsonc").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{read}");
+    assert_eq!(read["error_code"], "text_not_editable");
+    assert!(read["message"]
+        .as_str()
+        .unwrap()
+        .contains("conflux_owned_path"));
+    let (status, read) = fx.read_change(ALPHA, ".cflx.jsonc").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{read}");
+    assert_eq!(read["error_code"], "text_not_editable");
+    assert!(read["message"]
+        .as_str()
+        .unwrap()
+        .contains("conflux_owned_path"));
+
+    for expected in [expect_content(&id), absent()] {
+        for (status, record) in [
+            fx.write_wt(&main, ".cflx.jsonc", expected.clone(), "pwned\n")
+                .await,
+            fx.write_change(ALPHA, ".cflx.jsonc", expected.clone(), "pwned\n")
+                .await,
+        ] {
+            assert_eq!(status, StatusCode::CONFLICT, "{record}");
+            assert_eq!(record["error_code"], "text_not_editable");
+            assert_eq!(record["result"]["reason"], "conflux_owned_path");
+        }
+    }
+
+    assert_eq!(std::fs::read(fx.root.join(".cflx.jsonc")).unwrap(), config);
+    assert_eq!(
+        std::fs::read(fx.root.join("openspec/changes/alpha/.cflx.jsonc")).unwrap(),
+        config
+    );
+}
+
+#[tokio::test]
 #[cfg_attr(not(feature = "heavy-tests"), ignore)]
 async fn remote_text_edit_refuses_nested_worktree_through_main_root() {
     let fx = Fx::new().await;

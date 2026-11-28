@@ -194,7 +194,14 @@ fn lexical_refusal(components: &[&str]) -> Option<NotEditable> {
     {
         return Some(NotEditable::GitMetadata);
     }
-    if components.first() == Some(&".wt") || components == [".conflux-inflight"] {
+    // The project configuration holds shell commands the owner executes, so
+    // editing it remotely would be argv registration over TCP.
+    if components.first() == Some(&".wt")
+        || components == [".conflux-inflight"]
+        || components.iter().any(|component| {
+            component.eq_ignore_ascii_case(crate::config::defaults::PROJECT_CONFIG_FILE)
+        })
+    {
         return Some(NotEditable::ConfluxOwnedPath);
     }
     None

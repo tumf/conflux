@@ -499,6 +499,11 @@ curl --unix-socket "$(git rev-parse --git-common-dir)/cflx-api.sock" \
   with nothing started; a finite run removes its own socket on completion.
 - A live socket or non-socket entry at the target path is never removed; only an
   unreachable stale socket is replaced.
+- TCP requests whose `Host` is not an IP literal, `localhost`, or a
+  `--web-allowed-origin` host get 403 `forbidden` before origin and credential
+  checks (DNS rebinding defense); the Unix socket is unaffected. Remote text
+  edit refuses `.cflx.jsonc` at any depth, case-insensitively, as
+  `conflux_owned_path`, on both transports.
 - Browsers cannot open a `unix://` endpoint. It is for local clients and reverse
   proxies; the QR popup still encodes the TCP URL only.
 

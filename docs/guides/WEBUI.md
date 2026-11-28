@@ -99,6 +99,15 @@ remote-control API, and the process refuses to start without one. Use
 `--web-auth-token-env VAR` (recommended) or `--web-auth-token TOKEN`; the two are
 mutually exclusive. See [USAGE.md](USAGE.md#remote-control-api-apiv2).
 
+As a DNS rebinding defense, the TCP listener refuses any `/api/v2` request
+whose `Host` is not an IP literal, exactly `localhost`, or the host of a
+configured `--web-allowed-origin`, with 403 `forbidden` before origin or token
+checks. The port is not compared. Reaching the console through any other name
+(a reverse proxy, an `/etc/hosts` alias) requires declaring it with
+`--web-allowed-origin`. The Unix socket is unaffected. Remote text edit
+refuses the project configuration `.cflx.jsonc` at any depth,
+case-insensitively, as `conflux_owned_path`.
+
 `--web-port`, `--web-bind`, and the allowed-origin options configure the TCP
 listener only; the Unix socket is controlled solely by its default, override, or
 opt-out.
