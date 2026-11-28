@@ -23,6 +23,48 @@ use tokio::sync::{mpsc, Mutex};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
+/// Requests termination of a cancelled agent command and waits for its typed
+/// process-group cleanup evidence, so a cancelled phase never returns while the
+/// agent may still be writing in the worktree.
+pub(crate) async fn terminate_and_confirm_cleanup(
+    child: &mut crate::process_manager::StreamingChildHandle,
+    operation: &str,
+    change_id: &str,
+    workspace_path: &Path,
+) -> Result<()> {
+    let _ = child.terminate();
+    // Bounded: a runner parked in leader wait never reads the terminate signal.
+    let report = match tokio::time::timeout(
+        crate::ai_command_runner::RUN_COMMAND_CLEANUP_DEADLINE,
+        child.process_group_cleanup(),
+    )
+    .await
+    {
+        Ok(report) => report,
+        Err(_) => crate::process_manager::ProcessGroupCleanupReport::missing(
+            "no process-group cleanup evidence arrived within the run-command cleanup deadline after termination was requested",
+        ),
+    };
+    if report.is_confirmed() {
+        return Ok(());
+    }
+    warn!(
+        operation = operation,
+        change_id = change_id,
+        workspace = %workspace_path.display(),
+        diagnostics = %report.diagnostics(),
+        "Process-group cleanup could not be confirmed after cancellation"
+    );
+    // Must not contain "Cancelled": dispatch treats that text as an intentional stop.
+    Err(OrchestratorError::AgentCommand(format!(
+        "{} process-group cleanup could not be confirmed after cancellation for '{}' in workspace '{}'; the stopped agent may still be running in the worktree. {}. Resolve or terminate the surviving processes before retrying.",
+        operation,
+        change_id,
+        workspace_path.display(),
+        report.diagnostics()
+    )))
+}
+
 async fn wait_for_streaming_child_with_cancel(
     child: &mut crate::process_manager::StreamingChildHandle,
     cancel_token: Option<&CancellationToken>,
@@ -41,7 +83,7 @@ async fn wait_for_streaming_child_with_cancel(
                     attempt = attempt,
                     "Cancellation observed while waiting for child status; terminating child"
                 );
-                let _ = child.terminate();
+                terminate_and_confirm_cleanup(child, operation, change_id, workspace_path).await?;
                 // Typed intentional stop: the run boundary must be able to tell
                 // cancellation apart from an agent-command crash without
                 // matching on message text.
@@ -389,9 +431,11 @@ async fn run_cleanup_review_attempt(
                     );
                     // Terminate through the managed handle, then drain and close
                     // the owned channel so no producer is left writing into it.
-                    let _ = child.terminate();
                     output_rx.close();
+                    let cleanup =
+                        terminate_and_confirm_cleanup(&mut child, "cleanup-review", change_id, workspace_path).await;
                     while output_rx.recv().await.is_some() {}
+                    cleanup?;
                     return Err(OrchestratorError::cancelled(
                         "cleanup-review",
                         change_id,
@@ -1157,7 +1201,8 @@ pub async fn execute_archive_in_workspace(
                             attempt = attempt,
                             "Archive cancellation observed while waiting for streaming output; terminating child"
                         );
-                        let _ = child.terminate();
+                        output_rx.close();
+                        terminate_and_confirm_cleanup(&mut child, "archive", change_id, workspace_path).await?;
                         return Err(OrchestratorError::AgentCommand(format!(
                             "Cancelled archive for '{}' in workspace '{}'",
                             change_id,
@@ -2218,7 +2263,7 @@ pub(crate) fn declaration_invalid_findings(
 
 /// One Acceptance invocation, recording what it did into `trace`.
 #[allow(clippy::too_many_arguments)]
-async fn run_acceptance_invocation(
+pub(crate) async fn run_acceptance_invocation(
     change_id: &str,
     workspace_path: &Path,
     agent: &mut AgentRunner,
@@ -2691,7 +2736,8 @@ async fn run_acceptance_invocation(
                             iteration = acceptance_iteration,
                             "Acceptance cancellation observed while waiting for streaming output; terminating child"
                         );
-                        let _ = child.terminate();
+                        output_rx.close();
+                        terminate_and_confirm_cleanup(&mut child, "acceptance", change_id, workspace_path).await?;
                         return Ok((crate::orchestration::AcceptanceResult::Cancelled, 0));
                     }
                     result = recv_with_deadline => result,
@@ -2736,7 +2782,8 @@ async fn run_acceptance_invocation(
                         iteration = acceptance_iteration,
                         "Acceptance cancellation observed while waiting for streaming output; terminating child"
                     );
-                    let _ = child.terminate();
+                    output_rx.close();
+                    terminate_and_confirm_cleanup(&mut child, "acceptance", change_id, workspace_path).await?;
                     return Ok((crate::orchestration::AcceptanceResult::Cancelled, 0));
                 }
                 line = output_rx.recv() => match line {
@@ -2755,7 +2802,9 @@ async fn run_acceptance_invocation(
         // wins before parsing or recording any later output.
         if cancel_token.is_some_and(|token| token.is_cancelled()) {
             warn!("Acceptance test cancelled for: {}", change_id);
-            let _ = child.terminate();
+            output_rx.close();
+            terminate_and_confirm_cleanup(&mut child, "acceptance", change_id, workspace_path)
+                .await?;
             return Ok((crate::orchestration::AcceptanceResult::Cancelled, 0));
         }
 
@@ -2824,7 +2873,7 @@ async fn run_acceptance_invocation(
     .await
     {
         Ok(status) => status,
-        Err(err) if cancel_token.is_some_and(|token| token.is_cancelled()) => {
+        Err(err) if err.is_cancellation() => {
             warn!(
                 change_id = %change_id,
                 workspace = %workspace_path.display(),
