@@ -774,6 +774,47 @@ mod validation_tests {
         assert_eq!((completed, total), (1, 2));
     }
 
+    const UNCLOSED_FENCE_TASKS: &str = "- [x] 1. A\n````md\nexample\n```\n- [ ] 2. B\n";
+    const CLOSED_LONG_FENCE_TASKS: &str = "- [x] 1. A\n````\n```\n- [ ] fenced\n````\n- [ ] 2. B\n";
+
+    fn unclosed_fence_errors(content: &str, strict: bool) -> Vec<String> {
+        let (errors, _) = validate_tasks_content(content, "test", strict, "off", None, None);
+        errors
+            .into_iter()
+            .filter(|error| error.contains("Unclosed code fence"))
+            .collect()
+    }
+
+    #[test]
+    fn unclosed_fence_count_tasks_counts_tail() {
+        assert_eq!(count_tasks(UNCLOSED_FENCE_TASKS), (1, 2));
+        assert_eq!(
+            count_tasks("- [x] 1. A\n~~~~\nexample\n~~~\n- [ ] 2. B\n"),
+            (1, 2)
+        );
+        assert_eq!(count_tasks(CLOSED_LONG_FENCE_TASKS), (1, 2));
+        assert_eq!(count_tasks("```cargo test``` passes\n- [ ] next\n"), (0, 1));
+    }
+
+    #[test]
+    fn unclosed_fence_is_reported_by_validation() {
+        for strict in [false, true] {
+            let errors = unclosed_fence_errors(UNCLOSED_FENCE_TASKS, strict);
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert!(errors[0].contains("tasks.md:2"), "{errors:?}");
+            assert!(unclosed_fence_errors(CLOSED_LONG_FENCE_TASKS, strict).is_empty());
+            assert!(
+                unclosed_fence_errors("```cargo test``` passes\n- [ ] next\n", strict).is_empty()
+            );
+        }
+        let (errors, _) =
+            validate_tasks_content(CLOSED_LONG_FENCE_TASKS, "test", true, "off", None, None);
+        assert!(
+            !errors.iter().any(|error| error.contains("fenced")),
+            "{errors:?}"
+        );
+    }
+
     #[test]
     fn validate_tasks_ignores_recovered_notes_inside_fences() {
         for (strict, evidence_mode) in [(false, "off"), (true, "error")] {
