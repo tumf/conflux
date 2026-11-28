@@ -234,37 +234,63 @@ pub async fn create_archive_wip_commit<P: AsRef<Path>>(
     Ok(())
 }
 
-/// Squash all archive WIP commits into a final Archive commit.
+/// Squash the archive WIP commits at the tip of `HEAD` into a final Archive commit.
+///
+/// Only the contiguous first-parent run of commits whose whole subject is
+/// `WIP(archive): <id> (attempt#<digits>)` is selected, so look-alike commits of
+/// a longer id or of a previous use of the same id below the tip are never
+/// rewritten. `HEAD` is left unchanged on refusal and restored on failure.
 pub async fn squash_archive_wip_commits<P: AsRef<Path>>(cwd: P, change_id: &str) -> VcsResult<()> {
-    let wip_pattern = format!("WIP(archive): {}", change_id);
-    let wip_commits = run_git(
-        &[
-            "rev-list",
-            "--reverse",
-            "--grep",
-            &wip_pattern,
-            "--fixed-strings",
-            "HEAD",
-        ],
+    let original_head = run_git(&["rev-parse", "HEAD"], &cwd).await?;
+    let original_head = original_head.trim();
+    let log = run_git(
+        &["log", "--first-parent", "--format=%H%x09%P%x09%s", "HEAD"],
         &cwd,
     )
     .await?;
-    let first_wip = wip_commits
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .ok_or_else(|| {
-            VcsError::git_command(format!("No archive WIP commits found for {}", change_id))
-        })?;
+    let prefix = format!("WIP(archive): {} (attempt#", change_id);
 
-    let parent_revision = run_git(&["rev-parse", &format!("{}^", first_wip)], &cwd).await?;
-    let parent_revision = parent_revision.trim();
+    let mut oldest_parent = None;
+    for line in log.lines() {
+        let mut fields = line.splitn(3, '\t');
+        let (Some(hash), Some(parents), Some(subject)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            break;
+        };
+        let is_wip = subject
+            .strip_prefix(&prefix)
+            .and_then(|rest| rest.strip_suffix(')'))
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        if !is_wip {
+            break;
+        }
+        let parents: Vec<&str> = parents.split_whitespace().collect();
+        if parents.len() != 1 {
+            return Err(VcsError::git_command(format!(
+                "Refusing to squash archive WIP commit {hash} for {change_id}: expected exactly one parent, found {}",
+                parents.len()
+            )));
+        }
+        oldest_parent = Some(parents[0].to_string());
+    }
+    let parent_revision = oldest_parent.ok_or_else(|| {
+        VcsError::git_command(format!("No archive WIP commits found for {}", change_id))
+    })?;
 
-    run_git(&["reset", "--soft", parent_revision], &cwd).await?;
-    validate_staged_snapshot(&cwd).await?;
+    run_git(&["reset", "--soft", &parent_revision], &cwd).await?;
     let archive_message = format!("Archive: {}", change_id);
-    run_git(&["commit", "--allow-empty", "-m", &archive_message], cwd).await?;
-    Ok(())
+    let result = match validate_staged_snapshot(&cwd).await {
+        Ok(()) => run_git(&["commit", "--allow-empty", "-m", &archive_message], &cwd)
+            .await
+            .map(|_| ()),
+        Err(error) => Err(error),
+    };
+    if result.is_err() {
+        // Mixed reset: restores HEAD and the index, never touches working-tree files.
+        let _ = run_git(&["reset", "-q", original_head], &cwd).await;
+    }
+    result
 }
 
 /// List change IDs from the HEAD commit tree.
@@ -899,6 +925,115 @@ mod tests {
         std::fs::create_dir_all(path.parent().expect("fixture path has a parent"))
             .expect("create fixture directory");
         std::fs::write(path, contents).expect("write fixture file");
+    }
+
+    async fn fixture_commit(root: &Path, file: &str, message: &str) -> String {
+        write_fixture_file(&root.join(file), message);
+        git_fixture(root, &["add", "-A"]).await;
+        git_fixture(root, &["commit", "-qm", message]).await;
+        head(root).await
+    }
+
+    async fn head(root: &Path) -> String {
+        git_fixture(root, &["rev-parse", "HEAD"])
+            .await
+            .trim()
+            .to_string()
+    }
+
+    async fn assert_squashed_onto(root: &Path, apply: &str, last_wip: &str) {
+        squash_archive_wip_commits(root, "add-foo").await.unwrap();
+        let subject = git_fixture(root, &["log", "-1", "--format=%s"]).await;
+        assert_eq!(subject.trim(), "Archive: add-foo");
+        let parent = git_fixture(root, &["rev-parse", "HEAD^"]).await;
+        assert_eq!(parent.trim(), apply);
+        let tree = git_fixture(root, &["rev-parse", "HEAD^{tree}"]).await;
+        let wip_tree = git_fixture(root, &["rev-parse", &format!("{last_wip}^{{tree}}")]).await;
+        assert_eq!(tree, wip_tree);
+    }
+
+    #[tokio::test]
+    async fn squash_archive_wip_ignores_older_wip_of_longer_id() {
+        let temp_dir = TempDir::new().unwrap();
+        let root = temp_dir.path();
+        init_fixture_repo(root).await;
+        fixture_commit(root, "base", "base").await;
+        let old = fixture_commit(root, "bar", "WIP(archive): add-foo-bar (attempt#1)").await;
+        let mid = fixture_commit(root, "mid", "unrelated").await;
+        let apply = fixture_commit(root, "foo", "Apply: add-foo").await;
+        fixture_commit(root, "foo", "WIP(archive): add-foo (attempt#1)").await;
+        let last = fixture_commit(root, "foo", "WIP(archive): add-foo (attempt#2)").await;
+
+        assert_squashed_onto(root, &apply, &last).await;
+        let kept = git_fixture(root, &["rev-list", "--first-parent", "HEAD"]).await;
+        assert!(kept.contains(&old) && kept.contains(&mid));
+    }
+
+    #[tokio::test]
+    async fn squash_archive_wip_ignores_previous_use_of_same_id() {
+        let temp_dir = TempDir::new().unwrap();
+        let root = temp_dir.path();
+        init_fixture_repo(root).await;
+        fixture_commit(root, "base", "base").await;
+        let old = fixture_commit(root, "old", "WIP(archive): add-foo (attempt#1)").await;
+        fixture_commit(root, "mid", "unrelated").await;
+        let apply = fixture_commit(root, "foo", "Apply: add-foo").await;
+        let last = fixture_commit(root, "foo", "WIP(archive): add-foo (attempt#1)").await;
+
+        assert_squashed_onto(root, &apply, &last).await;
+        let kept = git_fixture(root, &["rev-list", "--first-parent", "HEAD"]).await;
+        assert!(kept.contains(&old));
+    }
+
+    #[tokio::test]
+    async fn squash_archive_wip_squashes_tip_run() {
+        let temp_dir = TempDir::new().unwrap();
+        let root = temp_dir.path();
+        init_fixture_repo(root).await;
+        fixture_commit(root, "base", "base").await;
+        let apply = fixture_commit(root, "foo", "Apply: add-foo").await;
+        fixture_commit(root, "foo", "WIP(archive): add-foo (attempt#1)").await;
+        let last = fixture_commit(root, "foo2", "WIP(archive): add-foo (attempt#2)").await;
+
+        assert_squashed_onto(root, &apply, &last).await;
+    }
+
+    #[tokio::test]
+    async fn squash_archive_wip_refuses_without_exact_tip_match() {
+        let temp_dir = TempDir::new().unwrap();
+        let root = temp_dir.path();
+        init_fixture_repo(root).await;
+        fixture_commit(root, "old", "WIP(archive): add-foo (attempt#1)").await;
+        let apply = fixture_commit(root, "foo", "Apply: add-foo").await;
+        let error = squash_archive_wip_commits(root, "add-foo")
+            .await
+            .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("No archive WIP commits found for add-foo"));
+        assert_eq!(head(root).await, apply);
+
+        let longer = fixture_commit(root, "bar", "WIP(archive): add-foo-bar (attempt#1)").await;
+        assert!(squash_archive_wip_commits(root, "add-foo").await.is_err());
+        assert_eq!(head(root).await, longer);
+    }
+
+    #[tokio::test]
+    async fn squash_archive_wip_restores_head_on_commit_failure() {
+        let temp_dir = TempDir::new().unwrap();
+        let root = temp_dir.path();
+        init_fixture_repo(root).await;
+        fixture_commit(root, "base", "base").await;
+        let wip = fixture_commit(root, "foo", "WIP(archive): add-foo (attempt#1)").await;
+        let hook = root.join(".git/hooks/pre-commit");
+        write_fixture_file(&hook, "#!/bin/sh\nexit 1\n");
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(squash_archive_wip_commits(root, "add-foo").await.is_err());
+        assert_eq!(head(root).await, wip);
+        let status = git_fixture(root, &["status", "--porcelain"]).await;
+        assert!(status.trim().is_empty(), "unexpected status: {status}");
     }
 
     #[tokio::test]

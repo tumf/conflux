@@ -1,8 +1,7 @@
-use crate::openspec_cmd::promotion::{
-    delta_to_canonical, merge_spec_delta, simulate_promotion, split_spec,
-};
+use crate::openspec_cmd::promotion::{simulate_promotion, split_spec};
 use chrono::Local;
 use std::fs;
+use std::io;
 use std::path::Path;
 
 /// True when promoted canonical content carries no `### Requirement:` block.
@@ -38,16 +37,12 @@ impl<'a> ArchiveEngine<'a> {
             return Err(format!("Validation failed:\n{}", errors.join("\n")));
         }
 
-        // Simulate spec promotion
-        if !skip_specs {
-            let sim_errors = self.simulate_spec_promotion(&change_dir);
-            if !sim_errors.is_empty() {
-                return Err(format!(
-                    "Spec promotion simulation failed:\n{}",
-                    sim_errors.join("\n")
-                ));
-            }
-        }
+        // Plan every promotion before any mutation so a predictable error writes nothing.
+        let plan = if skip_specs {
+            Vec::new()
+        } else {
+            self.plan_spec_promotion(&change_dir)?
+        };
 
         // Create archive directory
         fs::create_dir_all(&self.manager.archive_dir)
@@ -63,15 +58,36 @@ impl<'a> ArchiveEngine<'a> {
             ));
         }
 
-        fs::rename(&change_dir, &archive_dest)
-            .map_err(|e| format!("Failed to move to archive: {}", e))?;
+        let mut written: Vec<String> = Vec::new();
+        for (spec_name, content) in plan {
+            let canonical_dir = self.manager.specs_dir.join(&spec_name);
+            // A capability left without requirements loses its whole directory.
+            let result = match &content {
+                None => fs::remove_dir_all(&canonical_dir),
+                Some(text) => fs::create_dir_all(&canonical_dir)
+                    .and_then(|_| fs::write(canonical_dir.join("spec.md"), text)),
+            };
+            if let Err(e) = result {
+                return Err(not_archived_error(
+                    &format!("Failed to update spec '{}': {}", spec_name, e),
+                    &written,
+                ));
+            }
+            written.push(spec_name);
+        }
 
-        // Update specs
+        // Moving the change is the last mutation.
+        if let Err(e) = fs::rename(&change_dir, &archive_dest) {
+            return Err(not_archived_error(
+                &format!("Failed to move to archive: {}", e),
+                &written,
+            ));
+        }
+
         if !skip_specs {
-            let specs_updated = self.update_specs_from_change(&archive_dest);
             Ok(format!(
                 "Archived to openspec/changes/archive/{}\nSpecs updated: {:?}",
-                archive_name, specs_updated
+                archive_name, written
             ))
         } else {
             Ok(format!(
@@ -81,129 +97,84 @@ impl<'a> ArchiveEngine<'a> {
         }
     }
 
-    fn simulate_spec_promotion(&self, change_dir: &Path) -> Vec<String> {
-        let mut errors = Vec::new();
+    /// Read-only promotion plan: `(capability, new canonical content)` sorted by
+    /// capability, where `None` means the capability directory is removed.
+    fn plan_spec_promotion(
+        &self,
+        change_dir: &Path,
+    ) -> Result<Vec<(String, Option<String>)>, String> {
         let specs_dir = change_dir.join("specs");
         if !specs_dir.exists() {
-            return errors;
+            return Ok(Vec::new());
         }
 
-        if let Ok(entries) = fs::read_dir(&specs_dir) {
-            for entry in entries.filter_map(|e| e.ok()) {
-                let path = entry.path();
-                if !path.is_dir() {
-                    continue;
-                }
-                let spec_file = path.join("spec.md");
-                if !spec_file.exists() {
-                    continue;
-                }
-
-                let spec_name = path
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_string();
-
-                let canonical_spec = self.manager.specs_dir.join(&spec_name).join("spec.md");
-                let canonical_content = if canonical_spec.exists() {
-                    Some(fs::read_to_string(&canonical_spec).unwrap_or_default())
-                } else {
-                    None
-                };
-                let delta_content = match fs::read_to_string(&spec_file) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        errors.push(format!("{}: Failed to read delta: {}", spec_name, e));
-                        continue;
-                    }
-                };
-
-                let (_, sim_errors) =
-                    simulate_promotion(canonical_content.as_deref(), &delta_content);
-                for err in sim_errors {
-                    errors.push(format!("{}: {}", spec_name, err));
-                }
-            }
-        }
-
-        errors
-    }
-
-    fn update_specs_from_change(&self, change_dir: &Path) -> Vec<String> {
-        let mut updated = Vec::new();
-        let specs_dir = change_dir.join("specs");
-
-        if !specs_dir.exists() {
-            return updated;
-        }
-
-        if let Ok(entries) = fs::read_dir(&specs_dir) {
-            for entry in entries.filter_map(|e| e.ok()) {
-                let path = entry.path();
-                if !path.is_dir() {
-                    continue;
-                }
-                let spec_file = path.join("spec.md");
-                if !spec_file.exists() {
-                    continue;
-                }
-
-                let spec_name = path
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_string();
-
-                let canonical_dir = self.manager.specs_dir.join(&spec_name);
-                let canonical_spec = canonical_dir.join("spec.md");
-
-                // Create parent dir
-                let _ = fs::create_dir_all(&canonical_dir);
-
-                let delta_content = match fs::read_to_string(&spec_file) {
-                    Ok(c) => c,
-                    Err(_) => continue,
-                };
-
-                if canonical_spec.exists() {
-                    let canonical_content = fs::read_to_string(&canonical_spec).unwrap_or_default();
-                    let (merged, errors) = merge_spec_delta(&canonical_content, &delta_content);
-                    if errors.is_empty() {
-                        // A delta that removes every requirement of a capability
-                        // leaves a preamble-only file behind. Keeping it would
-                        // advertise a capability that no longer has any
-                        // behavior, so the whole capability directory goes.
-                        if has_no_requirements(&merged) {
-                            let _ = fs::remove_dir_all(&canonical_dir);
-                        } else {
-                            let _ = fs::write(&canonical_spec, merged);
+        let mut failures = Vec::new();
+        let mut capabilities = Vec::new();
+        match fs::read_dir(&specs_dir) {
+            Ok(entries) => {
+                for entry in entries {
+                    match entry {
+                        Ok(entry) => {
+                            let path = entry.path();
+                            if path.is_dir() && path.join("spec.md").exists() {
+                                capabilities.push(entry.file_name().to_string_lossy().to_string());
+                            }
                         }
-                        updated.push(spec_name);
-                    } else {
-                        eprintln!(
-                            "parse error/promotion error for spec '{}': {}",
-                            spec_name,
-                            errors.join("; ")
-                        );
-                    }
-                } else {
-                    match delta_to_canonical(&delta_content) {
-                        Ok(canonicalized) => {
-                            let _ = fs::write(&canonical_spec, canonicalized);
-                            updated.push(spec_name);
-                        }
-                        Err(err) => {
-                            eprintln!(
-                                "parse error/promotion error for spec '{}': {}",
-                                spec_name, err
-                            );
-                        }
+                        Err(e) => failures.push(format!("specs: Failed to list entry: {}", e)),
                     }
                 }
             }
+            Err(e) => failures.push(format!("specs: Failed to list directory: {}", e)),
+        }
+        capabilities.sort();
+
+        let mut plan = Vec::new();
+        for spec_name in capabilities {
+            let delta = match fs::read_to_string(specs_dir.join(&spec_name).join("spec.md")) {
+                Ok(c) => c,
+                Err(e) => {
+                    failures.push(format!("{}: Failed to read delta: {}", spec_name, e));
+                    continue;
+                }
+            };
+            let canonical_spec = self.manager.specs_dir.join(&spec_name).join("spec.md");
+            let canonical = match fs::read_to_string(&canonical_spec) {
+                Ok(c) => Some(c),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(e) => {
+                    failures.push(format!(
+                        "{}: Failed to read canonical spec: {}",
+                        spec_name, e
+                    ));
+                    continue;
+                }
+            };
+            let (merged, errors) = simulate_promotion(canonical.as_deref(), &delta);
+            if !errors.is_empty() {
+                for err in errors {
+                    failures.push(format!("{}: {}", spec_name, err));
+                }
+                continue;
+            }
+            let content = if canonical.is_some() && has_no_requirements(&merged) {
+                None
+            } else {
+                Some(merged)
+            };
+            plan.push((spec_name, content));
         }
 
-        updated
+        if failures.is_empty() {
+            Ok(plan)
+        } else {
+            Err(format!("Spec promotion failed:\n{}", failures.join("\n")))
+        }
     }
+}
+
+fn not_archived_error(cause: &str, written: &[String]) -> String {
+    format!(
+        "{}\nCanonical specs already written: {:?}\nThe change was not archived. Restore the listed canonical specs (for example `git checkout -- openspec/specs/<name>`) before retrying.",
+        cause, written
+    )
 }
