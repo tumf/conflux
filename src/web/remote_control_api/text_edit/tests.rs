@@ -30,6 +30,27 @@ fn listing(dir: &Path) -> Vec<String> {
 }
 
 #[test]
+fn remote_text_edit_refuses_conflux_configuration_lexically() {
+    for path in [
+        ".cflx.jsonc",
+        ".CFLX.JSONC",
+        "sub/.cflx.jsonc",
+        ".cflx.jsonc/x",
+    ] {
+        let components: Vec<&str> = path.split('/').collect();
+        assert_eq!(
+            lexical_refusal(&components),
+            Some(NotEditable::ConfluxOwnedPath),
+            "{path}"
+        );
+    }
+    for path in [".cflx.jsonc.bak", "cflx.jsonc", "sub/.conflux-inflight"] {
+        let components: Vec<&str> = path.split('/').collect();
+        assert_eq!(lexical_refusal(&components), None, "{path}");
+    }
+}
+
+#[test]
 fn remote_text_edit_lexical_rules_refuse_before_any_filesystem_access() {
     for ok in [
         "a",

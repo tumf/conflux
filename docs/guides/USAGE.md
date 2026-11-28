@@ -217,6 +217,13 @@ Notes for client authors:
   the externally visible origin must declare it with `--web-allowed-origin`
   (repeatable, exact `scheme://host[:port]`); wildcards and forwarded headers
   are never honored.
+- As a DNS rebinding defense, a TCP request whose `Host` is not an IP literal,
+  exactly `localhost`, or the host of a `--web-allowed-origin` is refused with
+  403 `forbidden` before origin or credential checks, on every `/api/v2` route
+  including `/api/v2/health`. The port is not compared. A proxy or DNS alias
+  name must be declared with `--web-allowed-origin`. The Unix socket is not
+  Host-checked. Remote text edit also refuses `.cflx.jsonc` (see "Excluded
+  paths" below).
 - Errors carry a stable `error_code` to branch on — `stale_revision` and
   `idempotency_mismatch` are both HTTP 409 but mean different things.
 - `GET /execution-status` answers "is anything actually running", which
@@ -702,7 +709,11 @@ curl -H "$AUTH" -H 'Content-Type: application/json' "$BASE/commands" -d '{
 - **Excluded paths** are `text_not_editable` (409) with a stable `reason`:
   `.git` as a file or a directory at any depth (`git_metadata`); anything under
   top-level `.wt/` and the top-level `.conflux-inflight` (`conflux_owned_path`
-  — `sub/.conflux-inflight` is ordinary text); any symlink on the way, or a
+  — `sub/.conflux-inflight` is ordinary text); the project configuration
+  `.cflx.jsonc` at any depth, matched case-insensitively, on reads and writes
+  over both transports (`conflux_owned_path` — it holds the commands the owner
+  executes, and the TCP Host check is the DNS rebinding defense for the rest);
+  any symlink on the way, or a
   non-directory used as one (`unsafe_path`); any directory below the root that
   carries its own `.git` entry of any type — a nested worktree, a submodule, an
   embedded repository (`nested_repository`); a non-regular file

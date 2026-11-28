@@ -545,3 +545,192 @@ fn repeatable_exact_origins_are_accepted() {
     assert!(config.validate().is_ok());
     assert_eq!(config.allowed_origins.len(), 2);
 }
+
+// ── TCP Host allow-list (DNS rebinding) ──────────────────────────────────────
+
+use crate::web::remote_control_api::ApiTransport;
+
+const EVIL_HOST: &str = "evil.example:8080";
+
+fn host_headers(host: Option<&str>) -> axum::http::HeaderMap {
+    let mut headers = axum::http::HeaderMap::new();
+    if let Some(host) = host {
+        headers.insert("host", host.parse().unwrap());
+    }
+    headers
+}
+
+fn marked(router: &axum::Router, transport: ApiTransport) -> axum::Router {
+    router.clone().layer(axum::Extension(transport))
+}
+
+fn request_with_host(method: Method, uri: &str, host: &str) -> axum::http::request::Builder {
+    Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("host", host)
+}
+
+#[test]
+fn tcp_host_check_accepts_ip_literals_localhost_and_allowed_origin_hosts() {
+    let plain = RemoteControlAuth::new(None, &[]).unwrap();
+    for host in [
+        "127.0.0.1:8080",
+        "[::1]:8080",
+        "localhost",
+        "LOCALHOST:9",
+        "192.168.1.50:8080",
+    ] {
+        assert!(
+            plain.check_host(&host_headers(Some(host)), "c").is_ok(),
+            "{host} must be accepted"
+        );
+    }
+    let proxied = RemoteControlAuth::new(None, &["https://ops.example.com".to_string()]).unwrap();
+    assert!(proxied
+        .check_host(&host_headers(Some("ops.example.com")), "c")
+        .is_ok());
+    assert!(proxied
+        .check_host(&host_headers(Some("ops.example.com:1234")), "c")
+        .is_ok());
+}
+
+#[test]
+fn tcp_host_check_refuses_foreign_missing_and_malformed_hosts() {
+    let plain = RemoteControlAuth::new(None, &[]).unwrap();
+    for host in [
+        Some("ops.example.com"),
+        Some(EVIL_HOST),
+        Some("localhost."),
+        Some("localhost.evil.example"),
+        Some(""),
+        None,
+    ] {
+        let error = plain
+            .check_host(&host_headers(host), "corr-1")
+            .expect_err(&format!("{host:?} must be refused"));
+        let (status, body) = (
+            error.error_code.http_status(),
+            serde_json::to_value(&error).expect("error serializes"),
+        );
+        assert_eq!(status, StatusCode::FORBIDDEN, "{host:?}");
+        assert_eq!(body["error_code"], "forbidden", "{host:?}");
+        assert_eq!(body["correlation_id"], "corr-1", "{host:?}");
+    }
+}
+
+#[tokio::test]
+async fn tcp_host_gate_refuses_rebinding_get_without_origin() {
+    let h = harness(None, &[]);
+    let tcp = marked(&h.router, ApiTransport::Tcp);
+    let request = request_with_host(Method::GET, "/api/v2/state", EVIL_HOST)
+        .body(Body::empty())
+        .unwrap();
+    let (status, body) = status_and_json(send(&tcp, request).await).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error_code"], "forbidden");
+    assert!(!body["correlation_id"].as_str().unwrap_or("").is_empty());
+}
+
+#[tokio::test]
+async fn tcp_host_gate_refuses_rebinding_post_with_matching_origin() {
+    let h = harness(None, &[]);
+    let tcp = marked(&h.router, ApiTransport::Tcp);
+    let request = request_with_host(Method::POST, "/api/v2/commands", EVIL_HOST)
+        .header("origin", "http://evil.example:8080")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            r#"{"type":"start","expected_revision":0,"idempotency_key":"k1"}"#,
+        ))
+        .unwrap();
+    let response = send(&tcp, request).await;
+    assert!(response
+        .headers()
+        .get("access-control-allow-origin")
+        .is_none());
+    let (status, body) = status_and_json(response).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error_code"], "forbidden");
+    assert_eq!(
+        h.executor.call_count(),
+        0,
+        "no command may reach the executor"
+    );
+}
+
+#[tokio::test]
+async fn tcp_host_gate_refuses_stream_upgrades_preflight_and_health() {
+    let h = harness(None, &[]);
+    let tcp = marked(&h.router, ApiTransport::Tcp);
+    let requests = [
+        request_with_host(Method::GET, "/api/v2/events", EVIL_HOST)
+            .body(Body::empty())
+            .unwrap(),
+        request_with_host(Method::GET, "/api/v2/ws", EVIL_HOST)
+            .header("connection", "upgrade")
+            .header("upgrade", "websocket")
+            .header("sec-websocket-version", "13")
+            .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .body(Body::empty())
+            .unwrap(),
+        request_with_host(Method::OPTIONS, "/api/v2/commands", EVIL_HOST)
+            .header("origin", "http://evil.example:8080")
+            .body(Body::empty())
+            .unwrap(),
+        request_with_host(Method::GET, "/api/v2/health", EVIL_HOST)
+            .body(Body::empty())
+            .unwrap(),
+    ];
+    for request in requests {
+        let label = format!("{} {}", request.method(), request.uri());
+        let (status, body) = status_and_json(send(&tcp, request).await).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{label}");
+        assert_eq!(body["error_code"], "forbidden", "{label}");
+    }
+    assert_eq!(h.executor.call_count(), 0);
+}
+
+#[tokio::test]
+async fn tcp_host_gate_refuses_before_credentials() {
+    let h = harness(Some(TOKEN), &[]);
+    let tcp = marked(&h.router, ApiTransport::Tcp);
+    for token in [Some(TOKEN), None] {
+        let mut builder = request_with_host(Method::GET, "/api/v2/state", EVIL_HOST);
+        if let Some(token) = token {
+            builder = builder.header("authorization", format!("Bearer {token}"));
+        }
+        let (status, body) =
+            status_and_json(send(&tcp, builder.body(Body::empty()).unwrap()).await).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "token={token:?}");
+        assert_eq!(body["error_code"], "forbidden", "token={token:?}");
+    }
+}
+
+#[tokio::test]
+async fn tcp_host_gate_serves_loopback_lan_ip_and_allowed_origin_hosts() {
+    let h = harness(None, &["https://ops.example.com"]);
+    let tcp = marked(&h.router, ApiTransport::Tcp);
+    for host in [
+        "127.0.0.1:8080",
+        "[::1]:8080",
+        "localhost:8080",
+        "192.168.1.50:8080",
+        "ops.example.com",
+    ] {
+        let request = request_with_host(Method::GET, "/api/v2/state", host)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(send(&tcp, request).await.status(), StatusCode::OK, "{host}");
+    }
+}
+
+#[tokio::test]
+async fn unix_and_unmarked_routers_ignore_host() {
+    let h = harness(None, &[]);
+    for router in [marked(&h.router, ApiTransport::Unix), h.router.clone()] {
+        let request = request_with_host(Method::GET, "/api/v2/state", EVIL_HOST)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(send(&router, request).await.status(), StatusCode::OK);
+    }
+}
