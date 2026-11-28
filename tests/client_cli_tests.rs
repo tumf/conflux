@@ -6272,6 +6272,18 @@ mod enabled {
     // documentation
     // ========================================================================
 
+    /// `AGENTS.md` plus the reference it delegates to: the summary stays small
+    /// enough to load into every session, the contract lives one link away.
+    fn agent_guidance(repo_root: &Path) -> String {
+        let read = |p: &str| std::fs::read_to_string(repo_root.join(p)).expect(p);
+        let agents = read("AGENTS.md");
+        assert!(
+            agents.contains("docs/client-delegation.md"),
+            "AGENTS.md must point at the full client contract"
+        );
+        agents + &read("docs/client-delegation.md")
+    }
+
     /// The rule a caller cannot infer from an envelope it has never seen.
     ///
     /// Named `wait_*` so it runs under the same filter the wait behaviour does:
@@ -6279,7 +6291,7 @@ mod enabled {
     #[test]
     fn wait_documentation_states_which_statuses_hold_and_which_release() {
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let agents = std::fs::read_to_string(repo_root.join("AGENTS.md")).expect("AGENTS.md");
+        let agents = agent_guidance(repo_root);
         let readme = std::fs::read_to_string(repo_root.join("README.md")).expect("README.md");
 
         for (document, name) in [(&agents, "AGENTS.md"), (&readme, "README.md")] {
@@ -6354,7 +6366,7 @@ mod enabled {
     #[test]
     fn wait_documentation_describes_the_machine_readable_timeout_detail() {
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let agents = std::fs::read_to_string(repo_root.join("AGENTS.md")).expect("AGENTS.md");
+        let agents = agent_guidance(repo_root);
         let readme = std::fs::read_to_string(repo_root.join("README.md")).expect("README.md");
         let cwd = neutral_cwd();
         let help = stdout_of(&run_cli(cwd.path(), &["client", "wait", "--help"], &[]));
@@ -6409,7 +6421,7 @@ mod enabled {
     #[test]
     fn documentation_recommends_the_client_for_existing_owner_delegation() {
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let agents = std::fs::read_to_string(repo_root.join("AGENTS.md")).expect("AGENTS.md");
+        let agents = agent_guidance(repo_root);
 
         assert!(
             agents.contains("cflx client"),
@@ -6459,7 +6471,7 @@ mod enabled {
     #[test]
     fn documentation_separates_marking_from_starting_from_admission() {
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let agents = std::fs::read_to_string(repo_root.join("AGENTS.md")).expect("AGENTS.md");
+        let agents = agent_guidance(repo_root);
         let readme = std::fs::read_to_string(repo_root.join("README.md")).expect("README.md");
 
         for (document, name) in [(&agents, "AGENTS.md"), (&readme, "README.md")] {
@@ -6496,7 +6508,7 @@ mod enabled {
     #[test]
     fn documentation_states_the_mcp_and_subscription_contract() {
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let agents = std::fs::read_to_string(repo_root.join("AGENTS.md")).expect("AGENTS.md");
+        let agents = agent_guidance(repo_root);
         let readme = std::fs::read_to_string(repo_root.join("README.md")).expect("README.md");
 
         for document in [&agents, &readme] {
@@ -6837,7 +6849,7 @@ mod enabled {
     #[test]
     fn force_stop_change_documentation_states_the_one_target_contract() {
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let agents = std::fs::read_to_string(repo_root.join("AGENTS.md")).expect("AGENTS.md");
+        let agents = agent_guidance(repo_root);
         let readme = std::fs::read_to_string(repo_root.join("README.md")).expect("README.md");
         let skill = std::fs::read_to_string(repo_root.join("skills/cflx-run/SKILL.md"))
             .expect("the bundled client skill");
