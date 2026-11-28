@@ -3972,6 +3972,170 @@ mod openspec_list_show_tests {
         assert!(change_dir.exists());
     }
 
+    const ADDED_FIRST: &str = "## ADDED Requirements\n\n### Requirement: First Added\n\nThe system SHALL add first.\n\n#### Scenario: First\n- WHEN first runs\n- THEN it is added\n";
+    const ADDED_SECOND: &str = "## ADDED Requirements\n\n### Requirement: Second Added\n\nThe system SHALL add second.\n\n#### Scenario: Second\n- WHEN second runs\n- THEN it is added\n";
+
+    fn archive_entry_exists(root: &Path, change_id: &str) -> bool {
+        fs::read_dir(root.join("openspec/changes/archive"))
+            .map(|entries| {
+                entries.filter_map(|e| e.ok()).any(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .ends_with(&format!("-{change_id}"))
+                })
+            })
+            .unwrap_or(false)
+    }
+
+    fn add_delta(change_dir: &Path, spec_name: &str, delta: &[u8]) {
+        let spec_dir = change_dir.join("specs").join(spec_name);
+        fs::create_dir_all(&spec_dir).unwrap();
+        fs::write(spec_dir.join("spec.md"), delta).unwrap();
+    }
+
+    #[test]
+    fn test_archive_promotion_unreadable_canonical_fails_before_any_write() {
+        let temp = TempDir::new().unwrap();
+        let _guard = CwdTestGuard::enter(temp.path());
+
+        create_canonical_spec(
+            temp.path(),
+            "aaa-first",
+            "# First\n\n### Requirement: Existing\n\nStays.\n",
+        );
+        let second_dir = temp.path().join("openspec/specs/zzz-second");
+        fs::create_dir_all(&second_dir).unwrap();
+        fs::write(second_dir.join("spec.md"), b"# Second\n\xFF\xFE broken\n").unwrap();
+        let first_before = fs::read(temp.path().join("openspec/specs/aaa-first/spec.md")).unwrap();
+        let second_before = fs::read(second_dir.join("spec.md")).unwrap();
+
+        let change_id = "unreadable-canonical";
+        let change_dir = temp.path().join("openspec/changes").join(change_id);
+        create_strict_change_with_spec_delta(&change_dir, "aaa-first", ADDED_FIRST);
+        add_delta(&change_dir, "zzz-second", ADDED_SECOND.as_bytes());
+
+        let err = OpenSpecManager::new()
+            .archive_change(change_id, false)
+            .expect_err("unreadable canonical spec must fail the archive");
+
+        assert!(err.contains("zzz-second"), "{err}");
+        assert!(change_dir.exists());
+        assert!(!archive_entry_exists(temp.path(), change_id));
+        assert_eq!(
+            fs::read(temp.path().join("openspec/specs/aaa-first/spec.md")).unwrap(),
+            first_before
+        );
+        assert_eq!(fs::read(second_dir.join("spec.md")).unwrap(), second_before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_archive_promotion_write_failure_keeps_change_and_reports_written() {
+        let temp = TempDir::new().unwrap();
+        let _guard = CwdTestGuard::enter(temp.path());
+
+        create_canonical_spec(
+            temp.path(),
+            "aaa-first",
+            "# First\n\n### Requirement: Existing\n\nStays.\n",
+        );
+        // Dangling symlink: canonical read is NotFound, create_dir_all fails even for root.
+        std::os::unix::fs::symlink(
+            temp.path().join("missing-target"),
+            temp.path().join("openspec/specs/zzz-second"),
+        )
+        .unwrap();
+
+        let change_id = "write-failure";
+        let change_dir = temp.path().join("openspec/changes").join(change_id);
+        create_strict_change_with_spec_delta(&change_dir, "aaa-first", ADDED_FIRST);
+        add_delta(&change_dir, "zzz-second", ADDED_SECOND.as_bytes());
+
+        let err = OpenSpecManager::new()
+            .archive_change(change_id, false)
+            .expect_err("write failure must fail the archive");
+
+        assert!(err.contains("zzz-second"), "{err}");
+        assert!(err.contains("aaa-first"), "{err}");
+        assert!(err.contains("not archived"), "{err}");
+        assert!(change_dir.exists());
+        assert!(!archive_entry_exists(temp.path(), change_id));
+        assert!(!temp
+            .path()
+            .join("openspec/specs/zzz-second/spec.md")
+            .exists());
+        let first =
+            fs::read_to_string(temp.path().join("openspec/specs/aaa-first/spec.md")).unwrap();
+        assert!(first.contains("### Requirement: First Added"));
+    }
+
+    #[test]
+    fn test_archive_promotion_unreadable_delta_fails_closed() {
+        let temp = TempDir::new().unwrap();
+        let _guard = CwdTestGuard::enter(temp.path());
+
+        let change_id = "unreadable-delta";
+        let change_dir = temp.path().join("openspec/changes").join(change_id);
+        create_strict_change_with_spec_delta(&change_dir, "new-capability", ADDED_FIRST);
+        add_delta(
+            &change_dir,
+            "new-capability",
+            b"## ADDED Requirements\n\xFF\n",
+        );
+
+        let result = OpenSpecManager::new().archive_change(change_id, false);
+
+        assert!(result.is_err(), "{result:?}");
+        assert!(change_dir.exists());
+        assert!(!archive_entry_exists(temp.path(), change_id));
+        assert!(!temp.path().join("openspec/specs/new-capability").exists());
+    }
+
+    #[test]
+    fn test_archive_promotion_writes_specs_then_moves_change() {
+        let temp = TempDir::new().unwrap();
+        let _guard = CwdTestGuard::enter(temp.path());
+
+        create_canonical_spec(
+            temp.path(),
+            "existing-capability",
+            "# Existing\n\n### Requirement: Existing Feature\n\nOld behavior.\n",
+        );
+        let change_id = "happy-promotion";
+        let change_dir = temp.path().join("openspec/changes").join(change_id);
+        create_strict_change_with_spec_delta(
+            &change_dir,
+            "existing-capability",
+            "## MODIFIED Requirements\n\n### Requirement: Existing Feature\n\nThe system SHALL use new behavior.\n\n#### Scenario: New behavior\n- WHEN the feature runs\n- THEN new behavior applies\n",
+        );
+        add_delta(&change_dir, "new-capability", ADDED_FIRST.as_bytes());
+
+        let message = OpenSpecManager::new()
+            .archive_change(change_id, false)
+            .expect("archive should succeed");
+
+        assert!(message.starts_with("Archived to openspec/changes/archive/"));
+        assert!(message.contains("existing-capability"));
+        assert!(message.contains("new-capability"));
+        let existing = fs::read_to_string(
+            temp.path()
+                .join("openspec/specs/existing-capability/spec.md"),
+        )
+        .unwrap();
+        assert!(existing.contains("The system SHALL use new behavior."));
+        let added =
+            fs::read_to_string(temp.path().join("openspec/specs/new-capability/spec.md")).unwrap();
+        assert!(added.contains("### Requirement: First Added"));
+        assert!(!change_dir.exists());
+        assert!(temp
+            .path()
+            .join(format!(
+                "openspec/changes/archive/{}-{change_id}",
+                Local::now().format("%Y-%m-%d")
+            ))
+            .exists());
+    }
+
     #[test]
     fn test_validate_change_classifies_archived_dependency_as_warning() {
         let temp = TempDir::new().unwrap();
