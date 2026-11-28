@@ -16065,3 +16065,284 @@ async fn idle_dequeue_requeue_gate_settled_stop_during_gate_evaluation_refuses_o
         drop(request);
     }
 }
+
+fn cancel_cleanup_unconfirmed_err(
+    report: crate::process_manager::ProcessGroupCleanupReport,
+    result: crate::error::Result<()>,
+) {
+    let err = result.expect_err("unconfirmed cleanup must be an error");
+    let message = err.to_string();
+    assert!(
+        message.contains("process-group cleanup could not be confirmed"),
+        "{message}"
+    );
+    assert!(message.contains(&report.diagnostics()), "{message}");
+    assert!(!message.contains("Cancelled"), "{message}");
+    assert!(!err.is_cancellation());
+}
+
+#[tokio::test]
+async fn cancel_cleanup_helper_waits_for_published_report() {
+    use crate::process_manager::{
+        ProcessGroupCleanupReport, ProcessGroupQuiescence, StreamingChildHandle,
+    };
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+    let (_status_tx, status_rx) = tokio::sync::oneshot::channel();
+    let (cleanup_tx, cleanup_rx) = tokio::sync::oneshot::channel();
+    let (_termination_tx, termination_rx) = tokio::sync::oneshot::channel();
+    let mut child = StreamingChildHandle::new(
+        cancel_tx,
+        Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        status_rx,
+        cleanup_rx,
+        termination_rx,
+    );
+    let task = tokio::spawn(async move {
+        crate::parallel::executor::terminate_and_confirm_cleanup(
+            &mut child,
+            "acceptance",
+            "change-a",
+            Path::new("/tmp/ws"),
+        )
+        .await
+    });
+
+    cancel_rx.await.or_fail("termination must be signalled");
+    tokio::task::yield_now().await;
+    assert!(
+        !task.is_finished(),
+        "helper returned before cleanup evidence"
+    );
+
+    cleanup_tx
+        .send(ProcessGroupCleanupReport::for_test(
+            ProcessGroupQuiescence::Confirmed,
+            Some(42),
+            "group gone",
+        ))
+        .map_err(|_| "receiver dropped")
+        .or_fail("send report");
+    task.await
+        .or_fail("join")
+        .or_fail("confirmed cleanup returns Ok");
+}
+
+#[tokio::test]
+async fn cancel_cleanup_helper_reports_unconfirmed_report() {
+    use crate::process_manager::{
+        CommandTermination, ProcessGroupCleanupReport, ProcessGroupQuiescence, StreamingChildHandle,
+    };
+    let report = ProcessGroupCleanupReport::for_test(
+        ProcessGroupQuiescence::MembersRemain,
+        Some(4242),
+        "members still present after SIGKILL",
+    );
+    let mut child = StreamingChildHandle::for_test(
+        report.clone(),
+        CommandTermination::Cancelled,
+        std::process::ExitStatus::default(),
+    );
+    let result = crate::parallel::executor::terminate_and_confirm_cleanup(
+        &mut child,
+        "archive",
+        "change-a",
+        Path::new("/tmp/ws"),
+    )
+    .await;
+    cancel_cleanup_unconfirmed_err(report, result);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancel_cleanup_helper_reports_unconfirmed_on_deadline() {
+    use crate::process_manager::{ProcessGroupCleanupReport, StreamingChildHandle};
+    let (cancel_tx, _cancel_rx) = tokio::sync::oneshot::channel::<()>();
+    let (_status_tx, status_rx) = tokio::sync::oneshot::channel();
+    // Kept alive and never used: no report is ever published.
+    let (_cleanup_tx, cleanup_rx) = tokio::sync::oneshot::channel::<ProcessGroupCleanupReport>();
+    let (_termination_tx, termination_rx) = tokio::sync::oneshot::channel();
+    let mut child = StreamingChildHandle::new(
+        cancel_tx,
+        Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        status_rx,
+        cleanup_rx,
+        termination_rx,
+    );
+    let result = crate::parallel::executor::terminate_and_confirm_cleanup(
+        &mut child,
+        "acceptance",
+        "change-a",
+        Path::new("/tmp/ws"),
+    )
+    .await;
+    cancel_cleanup_unconfirmed_err(
+        ProcessGroupCleanupReport::missing(
+            "no process-group cleanup evidence arrived within the run-command cleanup deadline after termination was requested",
+        ),
+        result,
+    );
+}
+
+/// Writes an agent script that records its pid and becomes a long sleep, and
+/// spawns a canceller that cancels once the pid is known and reports its pgid.
+#[cfg(unix)]
+fn cancel_cleanup_agent(
+    dir: &Path,
+    cancel: CancellationToken,
+) -> (String, tokio::sync::oneshot::Receiver<libc::pid_t>) {
+    let pid_file = dir.join("agent.pid");
+    let script = dir.join("agent.sh");
+    std::fs::write(
+        &script,
+        format!("echo $$ > '{}'\nexec sleep 30\n", pid_file.display()),
+    )
+    .or_fail("write agent script");
+    let (pgid_tx, pgid_rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        // Generous guard only; normally the pid file appears within milliseconds.
+        for _ in 0..1000 {
+            if let Ok(text) = std::fs::read_to_string(&pid_file) {
+                if let Ok(pid) = text.trim().parse::<libc::pid_t>() {
+                    let pgid = unsafe { libc::getpgid(pid) };
+                    let _ = pgid_tx.send(pgid);
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        cancel.cancel();
+    });
+    (format!("sh '{}'", script.display()), pgid_rx)
+}
+
+#[cfg(unix)]
+fn assert_process_group_gone(pgid: libc::pid_t) {
+    assert!(pgid > 0, "pgid must be recorded");
+    let rc = unsafe { libc::killpg(pgid, 0) };
+    let errno = std::io::Error::last_os_error().raw_os_error();
+    assert!(
+        rc == -1 && errno == Some(libc::ESRCH),
+        "agent process group {pgid} still has members when the phase returned"
+    );
+}
+
+#[cfg(unix)]
+fn cancel_cleanup_queue_config() -> CommandQueueConfig {
+    CommandQueueConfig {
+        acceptance_max_runtime_secs: crate::config::defaults::DEFAULT_ACCEPTANCE_MAX_RUNTIME_SECS,
+        stagger_delay_ms: DEFAULT_STAGGER_DELAY_MS,
+        max_retries: DEFAULT_MAX_RETRIES,
+        retry_delay_ms: DEFAULT_RETRY_DELAY_MS,
+        retry_error_patterns: default_retry_patterns(),
+        retry_if_duration_under_secs: DEFAULT_RETRY_IF_DURATION_UNDER_SECS,
+        inactivity_timeout_secs: 0,
+        inactivity_kill_grace_secs: 10,
+        inactivity_timeout_max_retries: 0,
+        strict_process_cleanup: true,
+        max_runtime_secs: 0,
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cancel_cleanup_acceptance_returns_after_process_group_gone() {
+    let repo_root = TempDir::new().or_fail("unexpected error");
+    init_git_repo(repo_root.path()).await;
+    write_readable_proposal(repo_root.path(), "change-a");
+    let scratch = TempDir::new().or_fail("unexpected error");
+    let cancel = CancellationToken::new();
+    let (command, pgid_rx) = cancel_cleanup_agent(scratch.path(), cancel.clone());
+
+    let acceptance_config = create_test_config_with(OrchestratorConfig {
+        acceptance_command: Some(command),
+        ..Default::default()
+    });
+    let ai_runner = AiCommandRunner::new(cancel_cleanup_queue_config(), Arc::new(Mutex::new(None)));
+    let mut agent = AgentRunner::new(acceptance_config.clone());
+    let acceptance_tail_injected = Arc::new(Mutex::new(std::collections::HashMap::new()));
+    let acceptance_history = Arc::new(Mutex::new(crate::history::AcceptanceHistory::new()));
+
+    // The invocation itself: the public wrapper settles provenance through git
+    // afterwards, which would give a late cleanup time to finish.
+    let mut trace = crate::parallel::executor::AcceptanceSettlementTrace::default();
+    let (result, _iteration) = crate::parallel::executor::run_acceptance_invocation(
+        "change-a",
+        repo_root.path(),
+        &mut agent,
+        None,
+        Some(&cancel),
+        &ai_runner,
+        &acceptance_config,
+        &acceptance_tail_injected,
+        &acceptance_history,
+        Some("main"),
+        None,
+        crate::orchestration::acceptance::AcceptanceCommandMode::Normal,
+        &mut trace,
+    )
+    .await
+    .or_fail("acceptance cancellation should return a result");
+    // Checked before awaiting anything else so the runner cannot finish cleanup late.
+    let pgid = pgid_rx.await.or_fail("agent pgid");
+    assert_process_group_gone(pgid);
+    assert!(
+        matches!(result, crate::orchestration::AcceptanceResult::Cancelled),
+        "got {result:?}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cancel_cleanup_archive_returns_after_process_group_gone() {
+    let repo_root = TempDir::new().or_fail("unexpected error");
+    init_git_repo(repo_root.path()).await;
+    let change_id = "change-a";
+    let change_dir = repo_root.path().join("openspec/changes").join(change_id);
+    std::fs::create_dir_all(&change_dir).or_fail("unexpected error");
+    std::fs::write(
+        change_dir.join("tasks.md"),
+        "## Implementation Tasks\n\n- [x] done\n",
+    )
+    .or_fail("unexpected error");
+    for args in [&["add", "-A"][..], &["commit", "-m", "Base"][..]] {
+        Command::new("git")
+            .args(args)
+            .current_dir(repo_root.path())
+            .output()
+            .await
+            .or_fail("unexpected error");
+    }
+    let scratch = TempDir::new().or_fail("unexpected error");
+    let cancel = CancellationToken::new();
+    let (command, pgid_rx) = cancel_cleanup_agent(scratch.path(), cancel.clone());
+
+    let config = create_test_config_with(OrchestratorConfig {
+        archive_command: Some(command),
+        ..Default::default()
+    });
+    let shared_stagger_state = Arc::new(Mutex::new(None));
+    let ai_runner =
+        AiCommandRunner::new(cancel_cleanup_queue_config(), shared_stagger_state.clone());
+    let archive_history = Arc::new(Mutex::new(crate::history::ArchiveHistory::new()));
+    let apply_history = Arc::new(Mutex::new(crate::history::ApplyHistory::new()));
+
+    let result = execute_archive_in_workspace(
+        change_id,
+        repo_root.path(),
+        config.get_archive_command().or_fail("unexpected error"),
+        &config,
+        None,
+        VcsBackend::Git,
+        None,
+        None,
+        Some(&cancel),
+        &ai_runner,
+        &archive_history,
+        &apply_history,
+        &shared_stagger_state,
+    )
+    .await;
+    let pgid = pgid_rx.await.or_fail("agent pgid");
+    assert_process_group_gone(pgid);
+    let err = result.expect_err("archive should be cancelled");
+    assert!(err.to_string().contains("Cancelled archive"), "got {err}");
+}

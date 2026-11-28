@@ -419,11 +419,11 @@ pub(super) fn count_tasks(content: &str) -> (u32, u32) {
     let mut section = TaskSectionKind::Active;
     let mut completed = 0u32;
     let mut total = 0u32;
-    let mut fences = crate::task_parser::FenceTracker::default();
+    let (fenced, _) = crate::task_parser::fenced_lines(content);
 
-    for line in content.lines() {
+    for (line, is_fenced) in content.lines().zip(fenced) {
         // Fenced literals (e.g. recovered acceptance notes) are inert content.
-        if fences.observe(line) {
+        if is_fenced {
             continue;
         }
         if line.starts_with("##") {
@@ -1646,7 +1646,13 @@ pub(super) fn validate_tasks_content(
 
     let mut last_checkbox_line_num: Option<usize> = None;
     let mut pending_behavior_task_without_verification: Option<usize> = None;
-    let mut fences = crate::task_parser::FenceTracker::default();
+    let (fenced, unclosed_fence_line) = crate::task_parser::fenced_lines(content);
+    if let Some(line_num) = unclosed_fence_line {
+        errors.push(format!(
+            "{}: tasks.md:{}: Unclosed code fence: opened here and never closed; lines from here to the end of the file are read as ordinary task lines",
+            change_id, line_num
+        ));
+    }
 
     // Linkage is enforced only for behavior-changing proposals that already
     // declare structured verification roles.
@@ -1660,7 +1666,7 @@ pub(super) fn validate_tasks_content(
 
         // Fenced literals (e.g. recovered acceptance notes) are untrusted historical
         // content, never headings, tasks, or verification declarations.
-        if fences.observe(line) {
+        if fenced[i] {
             continue;
         }
 

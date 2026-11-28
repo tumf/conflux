@@ -82,10 +82,10 @@ fn task_regex() -> &'static Regex {
 pub fn parse_content(content: &str, change_id: Option<&str>) -> TaskProgress {
     let regex = task_regex();
     let mut progress = TaskProgress::new();
-    let mut fences = FenceTracker::default();
+    let (fenced, _) = fenced_lines(content);
 
-    for line in content.lines() {
-        if fences.observe(line) {
+    for (line, is_fenced) in content.lines().zip(fenced) {
+        if is_fenced {
             continue;
         }
         if let Some(captures) = regex.captures(line) {
@@ -500,14 +500,21 @@ fn markdown_fence(line: &str) -> Option<(char, usize, bool)> {
         .chars()
         .take_while(|character| *character == marker)
         .count();
-    (length >= 3).then_some((marker, length, trimmed[length..].trim().is_empty()))
+    let remainder = &trimmed[length..];
+    // CommonMark: a backtick fence's info string cannot contain a backtick, so
+    // a line like "```cargo test``` passes" is inline code, not a fence opener.
+    if marker == '`' && remainder.contains('`') {
+        return None;
+    }
+    (length >= 3).then_some((marker, length, remainder.trim().is_empty()))
 }
 
 /// Tracks fenced-code state across markdown lines.
 ///
 /// A fence opens on any backtick or tilde run of at least three characters and
 /// closes only on a run of the same marker that is at least as long and carries
-/// no info string. This is the single fence definition shared by task progress
+/// no info string. A backtick run followed by text containing another backtick
+/// is inline code and opens nothing. This is the single fence definition shared by task progress
 /// counting, runtime section detection, and recovered-notes rendering.
 #[derive(Debug, Default)]
 pub(crate) struct FenceTracker {
@@ -536,6 +543,30 @@ impl FenceTracker {
     fn is_open(&self) -> bool {
         self.open.is_some()
     }
+}
+
+/// Per-line fenced flags for `content.lines()`, plus the 1-based line number
+/// of a fence opener that is still open at end of input.
+///
+/// An unclosed fence must never hide tasks: its opener line and every line
+/// after it are reported as not fenced. The tail is not scanned again, so an
+/// unclosed fence can only increase the number of counted lines.
+pub(crate) fn fenced_lines(content: &str) -> (Vec<bool>, Option<usize>) {
+    let mut fences = FenceTracker::default();
+    let mut opener = 0;
+    let mut flags = Vec::new();
+    for (index, line) in content.lines().enumerate() {
+        let was_open = fences.is_open();
+        flags.push(fences.observe(line));
+        if !was_open && fences.is_open() {
+            opener = index;
+        }
+    }
+    if !fences.is_open() {
+        return (flags, None);
+    }
+    flags[opener..].fill(false);
+    (flags, Some(opener + 1))
 }
 
 const RECOVERED_NOTES_HEADING: &str = "## Recovered Acceptance Notes";
@@ -3332,6 +3363,59 @@ mod recovery_tests {
         // `- [ ] checkbox text` line inside the fence must not count.
         assert_eq!(
             parse_content(&content, None),
+            TaskProgress::with_counts(1, 2)
+        );
+    }
+
+    #[test]
+    fn unclosed_fence_does_not_hide_later_tasks() {
+        let content = "- [x] 1. A\n````md\nexample\n```\n- [ ] 2. B\n";
+        assert_eq!(
+            parse_content(content, None),
+            TaskProgress::with_counts(1, 2)
+        );
+        assert_eq!(fenced_lines(content).1, Some(2));
+    }
+
+    #[test]
+    fn unclosed_fence_without_later_tasks_keeps_count() {
+        let content = "- [x] 1. A\n```md\nexample\n";
+        assert_eq!(
+            parse_content(content, None),
+            TaskProgress::with_counts(1, 1)
+        );
+    }
+
+    #[test]
+    fn unclosed_fence_rule_keeps_closed_long_fence_hiding_short_run() {
+        let content = "- [x] 1. A\n````\n```\n- [ ] fenced\n````\n- [ ] 2. B\n";
+        assert_eq!(
+            parse_content(content, None),
+            TaskProgress::with_counts(1, 2)
+        );
+        assert_eq!(fenced_lines(content).1, None);
+    }
+
+    #[test]
+    fn unclosed_fence_not_opened_by_inline_code() {
+        let mut fences = FenceTracker::default();
+        assert!(!fences.observe("```cargo test``` passes"));
+        for opener in ["```md", "````", "~~~ a ` b"] {
+            assert!(FenceTracker::default().observe(opener), "{opener}");
+        }
+        let content = "```cargo test``` passes\n- [ ] next\n";
+        assert_eq!(
+            parse_content(content, None),
+            TaskProgress::with_counts(0, 1)
+        );
+        assert_eq!(fenced_lines(content).1, None);
+    }
+
+    #[test]
+    fn unclosed_fence_tilde_follows_same_rule() {
+        let content = "- [x] 1. A\n~~~~\nexample\n~~~\n- [ ] 2. B\n";
+        assert_eq!(
+            parse_content(content, None),
             TaskProgress::with_counts(1, 2)
         );
     }
