@@ -2241,21 +2241,20 @@ impl AiCommandRunner {
                 let out_tx_stdout = out_tx.clone();
                 let activity_tx_stdout = activity_tx.clone();
                 let textify = stream_json_textify;
-                let stdout_handle = tokio::spawn(async move {
+                let mut stdout_handle = tokio::spawn(async move {
                     if let Some(stdout) = stdout {
-                        let mut lines = BufReader::new(stdout).lines();
                         let mut text_buf = StreamJsonTextBuffer::new();
-                        while let Ok(Some(line)) = lines.next_line().await {
-                            let _ = activity_tx_stdout.send(()).await;
+                        pump_output(stdout, &activity_tx_stdout, &out_tx_stdout, |line| {
                             if textify {
-                                let emitted = process_stdout_line(&line, &mut text_buf);
-                                for l in emitted {
-                                    let _ = out_tx_stdout.send(OutputLine::Stdout(l)).await;
-                                }
+                                process_stdout_line(&line, &mut text_buf)
+                                    .into_iter()
+                                    .map(OutputLine::Stdout)
+                                    .collect()
                             } else {
-                                let _ = out_tx_stdout.send(OutputLine::Stdout(line)).await;
+                                vec![OutputLine::Stdout(line)]
                             }
-                        }
+                        })
+                        .await;
                         // Flush any remaining partial line in the buffer.
                         if textify {
                             if let Some(tail) = text_buf.finalize() {
@@ -2270,16 +2269,15 @@ impl AiCommandRunner {
                 // Spawn stderr reader.
                 let out_tx_stderr = out_tx.clone();
                 let activity_tx_stderr = activity_tx.clone();
-                let stderr_handle = tokio::spawn(async move {
+                let mut stderr_handle = tokio::spawn(async move {
                     let mut buf = String::new();
                     if let Some(stderr) = stderr {
-                        let mut lines = BufReader::new(stderr).lines();
-                        while let Ok(Some(line)) = lines.next_line().await {
-                            let _ = activity_tx_stderr.send(()).await;
+                        pump_output(stderr, &activity_tx_stderr, &out_tx_stderr, |line| {
                             buf.push_str(&line);
                             buf.push('\n');
-                            let _ = out_tx_stderr.send(OutputLine::Stderr(line)).await;
-                        }
+                            vec![OutputLine::Stderr(line)]
+                        })
+                        .await;
                     }
                     let _ = stderr_acc_tx.send(buf).await;
                 });
@@ -2290,6 +2288,8 @@ impl AiCommandRunner {
 
                 // --- Monitoring loop: activity reset, inactivity timeout, cancellation ---
                 let mut inactivity_triggered = false;
+                // Set when both pipes reached EOF; the leader may still be running.
+                let mut readers_done = false;
 
                 if inactivity_timeout_secs > 0 {
                     let mut last_activity = Instant::now();
@@ -2334,6 +2334,12 @@ impl AiCommandRunner {
                                     change_id_owned.as_deref(),
                                     &out_tx,
                                     &sink,
+                                )
+                                .await;
+                                join_output_readers(
+                                    &mut stdout_handle,
+                                    &mut stderr_handle,
+                                    Duration::from_millis(DEFAULT_PROCESS_GROUP_SIGTERM_GRACE_MS),
                                 )
                                 .await;
                                 pid_arc.store(0, Ordering::SeqCst);
@@ -2395,6 +2401,12 @@ impl AiCommandRunner {
                                         change_id_owned.as_deref(),
                                         &out_tx,
                                         &sink,
+                                    )
+                                    .await;
+                                    join_output_readers(
+                                        &mut stdout_handle,
+                                        &mut stderr_handle,
+                                        Duration::from_millis(DEFAULT_PROCESS_GROUP_SIGTERM_GRACE_MS),
                                     )
                                     .await;
                                     pid_arc.store(0, Ordering::SeqCst);
@@ -2463,6 +2475,12 @@ impl AiCommandRunner {
                                     &sink,
                                 )
                                 .await;
+                                join_output_readers(
+                                    &mut stdout_handle,
+                                    &mut stderr_handle,
+                                    Duration::from_millis(DEFAULT_PROCESS_GROUP_SIGTERM_GRACE_MS),
+                                )
+                                .await;
                                 pid_arc.store(0, Ordering::SeqCst);
                                 if let Some(execution) = &scope_execution {
                                     execution.record_cleanup(pid, &report);
@@ -2484,13 +2502,16 @@ impl AiCommandRunner {
                                 return;
                             }
 
+                            // Leader exit ends the attempt; pipe EOF does not.
+                            _ = managed_child.wait() => break 'watch,
+
                             // Output activity resets the inactivity timer.
-                            a = activity_rx.recv() => {
+                            a = activity_rx.recv(), if !readers_done => {
                                 if a.is_some() {
                                     last_activity = Instant::now();
                                 } else {
-                                    // All readers finished.
-                                    break 'watch;
+                                    // Both pipes closed; keep supervising the leader.
+                                    readers_done = true;
                                 }
                             }
 
@@ -2657,6 +2678,12 @@ impl AiCommandRunner {
                                     &sink,
                                 )
                                 .await;
+                                join_output_readers(
+                                    &mut stdout_handle,
+                                    &mut stderr_handle,
+                                    Duration::from_millis(DEFAULT_PROCESS_GROUP_SIGTERM_GRACE_MS),
+                                )
+                                .await;
                                 pid_arc.store(0, Ordering::SeqCst);
                                 if let Some(execution) = &scope_execution {
                                     execution.record_cleanup(pid, &report);
@@ -2709,6 +2736,12 @@ impl AiCommandRunner {
                                         change_id_owned.as_deref(),
                                         &out_tx,
                                         &sink,
+                                    )
+                                    .await;
+                                    join_output_readers(
+                                        &mut stdout_handle,
+                                        &mut stderr_handle,
+                                        Duration::from_millis(DEFAULT_PROCESS_GROUP_SIGTERM_GRACE_MS),
                                     )
                                     .await;
                                     pid_arc.store(0, Ordering::SeqCst);
@@ -2775,6 +2808,12 @@ impl AiCommandRunner {
                                     &sink,
                                 )
                                 .await;
+                                join_output_readers(
+                                    &mut stdout_handle,
+                                    &mut stderr_handle,
+                                    Duration::from_millis(DEFAULT_PROCESS_GROUP_SIGTERM_GRACE_MS),
+                                )
+                                .await;
                                 pid_arc.store(0, Ordering::SeqCst);
                                 if let Some(execution) = &scope_execution {
                                     execution.record_cleanup(pid, &report);
@@ -2792,20 +2831,17 @@ impl AiCommandRunner {
                                 return;
                             }
 
-                            a = activity_rx.recv() => {
+                            // Leader exit ends the attempt; pipe EOF does not.
+                            _ = managed_child.wait() => break 'watch_no_timeout,
+
+                            a = activity_rx.recv(), if !readers_done => {
                                 if a.is_none() {
-                                    break 'watch_no_timeout;
+                                    readers_done = true;
                                 }
                             }
                         }
                     }
                 }
-
-                // Wait for readers to finish before collecting status.
-                let _ = stdout_handle.await;
-                let _ = stderr_handle.await;
-
-                let stderr_collected = stderr_acc_rx.recv().await.unwrap_or_default();
 
                 // Collect the child's exit status.
                 let status = match managed_child.wait().await {
@@ -2818,6 +2854,8 @@ impl AiCommandRunner {
                         );
                         sink.emit(&out_tx, RunnerNotice::LeaderNotReaped { attempt }, None)
                             .await;
+                        stdout_handle.abort();
+                        stderr_handle.abort();
                         break 'retry;
                     }
                 };
@@ -2855,6 +2893,16 @@ impl AiCommandRunner {
                 if cleanup_report.is_confirmed() {
                     cleanup_report = attempt_cleanup;
                 }
+
+                // The sweep above closed in-group pipe ends; a holder outside
+                // the owned group must not keep this attempt open.
+                join_output_readers(
+                    &mut stdout_handle,
+                    &mut stderr_handle,
+                    Duration::from_millis(DEFAULT_PROCESS_GROUP_SIGTERM_GRACE_MS),
+                )
+                .await;
+                let stderr_collected = stderr_acc_rx.recv().await.unwrap_or_default();
 
                 // Handle inactivity-timeout exits with dedicated retry policy.
                 if inactivity_triggered {
@@ -3398,6 +3446,85 @@ fn publish_termination(
     if let Some(tx) = termination_tx.take() {
         let _ = tx.send(termination);
     }
+}
+
+/// Reads child output as bytes, signalling activity per read and emitting one
+/// lossily decoded line per `\n` (one trailing `\r` dropped). Decoding happens
+/// per complete line so a multi-byte character split across reads stays intact
+/// and invalid UTF-8 never ends the reader (which would `SIGPIPE` the child).
+async fn pump_output<R>(
+    mut reader: R,
+    activity_tx: &mpsc::Sender<()>,
+    out_tx: &mpsc::Sender<OutputLine>,
+    mut map_line: impl FnMut(String) -> Vec<OutputLine>,
+) where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt;
+    let mut buf = [0u8; 4096];
+    let mut pending: Vec<u8> = Vec::new();
+    loop {
+        let n = match reader.read(&mut buf).await {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        let _ = activity_tx.send(()).await;
+        pending.extend_from_slice(&buf[..n]);
+        while let Some(pos) = pending.iter().position(|&b| b == b'\n') {
+            let mut line: Vec<u8> = pending.drain(..=pos).collect();
+            line.pop();
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            for out in map_line(String::from_utf8_lossy(&line).into_owned()) {
+                let _ = out_tx.send(out).await;
+            }
+        }
+    }
+    if !pending.is_empty() {
+        if pending.last() == Some(&b'\r') {
+            pending.pop();
+        }
+        for out in map_line(String::from_utf8_lossy(&pending).into_owned()) {
+            let _ = out_tx.send(out).await;
+        }
+    }
+}
+
+/// Joins both output readers within `bound`; on expiry aborts them (so their
+/// `out_tx` clones are dropped before returning). Returns `true` when both
+/// readers reached EOF in time.
+async fn join_output_readers(
+    stdout: &mut tokio::task::JoinHandle<()>,
+    stderr: &mut tokio::task::JoinHandle<()>,
+    bound: Duration,
+) -> bool {
+    // A JoinHandle must not be polled again after it yielded its result.
+    let mut stdout_joined = false;
+    let joined = tokio::time::timeout(bound, async {
+        let _ = (&mut *stdout).await;
+        stdout_joined = true;
+        let _ = (&mut *stderr).await;
+    })
+    .await
+    .is_ok();
+    if !joined {
+        stdout.abort();
+        stderr.abort();
+        if !stdout_joined {
+            let _ = (&mut *stdout).await;
+        }
+        let _ = (&mut *stderr).await;
+        warn!(
+            bound_ms = bound.as_millis() as u64,
+            "Output readers did not reach EOF within {:?} after the leader ended; \
+             a process outside the owned group may hold the pipe. Readers aborted.",
+            bound
+        );
+    }
+    joined
 }
 
 /// Runs bounded cleanup on the owned process group and returns typed evidence.
@@ -6494,5 +6621,361 @@ mod writer_coverage_tests {
         unsafe { libc::killpg(pgid as i32, libc::SIGKILL) };
         child.wait().expect("the leader is reaped");
         until_clear(&ledger, &dirs.wt).await;
+    }
+}
+
+/// Leader exit, bounded reader join, and byte reader of the streaming runner.
+///
+/// `pump_output`/`join_output_readers` tests are unit tests over in-memory
+/// pipes; ordering comes from channel receives. The `#[cfg(unix)]` tests drive
+/// real `sh` processes (integration evidence). Timeouts are hang guards only.
+#[cfg(test)]
+mod leader_exit_tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    const HANG_GUARD: Duration = Duration::from_secs(60);
+
+    fn channels() -> (
+        mpsc::Sender<()>,
+        mpsc::Receiver<()>,
+        mpsc::Sender<OutputLine>,
+        mpsc::Receiver<OutputLine>,
+    ) {
+        let (a_tx, a_rx) = mpsc::channel(100);
+        let (o_tx, o_rx) = mpsc::channel(100);
+        (a_tx, a_rx, o_tx, o_rx)
+    }
+
+    fn spawn_pump(
+        reader: tokio::io::DuplexStream,
+        a_tx: mpsc::Sender<()>,
+        o_tx: mpsc::Sender<OutputLine>,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            pump_output(reader, &a_tx, &o_tx, |l| vec![OutputLine::Stdout(l)]).await;
+        })
+    }
+
+    async fn recv<T>(rx: &mut mpsc::Receiver<T>) -> Option<T> {
+        tokio::time::timeout(HANG_GUARD, rx.recv())
+            .await
+            .expect("hang guard")
+    }
+
+    async fn stdout_line(rx: &mut mpsc::Receiver<OutputLine>) -> String {
+        match recv(rx).await {
+            Some(OutputLine::Stdout(l)) => l,
+            other => panic!("expected a stdout line, got {other:?}"),
+        }
+    }
+
+    // (a)
+    #[tokio::test]
+    async fn runner_leader_exit_bytes_without_newline_signal_activity_only() {
+        let (a_tx, mut a_rx, o_tx, mut o_rx) = channels();
+        let (mut w, r) = tokio::io::duplex(64);
+        let _task = spawn_pump(r, a_tx, o_tx);
+        w.write_all(b".").await.unwrap();
+        assert_eq!(recv(&mut a_rx).await, Some(()));
+        assert!(o_rx.try_recv().is_err(), "no line without a newline");
+    }
+
+    // (b)
+    #[tokio::test]
+    async fn runner_leader_exit_split_multibyte_char_is_intact() {
+        let (a_tx, mut a_rx, o_tx, mut o_rx) = channels();
+        let (mut w, r) = tokio::io::duplex(64);
+        let _task = spawn_pump(r, a_tx, o_tx);
+        let bytes = "あ".as_bytes();
+        w.write_all(&bytes[..1]).await.unwrap();
+        assert_eq!(recv(&mut a_rx).await, Some(()));
+        w.write_all(&bytes[1..]).await.unwrap();
+        w.write_all(b"\n").await.unwrap();
+        assert_eq!(stdout_line(&mut o_rx).await, "あ");
+    }
+
+    // (c)
+    #[tokio::test]
+    async fn runner_leader_exit_invalid_utf8_is_replaced_and_reading_continues() {
+        let (a_tx, _a_rx, o_tx, mut o_rx) = channels();
+        let (mut w, r) = tokio::io::duplex(64);
+        let _task = spawn_pump(r, a_tx, o_tx);
+        w.write_all(b"a\xffb\n").await.unwrap();
+        assert_eq!(stdout_line(&mut o_rx).await, "a\u{FFFD}b");
+        w.write_all(b"next\n").await.unwrap();
+        assert_eq!(stdout_line(&mut o_rx).await, "next");
+    }
+
+    // (d)
+    #[tokio::test]
+    async fn runner_leader_exit_crlf_and_unterminated_last_line() {
+        let (a_tx, _a_rx, o_tx, mut o_rx) = channels();
+        let (mut w, r) = tokio::io::duplex(64);
+        let task = spawn_pump(r, a_tx, o_tx);
+        w.write_all(b"x\r\ny").await.unwrap();
+        drop(w);
+        assert_eq!(stdout_line(&mut o_rx).await, "x");
+        assert_eq!(stdout_line(&mut o_rx).await, "y");
+        task.await.unwrap();
+        assert!(o_rx.recv().await.is_none(), "the reader ended at EOF");
+    }
+
+    // (e)
+    #[tokio::test]
+    async fn runner_leader_exit_join_output_readers_is_bounded() {
+        let mut a = tokio::spawn(std::future::pending::<()>());
+        let mut b = tokio::spawn(std::future::pending::<()>());
+        assert!(!join_output_readers(&mut a, &mut b, Duration::from_millis(20)).await);
+        assert!(a.is_finished() && b.is_finished());
+
+        let mut a = tokio::spawn(async {});
+        let mut b = tokio::spawn(async {});
+        assert!(join_output_readers(&mut a, &mut b, Duration::from_millis(20_000)).await);
+
+        // One finished, one hanging: the finished handle is not polled twice.
+        let mut a = tokio::spawn(async {});
+        let mut b = tokio::spawn(std::future::pending::<()>());
+        assert!(!join_output_readers(&mut a, &mut b, Duration::from_millis(20)).await);
+        assert!(b.is_finished());
+    }
+
+    // ---- real processes (integration) ------------------------------------
+
+    #[cfg(unix)]
+    fn config() -> CommandQueueConfig {
+        CommandQueueConfig {
+            acceptance_max_runtime_secs:
+                crate::config::defaults::DEFAULT_ACCEPTANCE_MAX_RUNTIME_SECS,
+            stagger_delay_ms: 0,
+            max_retries: 2,
+            retry_delay_ms: 0,
+            retry_error_patterns: vec![],
+            retry_if_duration_under_secs: 0,
+            inactivity_timeout_secs: 0,
+            inactivity_kill_grace_secs: 0,
+            inactivity_timeout_max_retries: 0,
+            strict_process_cleanup: true,
+            max_runtime_secs: 0,
+        }
+    }
+
+    #[cfg(unix)]
+    async fn start(
+        cfg: CommandQueueConfig,
+        command: &str,
+    ) -> (
+        StreamingChildHandle,
+        mpsc::Receiver<OutputLine>,
+        mpsc::UnboundedReceiver<RunnerNotice>,
+    ) {
+        AiCommandRunner::new(cfg, Arc::new(Mutex::new(None)))
+            .execute_streaming_with_retry_observed(command, None, Some("leader_exit_test"), None)
+            .await
+            .expect("admitted")
+    }
+
+    /// Every stdout line until the output channel closes.
+    #[cfg(unix)]
+    async fn drain_to_close(rx: &mut mpsc::Receiver<OutputLine>) -> Vec<String> {
+        let mut lines = Vec::new();
+        while let Some(line) = recv(rx).await {
+            if let OutputLine::Stdout(l) = line {
+                lines.push(l);
+            }
+        }
+        lines
+    }
+
+    #[cfg(unix)]
+    async fn attempts_started(rx: &mut mpsc::UnboundedReceiver<RunnerNotice>) -> usize {
+        let mut n = 0;
+        while let Some(notice) = tokio::time::timeout(HANG_GUARD, rx.recv())
+            .await
+            .expect("the runner task never ended")
+        {
+            if matches!(notice, RunnerNotice::AttemptStarted { .. }) {
+                n += 1;
+            }
+        }
+        n
+    }
+
+    #[cfg(unix)]
+    async fn wait_status(handle: &mut StreamingChildHandle) -> std::process::ExitStatus {
+        tokio::time::timeout(HANG_GUARD, handle.wait())
+            .await
+            .expect("hang guard: the runner never finished")
+            .expect("a final status")
+    }
+
+    #[cfg(unix)]
+    async fn pid_from(path: &std::path::Path) -> i32 {
+        tokio::time::timeout(HANG_GUARD, async {
+            loop {
+                if let Ok(s) = std::fs::read_to_string(path) {
+                    if let Ok(pid) = s.trim().parse() {
+                        return pid;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("hang guard: the script never wrote its pid file")
+    }
+
+    // (f)
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn runner_leader_exit_in_group_pipe_holder_succeeds_once() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("pgid");
+        let command = format!("echo $$ > '{}'; sleep 300 & exit 0", file.display());
+        let (mut handle, mut out, mut notices) = start(config(), &command).await;
+        let status = wait_status(&mut handle).await;
+        drain_to_close(&mut out).await;
+        assert!(status.success());
+        assert_eq!(handle.termination().await, CommandTermination::Exited);
+        assert_eq!(attempts_started(&mut notices).await, 1);
+        let pgid = pid_from(&file).await;
+        assert_eq!(
+            nix::sys::signal::killpg(nix::unistd::Pid::from_raw(pgid), None),
+            Err(nix::errno::Errno::ESRCH),
+            "no member of the owned group remains"
+        );
+    }
+
+    // (g)
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn runner_leader_exit_closed_pipes_do_not_end_supervision() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("ready");
+        let command = format!(
+            "exec >/dev/null 2>&1; echo $$ > '{}'; sleep 300",
+            file.display()
+        );
+        let (mut handle, _out, _notices) = start(config(), &command).await;
+        pid_from(&file).await;
+        handle.terminate().unwrap();
+        let status = wait_status(&mut handle).await;
+        assert!(!status.success());
+        assert_eq!(handle.termination().await, CommandTermination::Cancelled);
+    }
+
+    // (h)
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn runner_leader_exit_invalid_utf8_from_child_is_delivered() {
+        let (mut handle, mut out, mut notices) =
+            start(config(), "printf 'a\\377b\\n'; echo next; exit 0").await;
+        let lines = drain_to_close(&mut out).await;
+        assert_eq!(lines, vec!["a\u{FFFD}b".to_string(), "next".to_string()]);
+        assert!(wait_status(&mut handle).await.success());
+        assert_eq!(attempts_started(&mut notices).await, 1);
+    }
+
+    // ---- heavy: 2 s join bound / 1 s inactivity timeout ------------------
+
+    /// Starts a holder of stdout in its own session; the leader proceeds only
+    /// once the holder wrote its pid, i.e. after it left the owned group.
+    #[cfg(unix)]
+    fn with_holder(file: &std::path::Path, rest: &str) -> String {
+        format!(
+            "perl -MPOSIX -e 'setsid(); open(F,\">\",$ARGV[0]); print F $$; close F; sleep 300' '{f}' & \
+             while [ ! -s '{f}' ]; do sleep 0.01; done; {rest}",
+            f = file.display()
+        )
+    }
+
+    #[cfg(unix)]
+    fn kill_holder(pid: i32) {
+        let _ = nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(pid),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+    }
+
+    // (i)
+    #[cfg(unix)]
+    #[tokio::test]
+    #[cfg_attr(not(feature = "heavy-tests"), ignore)]
+    async fn heavy_runner_leader_exit_outside_holder_does_not_hang_success() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("holder");
+        let (mut handle, mut out, mut notices) =
+            start(config(), &with_holder(&file, "exit 0")).await;
+        let status = wait_status(&mut handle).await;
+        drain_to_close(&mut out).await;
+        let holder = pid_from(&file).await;
+        let alive = nix::sys::signal::kill(nix::unistd::Pid::from_raw(holder), None);
+        kill_holder(holder);
+        assert!(status.success());
+        assert_eq!(handle.termination().await, CommandTermination::Exited);
+        assert_eq!(attempts_started(&mut notices).await, 1);
+        assert_eq!(
+            alive,
+            Ok(()),
+            "the holder outside the group is not signalled"
+        );
+    }
+
+    // (j)
+    #[cfg(unix)]
+    #[tokio::test]
+    #[cfg_attr(not(feature = "heavy-tests"), ignore)]
+    async fn heavy_runner_leader_exit_inactivity_kill_with_outside_holder_returns() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("holder");
+        let mut cfg = config();
+        cfg.inactivity_timeout_secs = 1;
+        cfg.inactivity_kill_grace_secs = 0;
+        cfg.inactivity_timeout_max_retries = 0;
+        let (mut handle, _out, _notices) = start(cfg, &with_holder(&file, "sleep 300")).await;
+        let result = tokio::time::timeout(HANG_GUARD, handle.wait()).await;
+        kill_holder(pid_from(&file).await);
+        assert!(result.expect("hang guard: wait never resolved").is_ok());
+        assert_eq!(
+            handle.termination().await,
+            CommandTermination::InactivityTimeout
+        );
+    }
+
+    // (k)
+    #[cfg(unix)]
+    #[tokio::test]
+    #[cfg_attr(not(feature = "heavy-tests"), ignore)]
+    async fn heavy_runner_leader_exit_cancel_with_outside_holder_closes_output() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("holder");
+        let (mut handle, mut out, _notices) =
+            start(config(), &with_holder(&file, "sleep 300")).await;
+        let holder = pid_from(&file).await;
+        handle.terminate().unwrap();
+        drain_to_close(&mut out).await;
+        let termination = tokio::time::timeout(HANG_GUARD, handle.termination())
+            .await
+            .expect("hang guard");
+        kill_holder(holder);
+        assert_eq!(termination, CommandTermination::Cancelled);
+    }
+
+    // (l)
+    #[cfg(unix)]
+    #[tokio::test]
+    #[cfg_attr(not(feature = "heavy-tests"), ignore)]
+    async fn heavy_runner_leader_exit_newline_less_output_outlives_inactivity() {
+        let mut cfg = config();
+        cfg.inactivity_timeout_secs = 1;
+        let (mut handle, mut out, mut notices) = start(
+            cfg,
+            "for i in 1 2 3 4 5; do printf .; sleep 0.4; done; exit 0",
+        )
+        .await;
+        drain_to_close(&mut out).await;
+        assert!(wait_status(&mut handle).await.success());
+        assert_eq!(handle.termination().await, CommandTermination::Exited);
+        assert_eq!(attempts_started(&mut notices).await, 1);
     }
 }
