@@ -53,6 +53,27 @@ pub fn extract_text_from_stream_json(line: &str) -> Option<String> {
     }
 }
 
+/// Extract the Claude Code session id from a stream-json `system`/`init` line.
+///
+/// Only that exact event shape is recognized, and the id must match
+/// `^[A-Za-z0-9_-]{1,128}$` so it can be substituted unquoted as one shell word.
+pub fn extract_session_id_from_stream_json(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+    if value.get("type")?.as_str()? != "system" || value.get("subtype")?.as_str()? != "init" {
+        return None;
+    }
+    let id = value.get("session_id")?.as_str()?;
+    let valid = (1..=128).contains(&id.len())
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    valid.then(|| id.to_string())
+}
+
 /// Extract the final assistant text from supported agent JSONL output.
 ///
 /// Scans from the end so final `result` / `assistant` / Codex `item.completed`
@@ -477,6 +498,72 @@ pub fn process_stdout_line(line: &str, buffer: &mut StreamJsonTextBuffer) -> Vec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── extract_session_id_from_stream_json ───────────────────────────────────
+
+    #[test]
+    fn session_id_capture_real_claude_init_shape() {
+        let line = r#"{"type":"system","subtype":"init","cwd":"/tmp/w","session_id":"0b3c9f1e-2a4d-4c8e-9f00-123456789abc","tools":["Bash","Read"],"mcp_servers":[],"model":"claude-opus-5-5","permissionMode":"bypassPermissions","apiKeySource":"none"}"#;
+        assert_eq!(
+            extract_session_id_from_stream_json(line),
+            Some("0b3c9f1e-2a4d-4c8e-9f00-123456789abc".to_string())
+        );
+    }
+
+    #[test]
+    fn session_id_capture_trims_whitespace() {
+        let line = "  {\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"abc_DEF-1\"}\n";
+        assert_eq!(
+            extract_session_id_from_stream_json(line),
+            Some("abc_DEF-1".to_string())
+        );
+    }
+
+    #[test]
+    fn session_id_capture_ignores_other_event_types() {
+        for line in [
+            r#"{"type":"result","subtype":"success","session_id":"abc"}"#,
+            r#"{"type":"system","subtype":"compact","session_id":"abc"}"#,
+            r#"{"type":"assistant","session_id":"abc"}"#,
+            r#"{"type":"system","session_id":"abc"}"#,
+        ] {
+            assert_eq!(extract_session_id_from_stream_json(line), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn session_id_capture_rejects_unsafe_ids() {
+        for id in ["a b", "a\\\"b", "a$b", "a;b", "a'b", ""] {
+            let line =
+                serde_json::json!({"type":"system","subtype":"init","session_id":id}).to_string();
+            assert_eq!(extract_session_id_from_stream_json(&line), None, "{id:?}");
+        }
+    }
+
+    #[test]
+    fn session_id_capture_length_limit() {
+        let ok = "a".repeat(128);
+        let too_long = "a".repeat(129);
+        let line = |id: &str| {
+            serde_json::json!({"type":"system","subtype":"init","session_id":id}).to_string()
+        };
+        assert_eq!(extract_session_id_from_stream_json(&line(&ok)), Some(ok));
+        assert_eq!(extract_session_id_from_stream_json(&line(&too_long)), None);
+    }
+
+    #[test]
+    fn session_id_capture_rejects_non_json_and_non_string() {
+        assert_eq!(
+            extract_session_id_from_stream_json("session_id: abc type system init"),
+            None
+        );
+        assert_eq!(
+            extract_session_id_from_stream_json(
+                r#"{"type":"system","subtype":"init","session_id":42}"#
+            ),
+            None
+        );
+    }
 
     // ── extract_text_from_stream_json ─────────────────────────────────────────
 

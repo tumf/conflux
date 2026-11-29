@@ -330,6 +330,68 @@ mod tests {
     }
 
     #[test]
+    fn apply_session_resume_config_loads_valid_key_from_jsonc() {
+        let jsonc = r#"{
+            "apply_command": "apply {change_id}",
+            // resume continues the previous session
+            "apply_resume_command": "agent --resume {session_id} -p '{prompt}' {change_id}",
+            "archive_command": "archive {change_id}",
+            "analyze_command": "analyze {prompt}",
+            "acceptance_command": "accept {change_id}",
+            "resolve_command": "resolve {prompt}"
+        }"#;
+        let config = OrchestratorConfig::parse_jsonc(jsonc).unwrap();
+        assert_eq!(
+            config.get_apply_resume_command(),
+            Some("agent --resume {session_id} -p '{prompt}' {change_id}")
+        );
+        assert!(config.validate_required_commands().is_ok());
+    }
+
+    #[test]
+    fn apply_session_resume_config_absent_key_is_none() {
+        let config = complete_required_command_config();
+        assert!(config.apply_resume_command.is_none());
+        assert_eq!(config.get_apply_resume_command(), None);
+        assert!(config.validate_required_commands().is_ok());
+    }
+
+    #[test]
+    fn apply_session_resume_config_missing_session_id_is_ignored() {
+        let mut config = complete_required_command_config();
+        config.apply_resume_command = Some("claude --resume -p '{prompt}'".to_string());
+        assert_eq!(config.get_apply_resume_command(), None);
+        assert!(config.validate_required_commands().is_ok());
+    }
+
+    #[test]
+    fn apply_session_resume_config_missing_prompt_is_ignored() {
+        let mut config = complete_required_command_config();
+        config.apply_resume_command = Some("claude --resume {session_id}".to_string());
+        assert_eq!(config.get_apply_resume_command(), None);
+        assert!(config.validate_required_commands().is_ok());
+    }
+
+    #[test]
+    fn apply_session_resume_config_merge_overwrites_like_escalation() {
+        let mut base = complete_required_command_config();
+        base.apply_resume_command = Some("base {session_id} {prompt}".to_string());
+        base.merge(OrchestratorConfig::default());
+        assert_eq!(
+            base.get_apply_resume_command(),
+            Some("base {session_id} {prompt}")
+        );
+        base.merge(OrchestratorConfig {
+            apply_resume_command: Some("top {session_id} {prompt}".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(
+            base.get_apply_resume_command(),
+            Some("top {session_id} {prompt}")
+        );
+    }
+
+    #[test]
     fn test_missing_optional_apply_escalation_commands_are_silent_noop_config() {
         let mut config = complete_required_command_config();
         config.stall_detection = Some(StallDetectionConfig {

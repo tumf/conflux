@@ -4,8 +4,8 @@ use super::history_ops;
 use super::output::OutputLine;
 use super::prompt::{
     build_acceptance_prompt_context_only_with_skill, build_acceptance_prompt_with_skill,
-    build_apply_prompt_with_skill, build_archive_prompt_with_skill,
-    build_task_format_repair_context,
+    build_apply_prompt_with_skill, build_apply_resume_prompt_with_skill,
+    build_archive_prompt_with_skill, build_task_format_repair_context,
 };
 use crate::ai_command_runner::OutputLine as AiOutputLine;
 use crate::command_queue::{CommandQueue, CommandQueueConfig, StreamingOutputLine};
@@ -245,6 +245,7 @@ impl AgentRunner {
         cwd: Option<&Path>,
         template: &str,
         stage_label: &'static str,
+        resume_session_id: Option<&str>,
     ) -> Result<(
         StreamingChildHandle,
         mpsc::Receiver<OutputLine>,
@@ -257,11 +258,29 @@ impl AgentRunner {
 
         // Then get immutable data
         let user_prompt = self.config.get_apply_prompt();
-        let history_context = self.apply_history.format_context(change_id);
         let task_format_context = task_format_repair_context_for(cwd, change_id);
 
+        // A resumed session already holds prior attempts' output, so it only
+        // gets orchestration feedback plus the re-read notice.
+        let (history_context, template) = match resume_session_id {
+            Some(session_id) => (
+                self.apply_history
+                    .format_orchestration_feedback_context(change_id),
+                template.replace("{session_id}", session_id),
+            ),
+            None => (
+                self.apply_history.format_context(change_id),
+                template.to_string(),
+            ),
+        };
+        let build_prompt = if resume_session_id.is_some() {
+            build_apply_resume_prompt_with_skill
+        } else {
+            build_apply_prompt_with_skill
+        };
+
         // Build full prompt: user_prompt + system_prompt + acceptance_tail + history_context
-        let full_prompt = build_apply_prompt_with_skill(
+        let full_prompt = build_prompt(
             self.config.get_apply_skill(),
             cwd,
             change_id,
@@ -271,7 +290,7 @@ impl AgentRunner {
             &task_format_context,
         );
 
-        let command = expand_command_with_prompt(template, Some(change_id), &full_prompt);
+        let command = expand_command_with_prompt(&template, Some(change_id), &full_prompt);
         info!(
             module = module_path!(),
             change_id = change_id,
@@ -312,8 +331,46 @@ impl AgentRunner {
         String,
     )> {
         let template = self.config.get_apply_command()?.to_string();
-        self.run_apply_template_streaming_with_runner(change_id, ai_runner, cwd, &template, "apply")
-            .await
+        self.run_apply_template_streaming_with_runner(
+            change_id, ai_runner, cwd, &template, "apply", None,
+        )
+        .await
+    }
+
+    /// Run `apply_resume_command` to continue the previous Apply session `session_id`.
+    ///
+    /// Uses the resume prompt (re-read notice, feedback-only history) and the
+    /// same `"apply"` stage label as a fresh dispatch.
+    pub async fn run_apply_resume_streaming_with_runner(
+        &mut self,
+        change_id: &str,
+        ai_runner: &crate::ai_command_runner::AiCommandRunner,
+        cwd: Option<&Path>,
+        session_id: &str,
+    ) -> Result<(
+        StreamingChildHandle,
+        mpsc::Receiver<OutputLine>,
+        Instant,
+        String,
+    )> {
+        let template = self
+            .config
+            .get_apply_resume_command()
+            .ok_or_else(|| {
+                OrchestratorError::ConfigLoad(
+                    "Missing optional config: apply_resume_command".to_string(),
+                )
+            })?
+            .to_string();
+        self.run_apply_template_streaming_with_runner(
+            change_id,
+            ai_runner,
+            cwd,
+            &template,
+            "apply",
+            Some(session_id),
+        )
+        .await
     }
 
     /// Run optional apply escalation command using the normal apply prompt/history context.
@@ -343,6 +400,7 @@ impl AgentRunner {
             cwd,
             &template,
             "apply_escalation",
+            None,
         )
         .await
     }
@@ -508,6 +566,7 @@ impl AgentRunner {
                 cwd,
                 &template,
                 "apply_stall_diagnose",
+                None,
             )
             .await?;
 

@@ -768,13 +768,45 @@ fn detect_apply_completion(
 /// Default maximum iterations for apply loops.
 pub const DEFAULT_MAX_ITERATIONS: u32 = 50;
 
+/// Maximum consecutive resumed Apply dispatches before a fresh session.
+pub const MAX_CONSECUTIVE_APPLY_RESUMES: u32 = 3;
+
+/// The Apply agent session that the next normal Apply dispatch may resume.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ApplyAgentSession {
+    pub id: String,
+    pub workspace_path: PathBuf,
+    pub proposal_fingerprint: u64,
+    pub resumes: u32,
+}
+
+/// Hash of `openspec/changes/<change_id>/proposal.md`; a missing or unreadable
+/// file hashes as empty. A refreshed proposal therefore starts a fresh session.
+pub(crate) fn proposal_fingerprint(workspace_path: &Path, change_id: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let bytes = std::fs::read(
+        workspace_path
+            .join("openspec/changes")
+            .join(change_id)
+            .join("proposal.md"),
+    )
+    .unwrap_or_default();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytes.as_slice().hash(&mut hasher);
+    hasher.finish()
+}
+
 /// Per-change cumulative Apply-dispatch accounting for one change.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct ApplyBudgetState {
     /// Configured Apply-agent dispatches reserved so far.
     attempts: u32,
     /// Whether the 80% warning was already emitted for this threshold crossing.
     warned: bool,
+    /// Session the next normal Apply dispatch may resume.
+    apply_session: Option<ApplyAgentSession>,
+    /// Set after a failed resume; cleared only by `reset`.
+    apply_resume_disabled: bool,
 }
 
 /// Outcome of asking the sole budget owner for one more Apply dispatch.
@@ -809,6 +841,11 @@ pub enum ApplyBudgetReservation {
 /// Per `openspec/CONSTITUTION.md` this is active-run memory only: it is never
 /// persisted, so a fresh process starts every change from zero and re-derives
 /// the next action from workspace and Git evidence.
+///
+/// It also holds the active-run Apply resume state (the session the next
+/// normal Apply dispatch may continue). That state is never persisted either;
+/// the expanded resume command still appears in command logs as observability
+/// output only.
 #[derive(Debug, Clone, Default)]
 pub struct ApplyBudget {
     inner: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, ApplyBudgetState>>>,
@@ -893,6 +930,42 @@ impl ApplyBudget {
     /// construction because the map lives only in memory.
     pub fn reset(&self, change_id: &str) {
         self.lock().remove(change_id);
+    }
+
+    /// Take the stored session for `change_id`, always clearing it.
+    ///
+    /// Returns it only when resume is enabled, it is bound to the same
+    /// workspace and proposal fingerprint, and the resume cap is not reached.
+    pub(crate) fn take_apply_session(
+        &self,
+        change_id: &str,
+        workspace_path: &Path,
+        proposal_fingerprint: u64,
+    ) -> Option<ApplyAgentSession> {
+        let mut guard = self.lock();
+        let state = guard.get_mut(change_id)?;
+        let session = state.apply_session.take()?;
+        (!state.apply_resume_disabled
+            && session.workspace_path == workspace_path
+            && session.proposal_fingerprint == proposal_fingerprint
+            && session.resumes < MAX_CONSECUTIVE_APPLY_RESUMES)
+            .then_some(session)
+    }
+
+    /// Store the session the next normal Apply dispatch may resume.
+    pub(crate) fn store_apply_session(&self, change_id: &str, session: ApplyAgentSession) {
+        self.lock()
+            .entry(change_id.to_string())
+            .or_default()
+            .apply_session = Some(session);
+    }
+
+    /// Disable resume for `change_id` until `reset`.
+    pub(crate) fn disable_apply_resume(&self, change_id: &str) {
+        let mut guard = self.lock();
+        let state = guard.entry(change_id.to_string()).or_default();
+        state.apply_resume_disabled = true;
+        state.apply_session = None;
     }
 
     fn lock(
@@ -2504,6 +2577,18 @@ where
         let reclamation =
             ApplyLockReclamation::capture(lock_reclaim_environment, workspace_path, is_git).await;
 
+        // Opt-in Apply session resume. Only normal `apply` dispatches take part;
+        // escalation never takes, stores, or disables a session. A taken session
+        // is always cleared, and discarded after an empty-WIP iteration.
+        let resume_active = !escalation_eligible && config.get_apply_resume_command().is_some();
+        let resume_fingerprint =
+            resume_active.then(|| proposal_fingerprint(workspace_path, change_id));
+        let resumed_session = resume_fingerprint.and_then(|fingerprint| {
+            budget
+                .take_apply_session(change_id, workspace_path, fingerprint)
+                .filter(|_| current_empty_wip_count == 0)
+        });
+
         // Execute apply command with history context via AiCommandRunner
         let (mut child, mut rx, start_time, command) = if escalation_eligible {
             apply_escalation_uses_for_current_stall =
@@ -2519,6 +2604,21 @@ where
                     change_id,
                     ai_runner,
                     Some(workspace_path),
+                )
+                .await?
+        } else if let Some(session) = &resumed_session {
+            info!(
+                change_id = change_id,
+                iteration = iteration,
+                resumes = session.resumes,
+                "Resuming previous apply agent session"
+            );
+            agent
+                .run_apply_resume_streaming_with_runner(
+                    change_id,
+                    ai_runner,
+                    Some(workspace_path),
+                    &session.id,
                 )
                 .await?
         } else {
@@ -2796,6 +2896,40 @@ where
         // dispatch.
         let ordinary_command_failure =
             !status.success() && permission_denial.is_none() && !completion_finalized_run;
+
+        // Resume bookkeeping only: it never changes how this attempt is classified.
+        if let Some(fingerprint) = resume_fingerprint {
+            let succeeded = status.success() || completion_finalized_run;
+            let observed = child.observed_session_id();
+            if let (true, None, Some(id)) = (succeeded, &permission_denial, observed) {
+                // A resume that reports a different id did not continue the
+                // session as asked, so nothing is stored.
+                let resumes = match &resumed_session {
+                    None => Some(0),
+                    Some(taken) if taken.id == id => Some(taken.resumes + 1),
+                    Some(_) => None,
+                };
+                if let Some(resumes) = resumes {
+                    budget.store_apply_session(
+                        change_id,
+                        ApplyAgentSession {
+                            id,
+                            workspace_path: workspace_path.to_path_buf(),
+                            proposal_fingerprint: fingerprint,
+                            resumes,
+                        },
+                    );
+                }
+            }
+            if resumed_session.is_some() && ordinary_command_failure {
+                warn!(
+                    change_id = change_id,
+                    iteration = iteration,
+                    "Resumed apply session failed; later dispatches use apply_command"
+                );
+                budget.disable_apply_resume(change_id);
+            }
+        }
 
         if ordinary_command_failure {
             let error_msg = format!("Apply command failed with exit code: {:?}", status.code());
@@ -8957,6 +9091,138 @@ mod apply_budget_recovery {
         );
     }
 
+    fn apply_session_resume_budget_session(resumes: u32) -> ApplyAgentSession {
+        ApplyAgentSession {
+            id: "sess-a".to_string(),
+            workspace_path: PathBuf::from("/ws/a"),
+            proposal_fingerprint: 7,
+            resumes,
+        }
+    }
+
+    #[test]
+    fn apply_session_resume_budget_take_returns_and_clears() {
+        let budget = ApplyBudget::new();
+        budget.store_apply_session("change-a", apply_session_resume_budget_session(0));
+        assert_eq!(
+            budget.take_apply_session("change-a", Path::new("/ws/a"), 7),
+            Some(apply_session_resume_budget_session(0))
+        );
+        assert_eq!(
+            budget.take_apply_session("change-a", Path::new("/ws/a"), 7),
+            None
+        );
+    }
+
+    #[test]
+    fn apply_session_resume_budget_different_workspace_is_none() {
+        let budget = ApplyBudget::new();
+        budget.store_apply_session("change-a", apply_session_resume_budget_session(0));
+        assert_eq!(
+            budget.take_apply_session("change-a", Path::new("/ws/b"), 7),
+            None
+        );
+        assert_eq!(
+            budget.take_apply_session("change-a", Path::new("/ws/a"), 7),
+            None
+        );
+    }
+
+    #[test]
+    fn apply_session_resume_budget_different_fingerprint_is_none() {
+        let budget = ApplyBudget::new();
+        budget.store_apply_session("change-a", apply_session_resume_budget_session(0));
+        assert_eq!(
+            budget.take_apply_session("change-a", Path::new("/ws/a"), 8),
+            None
+        );
+    }
+
+    #[test]
+    fn apply_session_resume_budget_cap_reached_is_none() {
+        let budget = ApplyBudget::new();
+        budget.store_apply_session(
+            "change-a",
+            apply_session_resume_budget_session(MAX_CONSECUTIVE_APPLY_RESUMES - 1),
+        );
+        assert!(budget
+            .take_apply_session("change-a", Path::new("/ws/a"), 7)
+            .is_some());
+        budget.store_apply_session(
+            "change-a",
+            apply_session_resume_budget_session(MAX_CONSECUTIVE_APPLY_RESUMES),
+        );
+        assert_eq!(MAX_CONSECUTIVE_APPLY_RESUMES, 3);
+        assert_eq!(
+            budget.take_apply_session("change-a", Path::new("/ws/a"), 7),
+            None
+        );
+    }
+
+    #[test]
+    fn apply_session_resume_budget_disabled_ignores_later_store() {
+        let budget = ApplyBudget::new();
+        budget.disable_apply_resume("change-a");
+        budget.store_apply_session("change-a", apply_session_resume_budget_session(0));
+        assert_eq!(
+            budget.take_apply_session("change-a", Path::new("/ws/a"), 7),
+            None
+        );
+    }
+
+    #[test]
+    fn apply_session_resume_budget_reset_drops_session_and_disable() {
+        let budget = ApplyBudget::new();
+        budget.store_apply_session("change-a", apply_session_resume_budget_session(0));
+        budget.reset("change-a");
+        assert_eq!(
+            budget.take_apply_session("change-a", Path::new("/ws/a"), 7),
+            None
+        );
+
+        budget.disable_apply_resume("change-a");
+        budget.reset("change-a");
+        budget.store_apply_session("change-a", apply_session_resume_budget_session(0));
+        assert!(budget
+            .take_apply_session("change-a", Path::new("/ws/a"), 7)
+            .is_some());
+    }
+
+    #[test]
+    fn apply_session_resume_budget_reserve_accounting_unchanged() {
+        let budget = ApplyBudget::new();
+        budget.reserve("change-a", 10);
+        budget.store_apply_session("change-a", apply_session_resume_budget_session(0));
+        budget.take_apply_session("change-a", Path::new("/ws/a"), 7);
+        budget.disable_apply_resume("change-a");
+        assert_eq!(budget.attempts("change-a"), 1);
+        assert_eq!(
+            budget.reserve("change-a", 10),
+            ApplyBudgetReservation::Reserved {
+                attempt: 2,
+                warning: None
+            }
+        );
+        // Session methods alone never create budget attempts.
+        budget.store_apply_session("change-b", apply_session_resume_budget_session(0));
+        assert_eq!(budget.attempts("change-b"), 0);
+    }
+
+    #[test]
+    fn apply_session_resume_budget_proposal_fingerprint_tracks_content() {
+        let temp_dir = TempDir::new().unwrap();
+        let ws = temp_dir.path();
+        let missing = proposal_fingerprint(ws, "change-a");
+        let dir = ws.join("openspec/changes/change-a");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("proposal.md"), "v1").unwrap();
+        let v1 = proposal_fingerprint(ws, "change-a");
+        assert_eq!(v1, proposal_fingerprint(ws, "change-a"));
+        assert_ne!(v1, missing);
+        fs::write(dir.join("proposal.md"), "v2").unwrap();
+        assert_ne!(proposal_fingerprint(ws, "change-a"), v1);
+    }
+
     // === Budget ownership across Apply entries (integration) ===
 
     #[cfg_attr(windows, ignore)]
@@ -9570,5 +9836,351 @@ mod apply_dispatch_authorization {
 
         assert!(result.rejected_handoff.is_some());
         assert_eq!(budget.attempts("change-a"), 1);
+    }
+}
+
+#[cfg(test)]
+mod apply_session_resume_loop {
+    //! Integration tests (real git, real `sh` children) for opt-in Apply session resume.
+    use super::tests::{init_git_repo, make_test_ai_runner};
+    use super::*;
+    use tempfile::TempDir;
+
+    /// What one fake dispatch does, selected by its 1-based dispatch number.
+    #[derive(Clone, Copy, Default)]
+    struct Step {
+        exit: i32,
+        id: Option<&'static str>,
+        tick: bool,
+        stage: bool,
+        stray: bool,
+        denial: bool,
+    }
+
+    /// Ticks one task, stages a changed file, and prints `id` as an init line.
+    fn work(id: &'static str) -> Step {
+        Step {
+            id: Some(id),
+            tick: true,
+            stage: true,
+            ..Default::default()
+        }
+    }
+
+    struct Fixture {
+        _ws_dir: TempDir,
+        tools: TempDir,
+        workspace: PathBuf,
+    }
+
+    const CHANGE: &str = "resume-change";
+
+    impl Fixture {
+        fn new(tasks: usize) -> Self {
+            let ws_dir = TempDir::new().unwrap();
+            let workspace = ws_dir.path().to_path_buf();
+            init_git_repo(&workspace);
+            let change_dir = workspace.join("openspec/changes").join(CHANGE);
+            fs::create_dir_all(&change_dir).unwrap();
+            let mut body = "## Implementation Tasks\n".to_string();
+            for n in 0..tasks {
+                body.push_str(&format!("- [ ] task {n}\n"));
+            }
+            fs::write(change_dir.join("tasks.md"), body).unwrap();
+            fs::write(change_dir.join("proposal.md"), "# proposal\n").unwrap();
+            git(&workspace, &["add", "-A"]);
+            git(&workspace, &["commit", "-m", "add change"]);
+            Self {
+                _ws_dir: ws_dir,
+                tools: TempDir::new().unwrap(),
+                workspace,
+            }
+        }
+
+        fn log(&self) -> Vec<String> {
+            fs::read_to_string(self.tools.path().join("dispatch.log"))
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect()
+        }
+
+        fn prompt(&self, dispatch: usize) -> String {
+            fs::read_to_string(self.tools.path().join(format!("prompt.{dispatch}")))
+                .unwrap_or_default()
+        }
+
+        /// Writes the fake agent script and returns a config that calls it.
+        fn config(&self, steps: &[Step], resume: bool) -> OrchestratorConfig {
+            let tools = self.tools.path();
+            let tasks = format!("openspec/changes/{CHANGE}/tasks.md");
+            let mut script = format!(
+                "n=$(( $(cat '{c}' 2>/dev/null || echo 0) + 1 )); echo $n > '{c}'\n\
+                 if [ \"$1\" = resume ]; then echo \"resume $2\" >> '{l}'; printf '%s' \"$3\" > '{t}/prompt.'$n; \
+                 else echo \"$1\" >> '{l}'; printf '%s' \"$2\" > '{t}/prompt.'$n; fi\n\
+                 case $n in\n",
+                c = tools.join("counter").display(),
+                l = tools.join("dispatch.log").display(),
+                t = tools.display(),
+            );
+            for (i, step) in steps.iter().enumerate() {
+                script.push_str(&format!("{})\n", i + 1));
+                if let Some(id) = step.id {
+                    script.push_str(&format!(
+                        "printf '%s\\n' '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"{id}\"}}'\n"
+                    ));
+                }
+                if step.tick {
+                    script.push_str(&format!(
+                        "awk 'd==0 && /- \\[ \\]/ {{ sub(/- \\[ \\]/, \"- [x]\"); d=1 }} {{ print }}' {tasks} > {tasks}.tmp && mv {tasks}.tmp {tasks}\n"
+                    ));
+                }
+                if step.stage {
+                    script.push_str("echo $n >> work.txt; git add -A\n");
+                }
+                if step.stray {
+                    script.push_str("echo stray > stray.txt\n");
+                }
+                if step.denial {
+                    script
+                        .push_str("echo 'permission requested: bash ls'; echo 'auto-rejecting'\n");
+                }
+                script.push_str(&format!("exit {};;\n", step.exit));
+            }
+            script.push_str("*) exit 97;;\nesac\n");
+            let script_path = tools.join("agent.sh");
+            fs::write(&script_path, script).unwrap();
+            let sh = script_path.display();
+            OrchestratorConfig {
+                apply_command: Some(format!("sh {sh} fresh '{{prompt}}'")),
+                apply_resume_command: resume
+                    .then(|| format!("sh {sh} resume {{session_id}} '{{prompt}}'")),
+                stall_detection: Some(crate::config::StallDetectionConfig {
+                    enabled: true,
+                    threshold: 5,
+                    apply_escalation_after_empty_wip: None,
+                    apply_escalation_max_uses_per_stall: None,
+                }),
+                max_iterations: Some(steps.len() as u32),
+                ..Default::default()
+            }
+        }
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    }
+
+    async fn run(
+        workspace: &Path,
+        config: &OrchestratorConfig,
+        agent: &mut AgentRunner,
+        budget: &ApplyBudget,
+    ) -> Result<ApplyLoopResult> {
+        let tools = TempDir::new().unwrap();
+        let workspace_manager = crate::vcs::git::GitWorkspaceManager::new(
+            tools.path().join("worktrees"),
+            workspace.to_path_buf(),
+            1,
+            config.clone(),
+        );
+        execute_apply_loop(
+            CHANGE,
+            workspace,
+            config,
+            agent,
+            VcsBackend::Git,
+            Some(&workspace_manager),
+            None,
+            &ApplyLoopHookContext::new(0, 1, 1, "/tmp/managed-workspace".to_string(), 0),
+            &NoOpEventHandler,
+            None,
+            &make_test_ai_runner(),
+            budget,
+            |_line| async move {},
+        )
+        .await
+    }
+
+    async fn run_steps(steps: &[Step], tasks: usize, resume: bool) -> (Fixture, AgentRunner) {
+        let fixture = Fixture::new(tasks);
+        let config = fixture.config(steps, resume);
+        let mut agent = AgentRunner::new(config.clone());
+        let result = run(&fixture.workspace, &config, &mut agent, &ApplyBudget::new())
+            .await
+            .unwrap_or_else(|e| panic!("apply loop failed: {e}; log={:?}", fixture.log()));
+        assert!(result.completed, "log={:?}", fixture.log());
+        (fixture, agent)
+    }
+
+    #[cfg_attr(windows, ignore)]
+    #[tokio::test]
+    async fn apply_session_resume_loop_resumes_after_successful_fresh_dispatch() {
+        let (fixture, _) = run_steps(&[work("sess-a"), work("sess-a")], 2, true).await;
+        assert_eq!(fixture.log(), ["fresh", "resume sess-a"]);
+        assert!(fixture
+            .prompt(2)
+            .starts_with(crate::agent::prompt::APPLY_RESUME_NOTICE));
+        assert!(!fixture
+            .prompt(1)
+            .contains(crate::agent::prompt::APPLY_RESUME_NOTICE));
+    }
+
+    #[cfg_attr(windows, ignore)]
+    #[tokio::test]
+    async fn apply_session_resume_loop_failed_resume_disables_resume() {
+        let failing = Step {
+            exit: 1,
+            ..work("sess-a")
+        };
+        let steps = [work("sess-a"), failing, work("sess-a"), work("sess-a")];
+        let (fixture, agent) = run_steps(&steps, 4, true).await;
+        assert_eq!(fixture.log(), ["fresh", "resume sess-a", "fresh", "fresh"]);
+        let history = agent.format_apply_history(CHANGE);
+        assert_eq!(history.matches("status: failed").count(), 1, "{history}");
+    }
+
+    #[cfg_attr(windows, ignore)]
+    #[tokio::test]
+    async fn apply_session_resume_loop_resume_without_id_stays_success() {
+        let no_id = Step {
+            id: None,
+            ..work("unused")
+        };
+        let steps = [work("sess-a"), no_id, work("sess-b"), work("sess-b")];
+        let (fixture, agent) = run_steps(&steps, 4, true).await;
+        assert_eq!(
+            fixture.log(),
+            ["fresh", "resume sess-a", "fresh", "resume sess-b"]
+        );
+        let history = agent.format_apply_history(CHANGE);
+        assert!(!history.contains("status: failed"), "{history}");
+    }
+
+    #[cfg_attr(windows, ignore)]
+    #[tokio::test]
+    async fn apply_session_resume_loop_resume_with_different_id_stores_nothing() {
+        let steps = [work("sess-a"), work("sess-other"), work("sess-a")];
+        let (fixture, _) = run_steps(&steps, 3, true).await;
+        assert_eq!(fixture.log(), ["fresh", "resume sess-a", "fresh"]);
+    }
+
+    #[cfg_attr(windows, ignore)]
+    #[tokio::test]
+    async fn apply_session_resume_loop_empty_wip_iteration_dispatches_fresh() {
+        let empty = Step {
+            id: Some("sess-a"),
+            ..Default::default()
+        };
+        let steps = [work("sess-a"), empty, work("sess-a")];
+        let (fixture, _) = run_steps(&steps, 2, true).await;
+        assert_eq!(fixture.log(), ["fresh", "resume sess-a", "fresh"]);
+    }
+
+    #[cfg_attr(windows, ignore)]
+    #[tokio::test]
+    async fn apply_session_resume_loop_permission_denial_stores_no_id() {
+        let denied = Step {
+            denial: true,
+            ..work("sess-a")
+        };
+        let steps = [denied, work("sess-a")];
+        let (fixture, _) = run_steps(&steps, 2, true).await;
+        assert_eq!(fixture.log(), ["fresh", "fresh"]);
+    }
+
+    #[cfg_attr(windows, ignore)]
+    #[tokio::test]
+    async fn apply_session_resume_loop_unset_key_always_dispatches_fresh() {
+        let steps = [work("sess-a"), work("sess-a"), work("sess-a")];
+        let (fixture, _) = run_steps(&steps, 3, false).await;
+        assert_eq!(fixture.log(), ["fresh", "fresh", "fresh"]);
+    }
+
+    #[cfg_attr(windows, ignore)]
+    #[tokio::test]
+    async fn apply_session_resume_loop_escalation_neither_resumes_nor_stores() {
+        let fixture = Fixture::new(3);
+        let empty = Step {
+            id: Some("sess-a"),
+            ..Default::default()
+        };
+        let steps = [work("sess-a"), empty, work("sess-esc"), work("sess-a")];
+        let mut config = fixture.config(&steps, true);
+        let sh = fixture.tools.path().join("agent.sh");
+        config.apply_escalation_command =
+            Some(format!("sh {} escalation '{{prompt}}'", sh.display()));
+        config.stall_detection = Some(crate::config::StallDetectionConfig {
+            enabled: true,
+            threshold: 5,
+            apply_escalation_after_empty_wip: Some(1),
+            apply_escalation_max_uses_per_stall: Some(1),
+        });
+        let mut agent = AgentRunner::new(config.clone());
+        let result = run(&fixture.workspace, &config, &mut agent, &ApplyBudget::new())
+            .await
+            .unwrap_or_else(|e| panic!("apply loop failed: {e}; log={:?}", fixture.log()));
+        assert!(result.completed, "log={:?}", fixture.log());
+        // Dispatch 4 resumes the session stored before escalation, untouched by it.
+        assert_eq!(
+            fixture.log(),
+            ["fresh", "resume sess-a", "escalation", "resume sess-a"]
+        );
+    }
+
+    #[cfg_attr(windows, ignore)]
+    #[tokio::test]
+    async fn apply_session_resume_loop_different_workspace_dispatches_fresh() {
+        let budget = ApplyBudget::new();
+        let first = Fixture::new(1);
+        let config = first.config(&[work("sess-a")], true);
+        let mut agent = AgentRunner::new(config.clone());
+        assert!(
+            run(&first.workspace, &config, &mut agent, &budget)
+                .await
+                .unwrap()
+                .completed
+        );
+
+        let second = Fixture::new(1);
+        let mut config = second.config(&[work("sess-b")], true);
+        // The shared budget already holds the first call's reservation.
+        config.max_iterations = Some(2);
+        let mut agent = AgentRunner::new(config.clone());
+        assert!(
+            run(&second.workspace, &config, &mut agent, &budget)
+                .await
+                .unwrap()
+                .completed
+        );
+        assert_eq!(first.log(), ["fresh"]);
+        assert_eq!(second.log(), ["fresh"]);
+    }
+
+    #[cfg_attr(windows, ignore)]
+    #[tokio::test]
+    async fn apply_session_resume_loop_incomplete_stage_repair_resumes() {
+        let unstaged = Step {
+            stray: true,
+            ..work("sess-a")
+        };
+        let repair = Step {
+            id: Some("sess-a"),
+            stage: true,
+            ..Default::default()
+        };
+        let (fixture, _) = run_steps(&[unstaged, repair], 1, true).await;
+        assert_eq!(fixture.log(), ["fresh", "resume sess-a"]);
+        assert!(
+            fixture
+                .prompt(2)
+                .contains(ApplyOrchestrationFeedback::INCOMPLETE_STAGE),
+            "repair instruction must reach the resumed session"
+        );
     }
 }

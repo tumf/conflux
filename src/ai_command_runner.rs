@@ -9,10 +9,12 @@ use crate::config::OrchestratorConfig;
 use crate::error::{OrchestratorError, Result};
 use crate::process_manager::{
     cleanup_process_group_verified, CommandTermination, ManagedChild, ProcessGroupCleanupReport,
-    StreamingChildHandle, DEFAULT_PROCESS_GROUP_CLEANUP_TIMEOUT_MS,
+    SessionIdSlot, StreamingChildHandle, DEFAULT_PROCESS_GROUP_CLEANUP_TIMEOUT_MS,
     DEFAULT_PROCESS_GROUP_SIGTERM_GRACE_MS,
 };
-use crate::stream_json_textifier::{process_stdout_line, StreamJsonTextBuffer};
+use crate::stream_json_textifier::{
+    extract_session_id_from_stream_json, process_stdout_line, StreamJsonTextBuffer,
+};
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::Stdio;
@@ -1950,6 +1952,8 @@ impl AiCommandRunner {
         let operation_type_owned = operation_type.map(|s| s.to_string());
         let change_id_owned = change_id.map(|s| s.to_string());
         let pid_arc = current_pid.clone();
+        let session_id_slot = Arc::new(std::sync::Mutex::new(SessionIdSlot::default()));
+        let session_id_slot_task = session_id_slot.clone();
         let stream_json_textify = self.stream_json_textify;
         let strict_process_cleanup = self.strict_process_cleanup;
         let cleanup_timeout_ms = self.process_group_cleanup_timeout_ms;
@@ -2212,6 +2216,10 @@ impl AiCommandRunner {
                 // Publish the real PID so StreamingChildHandle.id() is accurate.
                 let pid = managed_child.id().unwrap_or(0);
                 pid_arc.store(pid, Ordering::SeqCst);
+                let session_generation = session_id_slot_task
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .begin_attempt();
 
                 // The absolute deadline starts here — at successful child spawn
                 // — not at admission, stagger, or retry-delay time, so queueing
@@ -2241,10 +2249,18 @@ impl AiCommandRunner {
                 let out_tx_stdout = out_tx.clone();
                 let activity_tx_stdout = activity_tx.clone();
                 let textify = stream_json_textify;
+                let session_slot_stdout = session_id_slot_task.clone();
                 let mut stdout_handle = tokio::spawn(async move {
                     if let Some(stdout) = stdout {
                         let mut text_buf = StreamJsonTextBuffer::new();
                         pump_output(stdout, &activity_tx_stdout, &out_tx_stdout, |line| {
+                            // Before textify: textify suppresses the init event.
+                            if let Some(id) = extract_session_id_from_stream_json(&line) {
+                                session_slot_stdout
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .record(session_generation, id);
+                            }
                             if textify {
                                 process_stdout_line(&line, &mut text_buf)
                                     .into_iter()
@@ -3161,7 +3177,8 @@ impl AiCommandRunner {
             status_rx,
             cleanup_rx,
             termination_rx,
-        );
+        )
+        .with_session_id_slot(session_id_slot);
         Ok((handle, out_rx))
     }
 
@@ -3810,6 +3827,48 @@ mod tests {
             elapsed.as_millis() >= 90,
             "Stagger delay not applied: {:?}",
             elapsed
+        );
+    }
+
+    #[tokio::test]
+    async fn session_id_capture_runner_reads_raw_init_line_while_textify_suppresses_it() {
+        let config = CommandQueueConfig {
+            acceptance_max_runtime_secs:
+                crate::config::defaults::DEFAULT_ACCEPTANCE_MAX_RUNTIME_SECS,
+            stagger_delay_ms: 0,
+            max_retries: 0,
+            retry_delay_ms: 0,
+            retry_error_patterns: vec![],
+            retry_if_duration_under_secs: 0,
+            inactivity_timeout_secs: 0,
+            inactivity_kill_grace_secs: 10,
+            inactivity_timeout_max_retries: 0,
+            strict_process_cleanup: true,
+            max_runtime_secs: 0,
+        };
+        let mut runner = AiCommandRunner::new(config, Arc::new(Mutex::new(None)));
+        runner.set_stream_json_textify(true);
+        let command = r#"printf '%s\n' '{"type":"system","subtype":"init","session_id":"sess-123"}' 'plain text'"#;
+        let (mut handle, mut rx) = runner
+            .execute_streaming_with_retry(command, None, Some("test"), None)
+            .await
+            .unwrap();
+
+        let mut stdout = Vec::new();
+        while let Some(line) = rx.recv().await {
+            if let OutputLine::Stdout(s) = line {
+                stdout.push(s);
+            }
+        }
+        assert!(handle.wait().await.unwrap().success());
+        assert_eq!(handle.observed_session_id(), Some("sess-123".to_string()));
+        assert!(
+            stdout.iter().all(|l| !l.contains("session_id")),
+            "init line must stay suppressed: {stdout:?}"
+        );
+        assert!(
+            stdout.iter().any(|l| l.contains("plain text")),
+            "{stdout:?}"
         );
     }
 
