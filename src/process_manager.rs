@@ -211,6 +211,34 @@ impl ManagedChild {
     }
 }
 
+/// Per-transport-attempt capture of the agent session id.
+///
+/// Each spawned attempt calls [`SessionIdSlot::begin_attempt`], so a late line
+/// from an earlier child (whose generation is stale) is never adopted.
+#[derive(Debug, Default)]
+pub(crate) struct SessionIdSlot {
+    generation: u64,
+    id: Option<String>,
+}
+
+impl SessionIdSlot {
+    pub(crate) fn begin_attempt(&mut self) -> u64 {
+        self.generation += 1;
+        self.id = None;
+        self.generation
+    }
+
+    pub(crate) fn record(&mut self, generation: u64, id: String) {
+        if generation == self.generation && self.id.is_none() {
+            self.id = Some(id);
+        }
+    }
+
+    pub(crate) fn id(&self) -> Option<String> {
+        self.id.clone()
+    }
+}
+
 /// A handle for a streaming command execution that may involve retry attempts.
 ///
 /// Unlike [`ManagedChild`], this handle represents a long-running background task that
@@ -233,6 +261,8 @@ pub struct StreamingChildHandle {
     termination_rx: tokio::sync::oneshot::Receiver<CommandTermination>,
     /// Cached termination reason so the outcome can be read more than once.
     termination: Option<CommandTermination>,
+    /// Session id observed on the final transport attempt's raw stdout.
+    session_id_slot: Arc<std::sync::Mutex<SessionIdSlot>>,
 }
 
 #[allow(dead_code)] // kill() and id() are part of the public lifecycle API; not all callers use both
@@ -254,7 +284,25 @@ impl StreamingChildHandle {
             cleanup_report: None,
             termination_rx,
             termination: None,
+            session_id_slot: Arc::new(std::sync::Mutex::new(SessionIdSlot::default())),
         }
+    }
+
+    /// Shares the runner's per-attempt session id capture with this handle.
+    pub(crate) fn with_session_id_slot(
+        mut self,
+        slot: Arc<std::sync::Mutex<SessionIdSlot>>,
+    ) -> Self {
+        self.session_id_slot = slot;
+        self
+    }
+
+    /// Session id the final transport attempt printed, if any. Read after `wait()`.
+    pub fn observed_session_id(&self) -> Option<String> {
+        self.session_id_slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .id()
     }
 
     /// Builds a handle whose evidence is already published.
@@ -1490,6 +1538,45 @@ mod cleanup_driver_tests {
 mod tests {
     use super::*;
     use tokio::process::Command;
+
+    #[test]
+    fn session_id_capture_slot_later_attempt_replaces_earlier() {
+        let mut slot = SessionIdSlot::default();
+        let a = slot.begin_attempt();
+        slot.record(a, "a".into());
+        let b = slot.begin_attempt();
+        slot.record(b, "b".into());
+        assert_eq!(slot.id(), Some("b".into()));
+    }
+
+    #[test]
+    fn session_id_capture_slot_ignores_late_record_from_earlier_attempt() {
+        let mut slot = SessionIdSlot::default();
+        let a = slot.begin_attempt();
+        let b = slot.begin_attempt();
+        slot.record(a, "a".into());
+        assert_eq!(slot.id(), None);
+        slot.record(b, "b".into());
+        assert_eq!(slot.id(), Some("b".into()));
+    }
+
+    #[test]
+    fn session_id_capture_slot_new_attempt_without_id_clears() {
+        let mut slot = SessionIdSlot::default();
+        let a = slot.begin_attempt();
+        slot.record(a, "a".into());
+        slot.begin_attempt();
+        assert_eq!(slot.id(), None);
+    }
+
+    #[test]
+    fn session_id_capture_slot_keeps_first_id_in_attempt() {
+        let mut slot = SessionIdSlot::default();
+        let a = slot.begin_attempt();
+        slot.record(a, "first".into());
+        slot.record(a, "second".into());
+        assert_eq!(slot.id(), Some("first".into()));
+    }
 
     #[tokio::test]
     async fn terminate_with_timeout_exits_cleanly() {

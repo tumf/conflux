@@ -273,6 +273,25 @@ impl ApplyHistory {
         self.attempts.remove(change_id);
     }
 
+    /// Format only orchestration feedback entries for a resumed Apply prompt.
+    ///
+    /// Prior attempts' output tails are omitted: the resumed session already
+    /// holds that output. Returns an empty string when there is no feedback.
+    pub fn format_orchestration_feedback_context(&self, change_id: &str) -> String {
+        self.attempts
+            .get(change_id)
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| match entry {
+                ApplyHistoryEntry::OrchestrationFeedback(feedback) => {
+                    Some(feedback.format_context())
+                }
+                ApplyHistoryEntry::Attempt(_) => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    }
+
     /// Format history as context string for prompt injection.
     /// Returns an empty string if there are no previous attempts.
     pub fn format_context(&self, change_id: &str) -> String {
