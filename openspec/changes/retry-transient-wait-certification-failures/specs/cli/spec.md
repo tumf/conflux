@@ -14,7 +14,11 @@ observation of an absent target into `change_not_found`. A positive
 the stage that was in progress. Authentication failures, a remote that does not
 exist, contradictory or missing evidence, unsupported terminal modes, and owner
 replacement MUST keep their existing outcomes. Wait MUST still submit no
-command.
+command. Reachability failures are recognized from the C-locale wording of Git,
+curl, and ssh: every Git child the wait starts MUST run with `LC_ALL=C` so the
+classification does not depend on the operator's locale, and a transport
+failure whose message is not recognized MUST keep its existing `evidence_error`
+outcome.
 
 #### Scenario: Incoherent first observation is retried
 

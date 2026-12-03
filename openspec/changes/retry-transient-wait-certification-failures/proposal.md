@@ -1,14 +1,18 @@
 ---
 change_type: implementation
 priority: high
-dependencies: []
+dependencies:
+  - fix-wait-stream-char-boundary-trim
+  - propagate-merge-executor-run-context
 references:
   - openspec/specs/cli/spec.md
   - src/client/wait.rs
   - src/client/repo.rs
   - src/client/session.rs
   - src/web/completion_sink.rs
+  - src/bounded_git.rs
   - tests/client_cli_tests.rs
+  - tests/client_completion_sink.rs
 verifications:
   - id: wait-transient-unit
     requirement: Per-child Git budget expiry and connection-class ls-remote failures are inconclusive verdicts, and the wait loop neither counts nor finalizes them
@@ -38,8 +42,30 @@ verifications:
     owner: conflux-acceptance
     trigger: pull-request-validation
     automation: tests/client_cli_tests.rs
-    evidence: cargo test --test client_cli_tests wait_deadline_
-    rerun: cargo test --test client_cli_tests wait_deadline_
+    evidence: cargo test --test client_cli_tests -- wait_deadline_ wait_timeout_
+    rerun: cargo test --test client_cli_tests -- wait_deadline_ wait_timeout_
+    prerequisites: []
+    execution_class: repository-local
+    completion_role: change-blocking
+  - id: completion-sink-unit
+    requirement: The completion sink's existing unit tests pass with the inconclusive verdict handled as not-yet-completed
+    phase: pre-integration
+    owner: conflux-acceptance
+    trigger: pull-request-validation
+    automation: src/web/completion_sink.rs
+    evidence: cargo test --lib web::completion_sink
+    rerun: cargo test --lib web::completion_sink
+    prerequisites: []
+    execution_class: repository-local
+    completion_role: change-blocking
+  - id: completion-sink-cli
+    requirement: The completion sink's existing integration tests pass unchanged
+    phase: pre-integration
+    owner: conflux-acceptance
+    trigger: pull-request-validation
+    automation: tests/client_completion_sink.rs
+    evidence: cargo test --test client_completion_sink
+    rerun: cargo test --test client_completion_sink
     prerequisites: []
     execution_class: repository-local
     completion_role: change-blocking
@@ -120,10 +146,20 @@ Inconclusive { stage: CertificationStage, detail: String },
   `temporary failure in name resolution`, `connection refused`,
   `connection timed out`, `operation timed out`, `connection reset`,
   `network is unreachable`, `no route to host`, `failed to connect to`,
-  `unable to connect to`. It carries the comment
-  `// shortcut: English git/curl/ssh messages only; a localized message stays Broken, upgrade by forcing LC_ALL=C on the child if that matters.`
-  Authentication failures, a missing remote (`does not appear to be a git
-  repository`), and a spawn error stay `Broken`.
+  `unable to connect to`. Authentication failures, a missing remote (`does not
+  appear to be a git repository`), and a spawn error stay `Broken`.
+- **Fixed message language.** Git translates its own messages and `strerror`
+  text (for example `errno=Connection refused` on a `git://` failure) under the
+  operator's locale, so the same outage could be classified differently per
+  locale. `bounded_git::run_git` therefore sets `LC_ALL=C` on every child it
+  starts, next to the `GIT_TERMINAL_PROMPT=0` that
+  `propagate-merge-executor-run-context` adds there. All callers of
+  `run_git` (`src/client/repo.rs`, `src/execution/state.rs`, the completion
+  sink through the client oracle, and the upstream port after that change)
+  parse plumbing or porcelain output, which the locale does not change; only
+  the language of diagnostic text changes. curl and ssh messages are not
+  translated in any case. The remaining limit is recorded in the code as
+  `// shortcut: matches C-locale git, curl and ssh wording; a transport whose message is not in the list stays Broken, extend the list when one is reported.`
 
 ### Wait loop (`src/client/wait.rs`)
 
@@ -165,6 +201,19 @@ at debug and retry within its existing `VERIFY_ATTEMPTS` bound.
 - `repo::expired`: `verify` (remote branches) and `verify_base`.
 - `remote_matches_local`: `verify` (`base_published`, `branch_pushed`).
 - `wait::observe_coherent`: `wait::run` (initial and in-loop observation).
+- `bounded_git::run_git` (environment only): `src/client/repo.rs`,
+  `src/execution/state.rs`, and, after `propagate-merge-executor-run-context`,
+  `GitUpstreamOps::run` in `src/upstream/git_ops.rs`.
+
+### Dependencies
+
+- `fix-wait-stream-char-boundary-trim`: both changes append an ADDED
+  requirement to the end of `openspec/specs/cli/spec.md`; archiving them in
+  order avoids a conflict in the canonical spec. No source dependency.
+- `propagate-merge-executor-run-context`: both changes edit the command setup
+  of `bounded_git::run_git` (that change adds `GIT_TERMINAL_PROMPT=0`, this one
+  adds `LC_ALL=C` next to it). Sequencing keeps the two edits from conflicting;
+  this change builds on that function as it exists after that change.
 
 Rejected alternatives: treating every non-2 `ls-remote` failure as transient
 would let a permanently wrong remote hold an unbounded wait forever; counting
@@ -175,20 +224,22 @@ inconclusive rounds against the settled-claim allowance is exactly finding #5.3.
 1. A first observation that is incoherent once and coherent on the next read
    leads to the normal classification (for an archived `merged` change:
    `completed`, exit 0) instead of `observation_conflict`.
-2. A `base_published` wait whose first `ls-remote` is refused
-   (`git://127.0.0.1:<closed port>`) keeps observing and returns `completed`
-   once the remote is reachable and matches, instead of `evidence_error`.
-3. An unbounded wait on a settled `merged` row whose `ls-remote` child hits the
+2. A `base_published` wait whose first `ls-remote` fails with a
+   connection-refused message keeps observing and returns `completed` once the
+   remote is reachable and matches, instead of `evidence_error`. The test
+   produces the refusal with a scripted local upload-pack, not a TCP port.
+3. Every child started by `bounded_git::run_git` has `LC_ALL=C`.
+4. An unbounded wait on a settled `merged` row whose `ls-remote` child hits the
    per-child budget twice is still waiting after the second expiry and returns
    `completed` once the remote is reachable, instead of
    `change_requires_action`.
-4. A positive `--timeout` still ends with `timeout` (with one of the existing
+5. A positive `--timeout` still ends with `timeout` (with one of the existing
    stable `timeout_stage` values) when its deadline passes during retries; a
    per-child expiry still never produces `timeout`. The existing
    `wait_deadline_*` and `wait_timeout_*` CLI tests pass unchanged.
-5. Authentication failures, a missing remote, contradictory evidence,
+6. Authentication failures, a missing remote, contradictory evidence,
    unsupported modes, and owner replacement keep their current outcomes.
-6. `wait` still submits no command (`commands_submitted: 0`).
+7. `wait` still submits no command (`commands_submitted: 0`).
 
 ## Explicit Completion Conditions
 
@@ -201,19 +252,25 @@ inconclusive rounds against the settled-claim allowance is exactly finding #5.3.
   pass; the two CLI tests fail on the base commit (`observation_conflict`,
   `evidence_error`).
 - The rewritten heavy test passes with `--features heavy-tests` and fails on the
-  base commit (`change_requires_action` after the second expiry).
+  base commit (`change_requires_action` after the second expiry). It uses a
+  loopback TCP listener (no external network) to prove each stalled child is
+  reaped.
+- `cargo test --lib web::completion_sink` and
+  `cargo test --test client_completion_sink` pass.
 
 ## Scope / Preserved Contracts
 
 May touch: `src/client/repo.rs`, `src/client/wait.rs`,
-`src/web/completion_sink.rs`, `tests/client_cli_tests.rs` (new tests, one new
-`ApiSpy` hook, and the rewritten heavy test).
+`src/web/completion_sink.rs`, `src/bounded_git.rs` (child environment and one
+test), `tests/client_cli_tests.rs` (new tests, one new `ApiSpy` hook, and the
+rewritten heavy test).
 
 Preserved: every outcome token and exit status; the `timeout` detail shape;
 `UNCERTIFIED_CLAIM_ROUNDS` and its meaning for genuine `NotCompleted`;
 first-observation `change_not_found` for a target the repository cannot
 certify; observation-only behavior; `status`'s bounded rereads
-(`observe_bounded`) are untouched. `src/bounded_git.rs` is not modified here.
+(`observe_bounded`) are untouched. In `src/bounded_git.rs` only the child
+environment changes; deadline semantics are unchanged.
 
 The tracked `.pre-commit-config.yaml` scopes rustfmt/clippy by staged Rust
 paths, so the focused gates stay explicit.
@@ -228,4 +285,4 @@ ends with `timeout` at that deadline.
 ## Out of Scope
 
 Polling cost of `wait` (audit item 25), the `base_published` tip-equality race
-listed as unverified in the audit, and adding `LC_ALL=C` to Git children.
+listed as unverified in the audit.
