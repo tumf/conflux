@@ -2,7 +2,7 @@
 
 ### Requirement: Apply Context History
 
-The orchestrator MUST use one history-injection loop for every managed-worktree apply attempt. Each attempt summary and one-shot acceptance failure tail MUST retain their existing bounded injection semantics. The injected apply history MUST be at most 16 384 bytes: when the rendered history is larger, the oldest entries MUST be omitted first and the newest entry MUST always be kept, and a newest entry that alone exceeds the limit MUST be truncated on a UTF-8 boundary with the existing truncation marker. A history within the limit MUST be injected unchanged, in chronological order. This bound MUST apply to fresh and resumed apply prompts alike.
+The orchestrator MUST use one history-injection loop for every managed-worktree apply attempt. Each attempt summary and one-shot acceptance failure tail MUST retain their existing bounded injection semantics. The apply history component injected into a prompt MUST be at most 16 384 bytes: when the rendered history is larger, the oldest entries MUST be omitted first and the newest entry MUST always be kept, and a newest entry that alone exceeds the limit MUST be truncated on a UTF-8 boundary with the existing truncation marker. A history within the limit MUST be injected unchanged, in chronological order. This bound and the newest-first selection MUST apply to fresh prompts (attempt history and feedback) and to resumed prompts (feedback-only history) alike. The byte limit is a guarantee on the injected component, not on intermediate history rendering.
 
 #### Scenario: second apply includes history
 
@@ -26,3 +26,11 @@ The orchestrator MUST use one history-injection loop for every managed-worktree 
 - **WHEN** the next apply prompt is built
 - **THEN** the injected history ends with the truncation marker
 - **AND** the whole prompt is shorter than 131 072 bytes
+
+#### Scenario: resumed apply keeps the newest feedback within the byte bound
+
+- **GIVEN** a change has 60 recorded orchestration feedback entries whose rendered feedback history exceeds 16 384 bytes
+- **WHEN** a resumed apply prompt is built
+- **THEN** the injected history is at most 16 384 bytes
+- **AND** it contains the newest feedback entry
+- **AND** it omits the oldest feedback entry
