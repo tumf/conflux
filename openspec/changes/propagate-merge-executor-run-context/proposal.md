@@ -24,13 +24,13 @@ verifications:
     execution_class: repository-local
     completion_role: change-blocking
   - id: base-lane-push-regression
-    requirement: A post-archive merge dispatched through spawn_merge_task under --push pushes the change branch and leaves base untouched
+    requirement: A post-archive merge dispatched through spawn_merge_task pushes the change branch under --push and publishes base to the remote under -u
     phase: pre-integration
     owner: conflux-acceptance
     trigger: pull-request-validation
     automation: src/parallel/tests/executor.rs
-    evidence: cargo test --lib --features heavy-tests push_post_archive_through_spawn_merge_task
-    rerun: cargo test --lib --features heavy-tests push_post_archive_through_spawn_merge_task
+    evidence: cargo test --lib --features heavy-tests through_spawn_merge_task
+    rerun: cargo test --lib --features heavy-tests through_spawn_merge_task
     prerequisites: []
     execution_class: repository-local
     completion_role: change-blocking
@@ -123,7 +123,11 @@ children. The rest of finding #12 is not part of this change.
    regression test under `src/parallel/tests/` can drive it.
 3. **Bounded network Git for upstream.** In `src/upstream/git_ops.rs`:
    - add `const UPSTREAM_NETWORK_GIT_BUDGET: Duration = Duration::from_secs(600);`
-     and a `network_budget: Duration` field on `GitUpstreamOps`, set to the
+     (a per-child bound, not a bound on how long the merge lock is held: one
+     publication runs several network children in sequence — checkpoint fetch,
+     pre-push fetch, push, `ls-remote` — for up to `MAX_FINALIZE_ATTEMPTS` (5)
+     cycles in `UpstreamCoordinator::run_publication_cycle`), and a
+     `network_budget: Duration` field on `GitUpstreamOps`, set to the
      constant in `new`, with a `#[cfg(test)] fn with_network_budget(self,
      Duration) -> Self` override;
    - `GitUpstreamOps::run` replaces its `tokio::process::Command::output()` call
@@ -135,6 +139,18 @@ children. The rest of finding #12 is not part of this change.
      `Err(UpstreamPortError::new(operation, format!("timed out after {budget:?};
      the git child was terminated and reaped")))`; a spawn/pipe error keeps
      today's `UpstreamPortError::new(operation, e.to_string())`.
+   - On expiry `bounded_git::run_git` kills and reaps only the direct `git`
+     child (`src/bounded_git.rs:149-153`); a transport helper it spawned
+     (`ssh`, `git-remote-https`) may outlive it, and a push may still land on
+     the remote. The outcome of a timed-out push is therefore unknown, and this
+     change does not treat it as "not published". It relies on the existing
+     publication cycle, which re-observes the remote before acting: every
+     attempt starts with `fetch` and returns `AlreadyConfirmed` without pushing
+     when the local head is already reachable from the remote
+     (`src/upstream/coordinator.rs:876-897`), and a push is confirmed only by a
+     later `ls-remote` (`:998-1009`). The port error ends the current
+     publication attempt and releases the merge lock; the next attempt
+     re-collates the remote ref before any re-push.
    - In `src/bounded_git.rs`, `run_git` sets `GIT_TERMINAL_PROMPT=0` on every
      child, and the module comment stops claiming that every caller is
      read-only (upstream `push` now uses it). Existing callers
@@ -175,12 +191,21 @@ copied `shared_orchestrator_state`), which is the root cause.
    `PushToRemote { remote: "origin" }` (local bare remote) ends with the remote
    `refs/heads/<change>` equal to the workspace head, base `HEAD` unchanged,
    `PushCompleted` emitted, and no `MergeCompleted`.
-4. An upstream `fetch` against a remote whose upload-pack sleeps longer than the
+4. An archived change dispatched through `spawn_merge_task` from a parent with
+   upstream integration installed (local bare `origin` holding `main`, verify
+   command `true`) ends with the change merged into local `main`, the remote
+   `refs/heads/main` equal to the local base `HEAD`, and `PushCompleted`
+   emitted for that change (base commit: base is merged but the remote is not
+   updated and no `PushCompleted` is emitted).
+5. An upstream `fetch` against a remote whose upload-pack sleeps longer than the
    (test-overridden) network budget returns an `UpstreamPortError` naming the
    expiry instead of waiting for the remote, and the child is reaped.
-5. Network Git children started by `GitUpstreamOps` run with
+6. Network Git children started by `GitUpstreamOps` run with
    `GIT_TERMINAL_PROMPT=0` in their environment.
-6. Local upstream Git operations (`rev-parse`, `log`, `ls-tree`, `merge`,
+7. When a push times out after it already landed on the remote, the next
+   publication of that change returns `AlreadyConfirmed` without a second push
+   (preserved behavior, now covered by a test).
+8. Local upstream Git operations (`rev-parse`, `log`, `ls-tree`, `merge`,
    `status`, …) keep their current unbounded behavior and argv.
 
 ## Explicit Completion Conditions
@@ -188,8 +213,9 @@ copied `shared_orchestrator_state`), which is the root cause.
 - `base_lane_executor` exists and both spawn sites use it; the grep in
   criterion 2 holds.
 - The three declared gates run with a nonzero number of tests and pass. The
-  `base-lane-push-regression` test fails on the base commit (base is merged and
-  the remote has no branch) and passes after the change.
+  two `base-lane-push-regression` tests fail on the base commit (push mode:
+  base is merged and the remote has no branch; upstream mode: the remote is not
+  updated) and pass after the change.
 - `GitUpstreamOps::run` routes through `bounded_git::run_git`; the
   `upstream_network_git_` tests fail on the base commit (the fetch waits for the
   remote and succeeds; the environment lacks `GIT_TERMINAL_PROMPT=0`).
@@ -197,7 +223,8 @@ copied `shared_orchestrator_state`), which is the root cause.
 ## Scope / Preserved Contracts
 
 May touch: `src/parallel/queue_state.rs`, `src/upstream/git_ops.rs`,
-`src/bounded_git.rs`, `src/parallel/tests/executor.rs`.
+`src/bounded_git.rs`, `src/parallel/tests/executor.rs`,
+`src/upstream/coordinator/tests.rs` (test double variant and one test only).
 
 Preserved:
 
@@ -222,9 +249,15 @@ focused gates above stay explicit and no repository-wide checkbox is added.
 
 ## Failure Behavior
 
-- Network Git child exceeding 600 s: terminated and reaped, the port returns
-  `UpstreamPortError`, and the coordinator's existing failure path runs
-  (`PushFailed` / deferred checkpoint), releasing the merge lock.
+- Network Git child exceeding 600 s: the direct `git` child is terminated and
+  reaped, the port returns `UpstreamPortError`, and the coordinator's existing
+  failure path runs (`PushFailed` / deferred checkpoint), releasing the merge
+  lock. Helper processes of that child are not guaranteed to be reaped (see the
+  out-of-scope list), and a timed-out push's remote outcome is unknown until the
+  next attempt re-observes the remote.
+- The merge lock is held for the whole publication, so its worst case is the
+  sum of the sequential network children of up to five publication cycles, not
+  600 s.
 - Credential prompt: with `GIT_TERMINAL_PROMPT=0` git fails immediately instead
   of reading `/dev/tty`.
 
@@ -235,4 +268,6 @@ focused gates above stay explicit and no repository-wide checkbox is added.
   which does not run under the merge lock) stay unbounded.
 - SSH-level prompts (host-key or passphrase); the 600 s budget bounds them, but
   `BatchMode` is not configured here.
+- Killing transport helper descendants of a timed-out `git` (process-group
+  kill in `bounded_git`), and a total time bound for one publication.
 - Changing which executor fields exist or how the parent is configured.
