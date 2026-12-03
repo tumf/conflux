@@ -13,7 +13,8 @@ const MINIMAL_CONFIG: &str = r#"{
   "apply_command": "echo apply",
   "archive_command": "echo archive",
   "analyze_command": "echo analyze",
-  "acceptance_command": ""
+  "acceptance_command": "",
+  "resolve_command": "echo resolve"
 }
 "#;
 
@@ -1189,6 +1190,7 @@ fn setup_observable_project(dir: &Path) -> (std::path::PathBuf, std::path::PathB
             "archive_command": "echo archive",
             "analyze_command": "echo analyze",
             "acceptance_command": "",
+            "resolve_command": "echo resolve",
             "use_llm_analysis": false,
             "lifecycle_integration": { "command": [adapter.display().to_string()] },
         })

@@ -2057,36 +2057,19 @@ mod openspec_list_show_tests {
     use chrono::Local;
     use std::collections::HashMap;
     use std::env;
-    use std::sync::MutexGuard;
     use tempfile::TempDir;
 
     struct CwdTestGuard {
-        _lock: MutexGuard<'static, ()>,
-        original_cwd: PathBuf,
+        _lock: crate::test_support::CwdGuard,
     }
 
     impl CwdTestGuard {
         fn enter(path: &Path) -> Self {
-            let lock = cwd_lock()
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let original_cwd = env::current_dir().unwrap();
+            // The shared guard restores the original cwd when dropped.
+            let lock = crate::test_support::cwd_lock().lock().unwrap();
             env::set_current_dir(path).unwrap();
-            Self {
-                _lock: lock,
-                original_cwd,
-            }
+            Self { _lock: lock }
         }
-    }
-
-    impl Drop for CwdTestGuard {
-        fn drop(&mut self) {
-            env::set_current_dir(&self.original_cwd).unwrap();
-        }
-    }
-
-    fn cwd_lock() -> &'static std::sync::Mutex<()> {
-        crate::test_support::cwd_lock()
     }
 
     fn create_change(dir: &Path, proposal_title: &str, tasks: &str) {

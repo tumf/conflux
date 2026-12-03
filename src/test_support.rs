@@ -1,15 +1,53 @@
 //! Test-only helpers shared across modules.
 
-use std::sync::{Mutex, OnceLock};
+use std::path::PathBuf;
+use std::sync::{LockResult, Mutex, MutexGuard, OnceLock};
 
-/// Global mutex to serialize tests that mutate process-global state.
+/// Global lock to serialize tests that mutate process-global state.
 ///
 /// In particular, many tests change the current working directory via
 /// `std::env::set_current_dir`, which is process-global and will race when
 /// Rust tests run in parallel.
-pub fn cwd_lock() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
+///
+/// One failing holder must not take unrelated tests down with it, so the lock
+/// ignores poisoning and its guard puts back the working directory it found,
+/// also while a panicking test unwinds. Without that, a test that panics after
+/// entering a `TempDir` leaves the whole process in a deleted directory.
+pub fn cwd_lock() -> &'static CwdLock {
+    static LOCK: CwdLock = CwdLock(Mutex::new(()));
+    &LOCK
+}
+
+pub struct CwdLock(Mutex<()>);
+
+impl CwdLock {
+    /// Never returns `Err`; the `LockResult` keeps `Mutex`-style call sites unchanged.
+    pub fn lock(&'static self) -> LockResult<CwdGuard> {
+        let guard = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // A cwd an unguarded test deleted is replaced by the package root.
+        let original =
+            std::env::current_dir().unwrap_or_else(|_| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+        Ok(CwdGuard {
+            original,
+            _guard: guard,
+        })
+    }
+}
+
+/// Restores the working directory before releasing [`cwd_lock`].
+pub struct CwdGuard {
+    original: PathBuf,
+    _guard: MutexGuard<'static, ()>,
+}
+
+impl Drop for CwdGuard {
+    fn drop(&mut self) {
+        // A panic here during unwinding would abort the whole test binary.
+        let _ = std::env::set_current_dir(&self.original);
+    }
 }
 
 /// Global mutex to serialize tests that install a capturing tracing subscriber.

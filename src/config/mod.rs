@@ -140,7 +140,8 @@ mod tests {
         ENV_TEST_MUTEX
             .get_or_init(|| Mutex::new(()))
             .lock()
-            .unwrap()
+            // One failing test must not fail every later env test with PoisonError.
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn set_env_var<K: AsRef<std::ffi::OsStr>, V: AsRef<std::ffi::OsStr>>(key: K, value: V) {
@@ -2487,7 +2488,9 @@ mod tests {
             r#"{
                 "apply_command": "global-agent apply {change_id}",
                 "archive_command": "global-agent archive {change_id}",
-                "analyze_command": "global-agent analyze '{prompt}'"
+                "analyze_command": "global-agent analyze '{prompt}'",
+                "acceptance_command": "global-agent acceptance",
+                "resolve_command": "global-agent resolve"
             }"#,
         )
         .unwrap();
@@ -2560,6 +2563,10 @@ mod tests {
             xdg_config_dir.join("config.jsonc"),
             r#"{
                 "apply_command": "test apply",
+                "archive_command": "test archive",
+                "analyze_command": "test analyze",
+                "acceptance_command": "test acceptance",
+                "resolve_command": "test resolve",
                 "hooks": {
                     "on_start": "echo global start",
                     "pre_apply": "echo global pre_apply"

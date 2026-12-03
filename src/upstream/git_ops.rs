@@ -803,6 +803,9 @@ mod native_git_status_optional_locks {
         let root = dir.path();
         git(root, &["init", "-q", "-b", "main"]);
         git(root, &["config", "commit.gpgsign", "false"]);
+        // The adapter's own commits must not depend on a global git identity.
+        git(root, &["config", "user.email", "cflx@example.com"]);
+        git(root, &["config", "user.name", "cflx"]);
         fs::write(root.join("README.md"), "base\n").unwrap();
         git(root, &["add", "-A"]);
         git(root, &["commit", "-q", "-m", "root"]);

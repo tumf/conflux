@@ -1476,6 +1476,8 @@ mod tests {
             .output()
             .await
             .unwrap();
+        git(repo_path, &["config", "user.email", "test@example.com"]).await;
+        git(repo_path, &["config", "user.name", "Test User"]).await;
 
         // Create initial commit
         std::fs::write(repo_path.join("test.txt"), "test").unwrap();
