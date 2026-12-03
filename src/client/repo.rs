@@ -54,11 +54,21 @@ pub enum Verdict {
     ///
     /// Only a [`GitDeadline::Operation`] caller can see this. A per-child expiry
     /// is one attempt giving up, not the operation, so it comes back as
-    /// [`Verdict::NotCompleted`] and the caller keeps observing.
+    /// [`Verdict::Inconclusive`] and the caller keeps observing.
     ///
     /// `stage` names which half of the proof was in flight, so a caller can
     /// report where its deadline landed without parsing a message.
     DeadlineExpired { stage: CertificationStage },
+    /// This attempt established nothing either way and should be retried:
+    /// a per-child Git budget expired, or the remote could not be reached.
+    ///
+    /// Not `NotCompleted`: that is evidence the work is not there yet, and a
+    /// settled success row only gets a bounded allowance of it. A slow or
+    /// unreachable lookup is no evidence at all, so it must not use that up.
+    Inconclusive {
+        stage: CertificationStage,
+        detail: String,
+    },
 }
 
 /// Verify one change against the owner's declared terminal mode.
@@ -103,6 +113,10 @@ pub async fn verify(
                             ),
                         },
                         Err(RemoteError::Broken(detail)) => Verdict::Broken { detail },
+                        Err(RemoteError::Unreachable(detail)) => Verdict::Inconclusive {
+                            stage: CertificationStage::Remote,
+                            detail,
+                        },
                         Err(RemoteError::DeadlineExpired) => expired(
                             deadline,
                             CertificationStage::Remote,
@@ -142,6 +156,10 @@ pub async fn verify(
                             ),
                         },
                         Err(RemoteError::Broken(detail)) => Verdict::Broken { detail },
+                        Err(RemoteError::Unreachable(detail)) => Verdict::Inconclusive {
+                            stage: CertificationStage::Remote,
+                            detail,
+                        },
                         Err(RemoteError::DeadlineExpired) => expired(
                             deadline,
                             CertificationStage::Remote,
@@ -167,7 +185,8 @@ fn expired(deadline: GitDeadline, stage: CertificationStage, what: &str) -> Verd
     if deadline.is_operation_deadline() {
         Verdict::DeadlineExpired { stage }
     } else {
-        Verdict::NotCompleted {
+        Verdict::Inconclusive {
+            stage,
             detail: format!(
                 "{what} did not finish within its subprocess budget; the child was terminated and \
                  the check will be retried"
@@ -214,6 +233,8 @@ async fn verify_base(
 enum RemoteError {
     /// The comparison could not be made at all.
     Broken(String),
+    /// The remote could not be reached this time; worth retrying.
+    Unreachable(String),
     /// The caller's deadline passed; the `ls-remote` child was killed and reaped.
     DeadlineExpired,
 }
@@ -264,10 +285,13 @@ async fn remote_matches_local(
         if output.status.code() == Some(2) {
             return Ok(None);
         }
-        return Err(RemoteError::Broken(format!(
-            "git ls-remote {remote} {branch} failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = format!("git ls-remote {remote} {branch} failed: {}", stderr.trim());
+        return Err(if is_transient_remote_failure(&stderr) {
+            RemoteError::Unreachable(detail)
+        } else {
+            RemoteError::Broken(detail)
+        });
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -278,6 +302,27 @@ async fn remote_matches_local(
         Some(remote_oid) if remote_oid == local => Some(local),
         _ => None,
     })
+}
+
+/// Whether an `ls-remote` failure says the remote could not be reached, as
+/// opposed to refusing us (authentication) or not existing at all.
+// shortcut: matches C-locale git, curl and ssh wording; a transport whose message is not in the list stays Broken, extend the list when one is reported.
+pub(crate) fn is_transient_remote_failure(stderr: &str) -> bool {
+    const MARKERS: &[&str] = &[
+        "could not resolve host",
+        "could not resolve hostname",
+        "temporary failure in name resolution",
+        "connection refused",
+        "connection timed out",
+        "operation timed out",
+        "connection reset",
+        "network is unreachable",
+        "no route to host",
+        "failed to connect to",
+        "unable to connect to",
+    ];
+    let stderr = stderr.to_lowercase();
+    MARKERS.iter().any(|marker| stderr.contains(marker))
 }
 
 /// Extract the OID from one `git ls-remote` line naming exactly `branch`.
@@ -453,7 +498,7 @@ mod tests {
             CertificationStage::Remote,
             "git ls-remote origin",
         );
-        let Verdict::NotCompleted { detail } = verdict else {
+        let Verdict::Inconclusive { detail, .. } = verdict else {
             panic!("a per-child expiry must keep the caller observing: {verdict:?}");
         };
         assert!(detail.contains("terminated"), "{detail}");
@@ -470,5 +515,52 @@ mod tests {
             ),
             Verdict::DeadlineExpired { .. }
         ));
+    }
+
+    #[test]
+    fn wait_transient_remote_failure_markers() {
+        for transient in [
+            "fatal: unable to access 'https://h/': Could not resolve host: h",
+            "ssh: connect to host h port 22: Connection refused",
+            "fatal: unable to connect to 127.0.0.1:\n127.0.0.1[0: 127.0.0.1]: errno=Connection refused",
+        ] {
+            assert!(is_transient_remote_failure(transient), "{transient}");
+        }
+        for permanent in [
+            "fatal: Authentication failed for 'https://h/'",
+            "fatal: 'nope' does not appear to be a git repository",
+            "",
+        ] {
+            assert!(!is_transient_remote_failure(permanent), "{permanent}");
+        }
+    }
+
+    #[test]
+    fn wait_transient_per_child_expiry_is_inconclusive() {
+        let verdict = expired(
+            GitDeadline::PerChild(Duration::from_secs(30)),
+            CertificationStage::Remote,
+            "x",
+        );
+        assert!(
+            matches!(
+                verdict,
+                Verdict::Inconclusive {
+                    stage: CertificationStage::Remote,
+                    ..
+                }
+            ),
+            "{verdict:?}"
+        );
+        assert_eq!(
+            expired(
+                GitDeadline::Operation(Instant::now() + Duration::from_secs(30)),
+                CertificationStage::Remote,
+                "x"
+            ),
+            Verdict::DeadlineExpired {
+                stage: CertificationStage::Remote
+            }
+        );
     }
 }
