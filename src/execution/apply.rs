@@ -5873,24 +5873,30 @@ mod tests {
                  \x20 sleep 1\n\
                  \x20 rm -f {lock}\n\
                  \x20 echo released > {marker}\n\
+                 \x20 git -C {workspace} add {marker}\n\
                  \x20 exit 0\n\
                  }}\n\
                  trap release TERM\n\
                  : > {lock}\n\
                  while :; do sleep 60; done\n",
                 lock = index_lock.display(),
-                marker = released_marker.display()
+                marker = released_marker.display(),
+                workspace = workspace.display()
             ),
         );
         let apply_script = write_script(
             temp_dir.path(),
             "apply.sh",
             &format!(
+                // The stage gate leaves file selection to the agent, so this one
+                // stages its work before the lock-holding descendant starts.
                 "#!/bin/sh\n\
                  printf '## Implementation Tasks\\n- [x] one\\n' > {tasks}\n\
+                 git -C {workspace} add -A\n\
                  sh {holder} >/dev/null 2>&1 </dev/null &\n\
                  sleep 120\n",
                 tasks = change_dir.join("tasks.md").display(),
+                workspace = workspace.display(),
                 holder = holder.display()
             ),
         );

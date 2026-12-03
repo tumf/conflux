@@ -1967,8 +1967,10 @@ async fn wait_certifies_evidence_from_the_selected_project_and_is_absent_from_mc
     assert_eq!(parsed["instance_id"], owner_b.instance_id());
 
     // The mirror image, from the same working directory and with the same
-    // change ID: project A has no archive entry, so it cannot be completed and
-    // must time out rather than borrow project B's proof.
+    // change ID: project A has no archive entry, so it cannot be completed. Its
+    // owner does not track 'alpha' either, so the wait is refused at once
+    // rather than borrowing project B's proof.
+    // Spec: cli "Initial client wait target validation".
     let cwd = a_path.clone();
     let unproven = tokio::task::spawn_blocking(move || {
         Command::new(env!("CARGO_BIN_EXE_cflx"))
@@ -1992,10 +1994,13 @@ async fn wait_certifies_evidence_from_the_selected_project_and_is_absent_from_mc
         serde_json::from_str(String::from_utf8_lossy(&unproven.stdout).trim())
             .expect("one envelope on stdout");
     assert_eq!(
-        parsed["outcome"], "timeout",
+        parsed["outcome"], "change_not_found",
         "an unarchived change is never completion: {parsed}"
     );
+    assert_eq!(unproven.status.code(), Some(9), "{parsed}");
+    assert_eq!(parsed["change_id"], "alpha");
     assert_eq!(parsed["instance_id"], owner_a.instance_id());
+    assert_eq!(parsed["detail"]["commands_submitted"], 0, "{parsed}");
 
     owner_a.stop().await;
     owner_b.stop().await;

@@ -110,6 +110,19 @@ async fn commit_workspace_change(
         .or_fail("unexpected error");
 }
 
+/// Write what Archive leaves on a change branch: final-merge admission requires a
+/// dated archive proposal and complete task evidence on the branch tip.
+fn write_archived_change(workspace_path: &Path, change_id: &str) {
+    let archive_dir = workspace_path
+        .join("openspec/changes/archive")
+        .join(format!("2026-01-01-{change_id}"));
+    std::fs::create_dir_all(&archive_dir).or_fail("create archive entry");
+    std::fs::write(archive_dir.join("proposal.md"), format!("# {change_id}\n"))
+        .or_fail("write archived proposal");
+    std::fs::write(archive_dir.join("tasks.md"), "## Tasks\n- [x] done\n")
+        .or_fail("write archived tasks");
+}
+
 fn write_change_proposal(repo_root: &Path, change_id: &str, dependencies: &[&str]) {
     let change_dir = repo_root.join("openspec/changes").join(change_id);
     std::fs::create_dir_all(&change_dir).or_fail("create change proposal directory");
@@ -877,19 +890,28 @@ async fn test_resolve_merge_aborts_when_base_dirty() {
     assert!(!String::from_utf8_lossy(&merge_log.stdout).contains("Merge change: change-a"));
 }
 
+// Spec: parallel-merge "Target merge shortcuts obey full verification".
 #[cfg(feature = "heavy-tests")]
 #[tokio::test]
-async fn test_merge_conflictless_path_skips_resolve_started_event() {
+async fn test_merge_conflictless_merge_head_is_continued_by_resolve_agent() {
     use tokio::sync::mpsc;
 
     let temp_dir = tempfile::TempDir::new().or_fail("unexpected error");
     let repo_root = temp_dir.path();
-    let base_dir = repo_root.join("worktrees");
+    // Worktrees live outside the target: untracked content there is target dirt.
+    let worktree_dir = tempfile::TempDir::new().or_fail("create worktree base");
+    let base_dir = worktree_dir.path().to_path_buf();
 
     init_git_repo(repo_root).await;
 
+    // The agent, not Conflux, commits the final merge, and leaves proof it ran.
+    std::fs::write(
+        repo_root.join(".git/merge-resolver.sh"),
+        "#!/bin/sh\nset -e\ntouch .git/resolver-ran\ngit commit -m 'Merge change: change-a'\n",
+    )
+    .or_fail("write resolver script");
     let config = create_test_config_with(OrchestratorConfig {
-        resolve_command: Some("sh -c 'echo should-not-run-resolve'".to_string()),
+        resolve_command: Some("sh .git/merge-resolver.sh".to_string()),
         ..Default::default()
     });
     let mut manager =
@@ -1009,11 +1031,13 @@ async fn test_merge_conflictless_path_skips_resolve_started_event() {
         .await
         .or_fail("unexpected error");
 
-    let mut saw_resolve_started = false;
+    let mut resolve_started_command: Option<String> = None;
     let mut saw_resolve_completed = false;
     while let Ok(event) = event_rx.try_recv() {
         match event {
-            ParallelEvent::ResolveStarted { .. } => saw_resolve_started = true,
+            ParallelEvent::ResolveStarted { change_id, command } if change_id == "change-a" => {
+                resolve_started_command = Some(command);
+            }
             ParallelEvent::ResolveCompleted { change_id, .. } if change_id == "change-a" => {
                 saw_resolve_completed = true
             }
@@ -1021,8 +1045,30 @@ async fn test_merge_conflictless_path_skips_resolve_started_event() {
         }
     }
 
-    assert!(!saw_resolve_started);
+    // A conflict-free MERGE_HEAD is not committed blindly: it reaches the
+    // resolve agent like every other phase, and completion is reverified.
+    let command = resolve_started_command
+        .or_fail("a conflict-free MERGE_HEAD must still be handed to the resolve agent");
+    assert!(command.contains("merge-resolver.sh"), "{command}");
+    assert!(
+        repo_root.join(".git/resolver-ran").exists(),
+        "the resolve agent, not Conflux, must have continued the merge"
+    );
     assert!(saw_resolve_completed);
+    assert!(
+        !repo_root.join(".git/MERGE_HEAD").exists(),
+        "the final merge must be committed"
+    );
+    let subjects = Command::new("git")
+        .args(["log", "--merges", "--format=%s"])
+        .current_dir(repo_root)
+        .output()
+        .await
+        .or_fail("read merge log");
+    assert_eq!(
+        String::from_utf8_lossy(&subjects.stdout).trim(),
+        "Merge change: change-a"
+    );
 }
 
 #[cfg(feature = "heavy-tests")]
@@ -1032,12 +1078,14 @@ async fn test_merge_conflict_path_emits_resolve_started_event() {
 
     let temp_dir = tempfile::TempDir::new().or_fail("unexpected error");
     let repo_root = temp_dir.path();
-    let base_dir = repo_root.join("worktrees");
+    // Worktrees live outside the target: untracked content there is target dirt.
+    let worktree_dir = tempfile::TempDir::new().or_fail("create worktree base");
+    let base_dir = worktree_dir.path().to_path_buf();
 
     init_git_repo(repo_root).await;
 
     let config = create_test_config_with(OrchestratorConfig {
-        resolve_command: Some("sh merge-resolver.sh".to_string()),
+        resolve_command: Some("sh .git/merge-resolver.sh".to_string()),
         ..Default::default()
     });
     let mut manager =
@@ -1063,6 +1111,7 @@ async fn test_merge_conflict_path_emits_resolve_started_event() {
         .await
         .or_fail("unexpected error");
     std::fs::write(workspace_a.path.join("conflict.txt"), "worktree").or_fail("unexpected error");
+    write_archived_change(&workspace_a.path, "change-a");
     Command::new("git")
         .args(["add", "-A"])
         .current_dir(&workspace_a.path)
@@ -1076,7 +1125,7 @@ async fn test_merge_conflict_path_emits_resolve_started_event() {
         .await
         .or_fail("unexpected error");
 
-    let resolver_script = repo_root.join("merge-resolver.sh");
+    let resolver_script = repo_root.join(".git/merge-resolver.sh");
     let script_contents = format!(
         "#!/bin/sh\nset -e\nROOT=\"$(pwd)\"\n\
             cd \"{}\"\n\
@@ -1219,7 +1268,9 @@ async fn test_merge_conflict_path_emits_resolve_started_event() {
 async fn test_merge_retries_when_merge_commit_missing() {
     let temp_dir = tempfile::TempDir::new().or_fail("unexpected error");
     let repo_root = temp_dir.path();
-    let base_dir = repo_root.join("worktrees");
+    // Worktrees live outside the target: untracked content there is target dirt.
+    let worktree_dir = tempfile::TempDir::new().or_fail("create worktree base");
+    let base_dir = worktree_dir.path().to_path_buf();
 
     Command::new("git")
         .args(["init", "-b", "main"])
@@ -1259,7 +1310,7 @@ async fn test_merge_retries_when_merge_commit_missing() {
         .or_fail("unexpected error");
 
     let config = create_test_config_with(OrchestratorConfig {
-        resolve_command: Some("sh merge-resolver.sh".to_string()),
+        resolve_command: Some("sh .git/merge-resolver.sh".to_string()),
         ..Default::default()
     });
     let mut manager =
@@ -1275,6 +1326,7 @@ async fn test_merge_retries_when_merge_commit_missing() {
         .or_fail("unexpected error");
 
     std::fs::write(workspace_a.path.join("change-a.txt"), "A").or_fail("unexpected error");
+    write_archived_change(&workspace_a.path, "change-a");
     Command::new("git")
         .args(["add", "-A"])
         .current_dir(&workspace_a.path)
@@ -1289,6 +1341,7 @@ async fn test_merge_retries_when_merge_commit_missing() {
         .or_fail("unexpected error");
 
     std::fs::write(workspace_b.path.join("change-b.txt"), "B").or_fail("unexpected error");
+    write_archived_change(&workspace_b.path, "change-b");
     Command::new("git")
         .args(["add", "-A"])
         .current_dir(&workspace_b.path)
@@ -1302,7 +1355,7 @@ async fn test_merge_retries_when_merge_commit_missing() {
         .await
         .or_fail("unexpected error");
 
-    let resolver_script = repo_root.join("merge-resolver.sh");
+    let resolver_script = repo_root.join(".git/merge-resolver.sh");
     let script_contents = format!(
         "#!/bin/sh\nset -e\nROOT=\"$(pwd)\"\n\
             if [ -f .git/merge-missing-marker ]; then\n\
@@ -1444,7 +1497,9 @@ async fn test_merge_retries_when_merge_commit_missing() {
 async fn test_merge_resolves_conflict_with_resolve_command() {
     let temp_dir = tempfile::TempDir::new().or_fail("unexpected error");
     let repo_root = temp_dir.path();
-    let base_dir = repo_root.join("worktrees");
+    // Worktrees live outside the target: untracked content there is target dirt.
+    let worktree_dir = tempfile::TempDir::new().or_fail("create worktree base");
+    let base_dir = worktree_dir.path().to_path_buf();
 
     Command::new("git")
         .args(["init", "-b", "main"])
@@ -1484,7 +1539,7 @@ async fn test_merge_resolves_conflict_with_resolve_command() {
         .or_fail("unexpected error");
 
     let config = create_test_config_with(OrchestratorConfig {
-        resolve_command: Some("sh merge-resolver.sh".to_string()),
+        resolve_command: Some("sh .git/merge-resolver.sh".to_string()),
         ..Default::default()
     });
     let mut manager =
@@ -1500,6 +1555,7 @@ async fn test_merge_resolves_conflict_with_resolve_command() {
         .or_fail("unexpected error");
 
     std::fs::write(workspace_a.path.join("conflict.txt"), "A").or_fail("unexpected error");
+    write_archived_change(&workspace_a.path, "change-a");
     Command::new("git")
         .args(["add", "-A"])
         .current_dir(&workspace_a.path)
@@ -1514,6 +1570,7 @@ async fn test_merge_resolves_conflict_with_resolve_command() {
         .or_fail("unexpected error");
 
     std::fs::write(workspace_b.path.join("conflict.txt"), "B").or_fail("unexpected error");
+    write_archived_change(&workspace_b.path, "change-b");
     Command::new("git")
         .args(["add", "-A"])
         .current_dir(&workspace_b.path)
@@ -1527,7 +1584,7 @@ async fn test_merge_resolves_conflict_with_resolve_command() {
         .await
         .or_fail("unexpected error");
 
-    let resolver_script = repo_root.join("merge-resolver.sh");
+    let resolver_script = repo_root.join(".git/merge-resolver.sh");
     let script_contents = format!(
         "#!/bin/sh\nset -e\nROOT=\"$(pwd)\"\n\
             cd \"{}\"\n\
@@ -1668,7 +1725,9 @@ async fn test_merge_resolves_conflict_with_resolve_command() {
 async fn test_merge_retries_after_pre_commit_changes() {
     let temp_dir = tempfile::TempDir::new().or_fail("unexpected error");
     let repo_root = temp_dir.path();
-    let base_dir = repo_root.join("worktrees");
+    // Worktrees live outside the target: untracked content there is target dirt.
+    let worktree_dir = tempfile::TempDir::new().or_fail("create worktree base");
+    let base_dir = worktree_dir.path().to_path_buf();
 
     Command::new("git")
         .args(["init", "-b", "main"])
@@ -1708,7 +1767,7 @@ async fn test_merge_retries_after_pre_commit_changes() {
         .or_fail("unexpected error");
 
     let config = create_test_config_with(OrchestratorConfig {
-        resolve_command: Some("sh merge-resolver.sh".to_string()),
+        resolve_command: Some("sh .git/merge-resolver.sh".to_string()),
         ..Default::default()
     });
     let mut manager =
@@ -1771,7 +1830,7 @@ async fn test_merge_retries_after_pre_commit_changes() {
         std::fs::set_permissions(&hook_path, perms).or_fail("unexpected error");
     }
 
-    let resolver_script = repo_root.join("merge-resolver.sh");
+    let resolver_script = repo_root.join(".git/merge-resolver.sh");
     let script_contents = format!(
         "#!/bin/sh\nset -e\nROOT=\"$(pwd)\"\n\
             cd \"{}\"\n\
@@ -13717,9 +13776,9 @@ async fn parallel_new_finding_id_receives_its_own_repair_apply_in_the_dispatch_c
 //
 // The unit-scoped routing decisions live in
 // `parallel::tests::acceptance_runtime_limit`. This drives
-// `dispatch_change_to_workspace` so the terminal outcome is observed on the
-// production path: what matters is not only that the invocation is classified
-// as a runtime-limit expiry, but that dispatch schedules nothing after it.
+// `dispatch_change_to_workspace` so the settled outcome is observed on the
+// production path: the reserved finalization window ends a verdictless review
+// before the absolute limit, and dispatch schedules nothing after it.
 
 /// Observations from one dispatch whose acceptance command never returns.
 struct RuntimeLimitDispatch {
@@ -13730,6 +13789,7 @@ struct RuntimeLimitDispatch {
     /// command itself rather than by an event.
     acceptance_processes: u32,
     acceptance_error_logs: Vec<String>,
+    blockers: Vec<crate::events::StalledBlocker>,
 }
 
 /// Dispatch one change whose acceptance command hangs forever, under an
@@ -13815,12 +13875,19 @@ async fn dispatch_runtime_limited_acceptance(change_id: &str) -> RuntimeLimitDis
             .parse()
             .unwrap_or(0),
         acceptance_error_logs: Vec::new(),
+        blockers: Vec::new(),
     };
 
     while let Ok(event) = rx.try_recv() {
         match event {
             ExecutionEvent::AcceptanceStarted { change_id: id, .. } if id == change_id => {
                 observed.acceptance_invocations += 1;
+            }
+            ExecutionEvent::ExecutionBlocked {
+                change_id: id,
+                blocker,
+            } if id == change_id => {
+                observed.blockers.push(blocker);
             }
             ExecutionEvent::ApplyStarted { change_id: id, .. } if id == change_id => {
                 observed.apply_invocations += 1;
@@ -13838,39 +13905,42 @@ async fn dispatch_runtime_limited_acceptance(change_id: &str) -> RuntimeLimitDis
     observed
 }
 
-/// Runtime expiry ends the run: no second Acceptance invocation, no Apply
-/// re-entry, and no archive.
+/// A verdictless review that reaches the reserved finalization window settles
+/// as a non-resumable stalled hold before the absolute limit: no second
+/// Acceptance invocation, no Apply re-entry, and no archive.
 ///
-/// This is the whole point of routing expiry as its own terminal outcome. If it
-/// were an ordinary Acceptance failure it would return to Apply and start
+/// If it were an ordinary Acceptance failure it would return to Apply and start
 /// another Acceptance cycle, and the per-invocation deadline would multiply by
 /// however many cycles the retry counters allow.
 ///
 /// One real apply plus a full one-second Acceptance deadline through a managed
 /// worktree puts this over one second, so it belongs to the heavy tier.
+// Spec: parallel-execution "Parallel execution acceptance loop" (reviewer exhausts its review deadline).
 #[cfg_attr(not(feature = "heavy-tests"), ignore)]
 #[tokio::test]
-async fn parallel_acceptance_runtime_limit_is_terminal_and_never_re_enters_apply() {
+async fn parallel_acceptance_review_deadline_is_a_stalled_hold_and_never_re_enters_apply() {
     let change_id = "parallel-acceptance-runtime-limit";
     let observed = dispatch_runtime_limited_acceptance(change_id).await;
 
-    let error = observed
-        .result
-        .error
-        .as_deref()
-        .or_fail("runtime expiry is a terminal error for the run, not a silent hold");
-    assert!(
-        error.contains("absolute runtime limit of 1s"),
-        "the terminal error names the effective limit that expired: {error}"
+    // The hold is not a terminal run error: the runtime-limit error is only a
+    // defect-containment fallback behind the review deadline.
+    assert_eq!(
+        observed.result.error, None,
+        "a review-deadline hold is not the runtime-limit fallback error"
     );
-    assert!(
-        error.contains("acceptance_max_runtime_secs"),
-        "the terminal error names the knob an operator changes: {error}"
-    );
-    assert!(
-        error.contains("not retried automatically"),
-        "the terminal error states that nothing is retried for the operator: {error}"
-    );
+    let [blocker] = observed.blockers.as_slice() else {
+        panic!(
+            "exactly one stalled hold is published: {:?}",
+            observed.blockers
+        );
+    };
+    assert_eq!(blocker.category, "acceptance_review_deadline_exhausted");
+    assert_eq!(blocker.phase, "acceptance");
+    assert!(!blocker.resumable, "the hold is non-resumable");
+    // Blocker kind `none`: not an external prerequisite the operator waits on.
+    assert_eq!(blocker.unblock_condition, None);
+    assert_eq!(blocker.prerequisite_owner, None);
+    assert!(blocker.worktree_preserved);
 
     assert_eq!(
         observed.acceptance_invocations, 1,
