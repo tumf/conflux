@@ -1,0 +1,168 @@
+---
+change_type: implementation
+priority: high
+dependencies: []
+references:
+  - openspec/specs/vcs-worktree-operations/spec.md
+  - src/vcs/git/mod.rs
+  - src/vcs/git/commands/basic.rs
+  - src/vcs/git/commands/worktree.rs
+  - src/parallel/workspace.rs
+verifications:
+  - id: worktree-discovery-protection
+    requirement: Worktree discovery matches a change only by its exact branch or a legacy ws-<id>-<hex7+> branch, and never deletes another change's worktree, unmerged commits, or uncommitted changes
+    phase: pre-integration
+    owner: conflux-acceptance
+    trigger: pull-request-validation
+    automation: src/vcs/git/mod.rs
+    evidence: cargo test --lib vcs::git::tests
+    rerun: cargo test --lib vcs::git::tests
+    prerequisites: []
+    execution_class: repository-local
+    completion_role: change-blocking
+---
+
+# Keep worktree discovery from deleting unrelated work
+
+**Change Type**: implementation
+
+## Problem / Context
+
+Audit finding #8 (re-read at `eab1558`). `GitWorkspaceManager::find_existing_workspace`
+(`src/vcs/git/mod.rs:981-1024`) is the "find" step called on resume
+(`src/parallel/workspace.rs:42`, `:63`), post-archive merge workspace discovery
+(`src/parallel/merge.rs:503`, `:1295`), and queue/base-lane reconciliation
+(`src/parallel/queue_state.rs:1877`, `:1889`, `:2044`, `:2307`, `:3191`). It
+gathers candidates with `find_all_worktrees_for_change` (`:531-610`), which maps
+each worktree's branch through `extract_change_id_from_worktree_name`
+(`:369-394`). Then it deletes things:
+
+- `extract_change_id_from_worktree_name` treats any branch starting with `ws-`
+  as the legacy `ws-<id>-<hex>` form and, when there is no hex suffix, still
+  strips `ws-` (the "Fallback" branch). With changes `ws-reconnect` and
+  `reconnect`, looking up `reconnect` returns both worktrees; change `ws-x` can
+  never find its own worktree (`ws-x` maps to `x`), so it never leaves
+  MergeWait.
+- `find_existing_workspace` keeps the newest candidate and calls
+  `cleanup_inconsistent_worktree` (`:654-690`) on every other candidate, and on
+  the newest too when `validate_worktree_consistency` (`:618-652`) rejects it —
+  which it always does for a candidate whose branch is not the expected one.
+  Cleanup runs `worktree_remove_with_options` → `git worktree remove --force`
+  (`src/vcs/git/commands/worktree.rs:562-573`) and `branch_delete` →
+  `git branch -D` (`src/vcs/git/commands/basic.rs:295-299`).
+- So another change's worktree, a legacy `ws-<id>-<hex>` worktree left by an
+  earlier version, their unmerged commits, and their uncommitted changes can be
+  deleted by a lookup. The unmerged-work guard `workspace_holds_work`
+  (`src/parallel/workspace.rs:127`) only looks at the one candidate that is
+  returned.
+
+## Proposed Solution
+
+All in `src/vcs/git/mod.rs`; existing Git helpers only.
+
+1. **Legacy parsing only for the legacy shape.**
+   `extract_change_id_from_worktree_name` returns the `<id>` of
+   `ws-<id>-<hex>` only when the part after the last `-` is at least 7 ASCII hex
+   digits (unchanged rule); the "Fallback: return everything after `ws-`" branch
+   is removed, so any other branch — including `ws-reconnect` and `ws-x` — maps
+   to itself. `oso-session-*` still maps to `None`.
+2. **Exact branch first.** Add
+   `fn branch_matches_change(branch: &str, sanitized_change_id: &str) -> bool`
+   returning `branch == sanitized_change_id ||
+   extract_change_id_from_worktree_name(branch).as_deref() == Some(sanitized_change_id)`,
+   and use it for the match in `find_all_worktrees_for_change` (both the
+   in-loop and last-entry blocks) and in `get_worktree_path_for_change`. A
+   change literally named like the legacy form (`ws-foo-abcdef1`) is then still
+   found by its own id.
+3. **Discovery never deletes a candidate whose branch is not the change's
+   branch.** In `find_existing_workspace`, a candidate whose `workspace_name`
+   differs from the expected sanitized branch is logged with `warn!` (worktree
+   path and branch, "left in place") and is neither returned nor cleaned up.
+   Only the candidate whose branch equals the expected branch (Git allows at
+   most one worktree per branch) is validated; if consistent it is returned as
+   today, otherwise it goes through `cleanup_inconsistent_worktree` and the
+   function returns `Ok(None)` as today.
+4. **Cleanup keeps work.** `cleanup_inconsistent_worktree`:
+   - when the worktree path exists, first calls
+     `commands::has_uncommitted_changes(path)`; on `Ok((true, _))` or `Err(_)`
+     it skips the removal with a `warn!` naming the path and reason;
+   - deletes the branch with `commands::branch_delete_if_merged` (`git branch -d`)
+     instead of `branch_delete`; a refusal is logged with `warn!` and the branch
+     is kept.
+
+   When the function then returns `Ok(None)`, the existing create path is
+   already safe: `worktree_add` refuses an occupied destination without cleanup
+   and attaches an existing, not-checked-out branch instead of recreating it
+   (`src/vcs/git/commands/worktree.rs:304-360`).
+
+Callers of the changed functions:
+
+- `extract_change_id_from_worktree_name`: `cleanup_worktree` (`:269`),
+  `get_worktree_path_for_change` (`:417`), `list_worktree_change_ids`
+  (`:445`, `:454`), `find_worktree_by_name` (`:489`, `:514`),
+  `find_all_worktrees_for_change` (`:556`, `:586`), and
+  `src/worktree_ops/inspection.rs:190`. They all get the corrected mapping; for
+  every legacy `ws-<id>-<hex7+>` branch and every new-format branch not starting
+  with `ws-` the result is unchanged.
+- `find_existing_workspace`: the call sites listed above.
+- `get_worktree_path_for_change`: `src/orchestration/apply_commit_evidence.rs:106`,
+  `src/orchestration/target_resolution.rs:552`, `src/web/state.rs:2061`.
+- `cleanup_inconsistent_worktree`: only `find_existing_workspace`.
+
+Rejected alternative: keeping deletion in discovery but running
+`workspace_holds_work` on every candidate first. Discovery still would not know
+whether a foreign-branch worktree belongs to this change at all; leaving it in
+place is the only safe default and is smaller.
+
+## Acceptance Criteria
+
+1. With worktrees for changes `reconnect` and `ws-reconnect` (each with one
+   unmerged commit, `ws-reconnect` modified more recently),
+   `find_existing_workspace("reconnect")` returns the `reconnect` worktree and
+   both worktrees and both branches still exist (base commit: both deleted).
+2. `find_existing_workspace("ws-x")` returns the `ws-x` worktree (base commit:
+   `None`).
+3. With a current `foo` worktree and a legacy `ws-foo-abcdef12` worktree holding
+   an unmerged commit and an untracked file, `find_existing_workspace("foo")`
+   returns `foo`; the legacy worktree, its file, and its branch remain.
+4. `cleanup_inconsistent_worktree` for a `WorkspaceInfo` whose path does not
+   exist and whose branch carries an unmerged commit (and is not checked out)
+   keeps the branch (base commit: `git branch -D` deletes it).
+5. `cleanup_inconsistent_worktree` for a `WorkspaceInfo` whose existing path
+   has an uncommitted change keeps the directory and the change.
+6. `extract_change_id_from_worktree_name`: `ws-my-change-1234abcd` → `my-change`;
+   `ws-my-change`, `ws-change-abc`, `ws-change-notahex!` → themselves;
+   `oso-session-1` → `None`; `main` → `main`.
+
+## Explicit Completion Conditions
+
+`branch_matches_change` exists and is used by both matchers; the fallback branch
+is gone; `find_existing_workspace` never calls `cleanup_inconsistent_worktree`
+for a foreign-branch candidate; `cleanup_inconsistent_worktree` uses
+`has_uncommitted_changes` and `branch_delete_if_merged`;
+`cargo test --lib vcs::git::tests` runs the new `worktree_discovery_*` tests and
+the updated extract tests and passes; criteria 1–4 fail on the base commit.
+
+## Scope / Preserved Contracts
+
+May touch: `src/vcs/git/mod.rs` and its tests module only.
+
+Preserved: new-format branch naming (`<sanitized change id>`), legacy
+`ws-<id>-<hex7+>` recognition, resume of a consistent worktree, `oso-session-*`
+exclusion, `WorkspaceManager` trait signatures, `worktree_add`'s collision and
+branch-attach rules, `workspace_holds_work` in `src/parallel/workspace.rs`, and
+explicit operator deletion paths (they do not use discovery cleanup).
+
+The tracked `.pre-commit-config.yaml` scopes rustfmt/clippy by staged Rust
+paths, so the focused gate stays explicit.
+
+## Failure Behavior
+
+Any Git error while inspecting a candidate for uncommitted changes is treated as
+"holds work" and the worktree is kept (fail closed). Refused branch deletion
+keeps the branch and logs a warning; discovery still returns its normal result.
+
+## Out of Scope
+
+Automatic cleanup or migration of leftover legacy `ws-<id>-<hex>` worktrees,
+and changes to `branch_delete` callers outside discovery.
