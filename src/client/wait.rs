@@ -123,7 +123,7 @@ use crate::client::completion::{
     Verdict,
 };
 use crate::client::envelope::{Operation, Outcome, ResultEnvelope};
-use crate::client::session::{observe, Connection, Observation};
+use crate::client::session::{observe, Connection, Observation, ObserveError};
 use crate::client::transport::Wake;
 use crate::web::remote_control_api::dto::{
     BlockerKind, ChangeBlocker, ChangeExecutionStatus, ChangeResource, OwnerExecutionContract,
@@ -209,11 +209,15 @@ pub async fn run(
     // Bounded from the very first read: a socket that accepts a connection and
     // then stops talking must cost the caller its own timeout, not the
     // transport's much longer safety valve.
-    let initial = match within(deadline, observe(connection, Some(change_id))).await {
-        Some(Ok(initial)) => initial,
-        Some(Err(error)) => return error.into_envelope(Operation::Wait).with_change(change_id),
-        None => {
-            return diagnostics.expire(change_id, None, TimeoutStage::InitialObservation, None);
+    // An incoherent first read is retried exactly like a later one: the
+    // owner's revision moving during the reads says nothing about the change.
+    let initial = match observe_coherent(|| observe(connection, Some(change_id)), deadline).await {
+        Ok(initial) => initial,
+        Err(ObserveEnd::Failed(error)) => {
+            return error.into_envelope(Operation::Wait).with_change(change_id)
+        }
+        Err(ObserveEnd::Expired(detail)) => {
+            return diagnostics.expire(change_id, None, TimeoutStage::InitialObservation, detail);
         }
     };
     diagnostics.record(&initial, change_id);
@@ -249,6 +253,7 @@ pub async fn run(
     // change. Every later one is looking at a change it has already seen.
     let mut first_observation = true;
     loop {
+        let mut inconclusive = false;
         match evaluate(
             &observation,
             &instance_id,
@@ -288,6 +293,15 @@ pub async fn run(
                     );
                 }
             }
+            // This attempt proved nothing, so it neither spends nor refills the
+            // settled-claim allowance, and an untracked-target check that it
+            // interrupted is asked again on the next observation.
+            Step::Inconclusive { stage, detail } => {
+                if reached(deadline) {
+                    return diagnostics.expire(change_id, Some(&instance_id), stage, Some(detail));
+                }
+                inconclusive = true;
+            }
             Step::KeepObserving { detail } => {
                 // A row that moved back into live work starts the allowance
                 // over: the next settled claim is a new claim, not the tail of
@@ -303,7 +317,7 @@ pub async fn run(
                 }
             }
         }
-        first_observation = false;
+        first_observation = first_observation && inconclusive;
 
         // Wake on published activity, and fall back to the poll cadence. The
         // budget never outlives the caller's deadline, so a quiet owner cannot
@@ -332,37 +346,20 @@ pub async fn run(
         // indistinguishable once the snapshot is re-read in full.
         debug_assert!(matches!(wake, Wake::Activity | Wake::Gap | Wake::Idle));
 
-        observation = loop {
-            let Some(result) = within(deadline, observe(connection, Some(change_id))).await else {
-                return diagnostics.expire(
-                    change_id,
-                    Some(&instance_id),
-                    TimeoutStage::ObservingOwner,
-                    None,
-                );
-            };
-            match result {
-                Ok(next) => break next,
-                Err(error) if error.is_transient() => {
-                    if reached(deadline) {
-                        return diagnostics.expire(
-                            change_id,
-                            Some(&instance_id),
-                            TimeoutStage::ObservingOwner,
-                            Some(error.message().to_string()),
-                        );
-                    }
-                    let backoff = match deadline {
-                        Some(deadline) => {
-                            RETRY_INTERVAL.min(deadline.saturating_duration_since(Instant::now()))
-                        }
-                        None => RETRY_INTERVAL,
-                    };
-                    tokio::time::sleep(backoff).await;
+        observation =
+            match observe_coherent(|| observe(connection, Some(change_id)), deadline).await {
+                Ok(next) => next,
+                Err(ObserveEnd::Expired(detail)) => {
+                    return diagnostics.expire(
+                        change_id,
+                        Some(&instance_id),
+                        TimeoutStage::ObservingOwner,
+                        detail,
+                    );
                 }
                 // A socket that stopped answering mid-wait is an owner that is
                 // gone. It is never completion: the repository has to say so.
-                Err(error) => {
+                Err(ObserveEnd::Failed(error)) => {
                     match certify(change_id, &repo_root, &contract, git_deadline(deadline)).await {
                         Verdict::Completed { evidence } => {
                             return completed_envelope(change_id, &instance_id, &contract, evidence)
@@ -383,12 +380,52 @@ pub async fn run(
                     }
                     return error.into_envelope(Operation::Wait).with_change(change_id);
                 }
-            }
-        };
+            };
         // Recorded before the next evaluation, so a deadline that expires inside
         // certification still reports the observation that certification began
         // from rather than a stale one.
         diagnostics.record(&observation, change_id);
+    }
+}
+
+/// Why [`observe_coherent`] returned without an observation.
+enum ObserveEnd {
+    /// The operation deadline passed; carries the last transient reason, if any.
+    Expired(Option<String>),
+    /// A failure rereading cannot fix.
+    Failed(ObserveError),
+}
+
+/// Observe until the reads join coherently, the deadline passes, or a
+/// non-transient error occurs.
+///
+/// Generic over the observe call so the retry rule is testable without a socket.
+async fn observe_coherent<F, Fut>(
+    mut observe: F,
+    deadline: Option<Instant>,
+) -> Result<Observation, ObserveEnd>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<Observation, ObserveError>>,
+{
+    loop {
+        match within(deadline, observe()).await {
+            None => return Err(ObserveEnd::Expired(None)),
+            Some(Ok(observation)) => return Ok(observation),
+            Some(Err(error)) if error.is_transient() => {
+                if reached(deadline) {
+                    return Err(ObserveEnd::Expired(Some(error.message().to_string())));
+                }
+                let backoff = match deadline {
+                    Some(deadline) => {
+                        RETRY_INTERVAL.min(deadline.saturating_duration_since(Instant::now()))
+                    }
+                    None => RETRY_INTERVAL,
+                };
+                tokio::time::sleep(backoff).await;
+            }
+            Some(Err(error)) => return Err(ObserveEnd::Failed(error)),
+        }
     }
 }
 
@@ -413,6 +450,9 @@ enum Step {
         stage: TimeoutStage,
         detail: Option<String>,
     },
+    /// Certification established nothing this time (a per-child Git budget
+    /// expired or the remote was unreachable) and should simply be retried.
+    Inconclusive { stage: TimeoutStage, detail: String },
 }
 
 impl Step {
@@ -500,6 +540,12 @@ async fn evaluate(
             Verdict::DeadlineExpired { stage } => Step::Expired {
                 stage: stage.into(),
                 detail: None,
+            },
+            // A lookup that proved nothing cannot turn a target into an unknown
+            // one; the next observation asks again.
+            Verdict::Inconclusive { stage, detail } => Step::Inconclusive {
+                stage: stage.into(),
+                detail,
             },
             // Missing, broken, and unverifiable evidence all fail to rescue an
             // untracked target; the oracle's own reason travels with the
@@ -633,6 +679,10 @@ async fn evaluate(
         Verdict::DeadlineExpired { stage } => Step::Expired {
             stage: stage.into(),
             detail: None,
+        },
+        Verdict::Inconclusive { stage, detail } => Step::Inconclusive {
+            stage: stage.into(),
+            detail,
         },
     }
 }
@@ -1574,6 +1624,7 @@ mod tests {
                 panic!("unexpected uncertified claim {status}")
             }
             Step::Expired { stage, .. } => panic!("unexpected expiry at {stage:?}"),
+            Step::Inconclusive { detail, .. } => panic!("unexpected inconclusive step: {detail}"),
         }
     }
 
@@ -1942,5 +1993,48 @@ mod tests {
             evaluate_stop_wait(&after, "beta", false).await,
             "an unrelated queued row keeps observing",
         );
+    }
+
+    #[tokio::test]
+    async fn wait_transient_observe_coherent_retries_incoherence() {
+        let mut calls = 0;
+        let result = observe_coherent(
+            || {
+                calls += 1;
+                let attempt = calls;
+                async move {
+                    if attempt == 1 {
+                        Err(ObserveError::Incoherent("revision moved".to_string()))
+                    } else {
+                        Ok(observation(Vec::new(), Vec::new(), 7))
+                    }
+                }
+            },
+            None,
+        )
+        .await;
+        let Ok(observed) = result else {
+            panic!("an incoherent read must be retried");
+        };
+        assert_eq!(observed.state_revision, 7);
+        assert_eq!(calls, 2);
+    }
+
+    #[tokio::test]
+    async fn wait_transient_observe_coherent_stops_on_non_transient() {
+        let mut calls = 0;
+        let result = observe_coherent(
+            || {
+                calls += 1;
+                async { Err(ObserveError::NotRunning("no socket".to_string())) }
+            },
+            None,
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(ObserveEnd::Failed(ObserveError::NotRunning(_)))
+        ));
+        assert_eq!(calls, 1);
     }
 }

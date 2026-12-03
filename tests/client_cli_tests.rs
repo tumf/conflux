@@ -682,6 +682,12 @@ mod enabled {
         /// *repository* change between two of the client's own verification
         /// rounds without racing a clock against a `git commit`.
         before_state: Mutex<Vec<Box<dyn Fn() + Send + Sync>>>,
+        /// Advances applied just before each `GET /api/v2/execution-status`
+        /// reaches the handler, popped in order; an exhausted script injects
+        /// nothing. Unlike `/state`, this resource is read again when an
+        /// observation reconciles a revision mismatch, which is what lets a test
+        /// make one observation incoherent on purpose.
+        before_execution_status: Mutex<Vec<Box<dyn Fn() + Send + Sync>>>,
     }
 
     impl ApiSpy {
@@ -695,6 +701,10 @@ mod enabled {
 
         fn inject_before_state_reads(&self, script: Vec<Box<dyn Fn() + Send + Sync>>) {
             *self.before_state.lock().unwrap() = script;
+        }
+
+        fn inject_before_execution_status_reads(&self, script: Vec<Box<dyn Fn() + Send + Sync>>) {
+            *self.before_execution_status.lock().unwrap() = script;
         }
 
         fn requests(&self) -> Vec<String> {
@@ -717,9 +727,14 @@ mod enabled {
                 .unwrap()
                 .push(format!("{method} {path}"));
 
-            if method == "GET" && path == "/api/v2/state" {
+            let script = match (method.as_str(), path.as_str()) {
+                ("GET", "/api/v2/state") => Some(&self.before_state),
+                ("GET", "/api/v2/execution-status") => Some(&self.before_execution_status),
+                _ => None,
+            };
+            if let Some(script) = script {
                 let advance = {
-                    let mut script = self.before_state.lock().unwrap();
+                    let mut script = script.lock().unwrap();
                     (!script.is_empty()).then(|| script.remove(0))
                 };
                 if let Some(advance) = advance {
@@ -3620,6 +3635,145 @@ mod enabled {
     }
 
     // ------------------------------------------------------------------------
+    // wait_transient
+    // ------------------------------------------------------------------------
+    //
+    // Conditions that prove nothing either way — an incoherent read, an
+    // unreachable remote — are retried rather than returned as the answer.
+
+    /// The owner's revision moves during the very first observation.
+    ///
+    /// `/state` is read last, so publishing just before it leaves the earlier
+    /// resources one revision behind; publishing again just before the
+    /// reconciliation re-read of `/execution-status` leaves that resource ahead.
+    /// That one observation is incoherent, and the next one is not.
+    #[tokio::test]
+    async fn wait_transient_incoherent_first_observation_is_retried() {
+        let repo = Fixture::new();
+        repo.stage_active("alpha");
+        repo.archive("alpha");
+
+        let api = ApiSpy::new();
+        let spy = SpyExecutor::new();
+        let owner = Owner::start_intercepted(Some(spy.clone()), None, api.clone()).await;
+        owner.publish(snapshot(
+            "select",
+            vec![change("alpha", "select", "merged")],
+        ));
+        owner.contract(merged_contract("main"));
+
+        // Each publish carries a distinct bystander row: an identical snapshot
+        // would not advance the revision at all.
+        let publish =
+            |projection: Arc<Projection>, other: &'static str| -> Box<dyn Fn() + Send + Sync> {
+                Box::new(move || {
+                    projection.apply_state(
+                        "test_snapshot",
+                        None,
+                        serde_json::json!({}),
+                        snapshot(
+                            "select",
+                            vec![
+                                change("alpha", "select", "merged"),
+                                change(other, "select", "not queued"),
+                            ],
+                        ),
+                    );
+                })
+            };
+        api.inject_before_state_reads(vec![publish(owner.projection.clone(), "beta")]);
+        api.inject_before_execution_status_reads(vec![
+            Box::new(|| {}),
+            publish(owner.projection.clone(), "gamma"),
+        ]);
+
+        let output = spawn_wait(&owner, repo.path(), "alpha", None)
+            .await
+            .unwrap();
+        let parsed = envelope(&output);
+        assert_eq!(
+            parsed["outcome"],
+            "completed",
+            "an incoherent first observation must be re-read, stderr={}",
+            stderr_of(&output)
+        );
+        assert_eq!(output.status.code(), Some(0));
+        assert_eq!(parsed["detail"]["commands_submitted"], 0);
+        assert_eq!(spy.call_count(), 0);
+        owner.stop().await;
+    }
+
+    /// A refused remote lookup keeps the wait observing instead of ending it.
+    ///
+    /// No TCP: the remote is a local bare repository whose upload-pack is a
+    /// script that prints ssh's refusal until a marker file appears, and the
+    /// marker is created just before the second `/state` read.
+    #[tokio::test]
+    async fn wait_transient_refused_remote_lookup_keeps_observing() {
+        let repo = Fixture::new();
+        repo.stage_active("alpha");
+        repo.archive("alpha");
+
+        let remote = tempfile::tempdir().expect("temp dir");
+        let remote_path = remote.path().join("upstream.git");
+        let init = std::process::Command::new("git")
+            .args(["init", "-q", "--bare", remote_path.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(init.status.success());
+        repo.git(&["remote", "add", "upstream", remote_path.to_str().unwrap()]);
+        repo.git(&["push", "-q", "upstream", "main"]);
+
+        let ready = remote.path().join("ready");
+        let script = remote.path().join("flaky-pack.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "if [ -f '{}' ]; then exec git-upload-pack \"$@\"; fi\n\
+                 echo 'ssh: connect to host example port 22: Connection refused' >&2\n\
+                 exit 128\n",
+                ready.display()
+            ),
+        )
+        .unwrap();
+        repo.git(&[
+            "config",
+            "remote.upstream.uploadpack",
+            &format!("sh {}", script.display()),
+        ]);
+
+        let api = ApiSpy::new();
+        let spy = SpyExecutor::new();
+        let owner = Owner::start_intercepted(Some(spy.clone()), None, api.clone()).await;
+        owner.publish(snapshot(
+            "select",
+            vec![change("alpha", "select", "merged")],
+        ));
+        owner.contract(OwnerExecutionContract::resolve(
+            "main",
+            None,
+            Some("upstream"),
+        ));
+        api.inject_before_state_reads(vec![
+            Box::new(|| {}),
+            Box::new(move || std::fs::write(&ready, "").unwrap()),
+        ]);
+
+        let output = wait_for(&owner, repo.path(), "alpha", "30s").await;
+        let parsed = envelope(&output);
+        assert_eq!(
+            parsed["outcome"],
+            "completed",
+            "a refused lookup must be retried, stderr={}",
+            stderr_of(&output)
+        );
+        assert_eq!(output.status.code(), Some(0));
+        assert_eq!(parsed["detail"]["commands_submitted"], 0);
+        assert_eq!(spy.call_count(), 0);
+        owner.stop().await;
+    }
+
+    // ------------------------------------------------------------------------
     // wait_refuses_unknown_change
     // ------------------------------------------------------------------------
     //
@@ -4866,7 +5020,14 @@ mod enabled {
     /// A stalled `git://` endpoint has to outlive the per-subprocess budget, and
     /// that budget is deliberately generous — it mirrors the transport's own 30s
     /// valve, because being *shorter* than a slow-but-healthy `ls-remote` is the
-    /// only way it could hurt. So this one is heavy by construction.
+    /// only way it could hurt. Two expiries are needed, so this one is heavy by
+    /// construction.
+    ///
+    /// Two per-child expiries on a settled `merged` row must not be counted as
+    /// uncertified claims: each one proved nothing, so the wait keeps observing
+    /// and completes once the remote answers. The loopback listener (local only)
+    /// stays because each connection's EOF is what proves the stalled child was
+    /// reaped.
     #[tokio::test]
     #[cfg_attr(not(feature = "heavy-tests"), ignore)]
     async fn wait_unbounded_terminates_a_stalled_remote_lookup_without_reporting_timeout() {
@@ -4874,6 +5035,16 @@ mod enabled {
         repo.stage_active("alpha");
         repo.archive("alpha");
         let head_before = repo.git(&["rev-parse", "HEAD"]);
+
+        // A reachable remote that already holds `main`, swapped in later.
+        let remote = tempfile::tempdir().expect("temp dir");
+        let remote_path = remote.path().join("upstream.git");
+        let init = std::process::Command::new("git")
+            .args(["init", "-q", "--bare", remote_path.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(init.status.success());
+        repo.git(&["push", "-q", remote_path.to_str().unwrap(), "main"]);
 
         // Accepts and then says nothing, so `git ls-remote` blocks on the ref
         // advertisement. With no operation deadline above it, the only thing
@@ -4883,29 +5054,6 @@ mod enabled {
             .await
             .expect("binds a loopback port");
         let port = listener.local_addr().unwrap().port();
-        let (connected_tx, connected_rx) = tokio::sync::oneshot::channel();
-        let shutdown = tokio_util::sync::CancellationToken::new();
-        let task = tokio::spawn({
-            let stop = shutdown.clone();
-            async move {
-                let mut connected_tx = Some(connected_tx);
-                let mut held = Vec::new();
-                loop {
-                    tokio::select! {
-                        _ = stop.cancelled() => break,
-                        incoming = listener.accept() => {
-                            let Ok((stream, _)) = incoming else { break };
-                            if let Some(tx) = connected_tx.take() {
-                                let _ = tx.send(());
-                            }
-                            held.push(stream);
-                        }
-                    }
-                }
-                held
-            }
-        });
-
         repo.git(&[
             "remote",
             "add",
@@ -4929,41 +5077,52 @@ mod enabled {
 
         let waiting = spawn_wait(&owner, repo.path(), "alpha", None);
 
-        tokio::time::timeout(UNBOUNDED_SUBPROCESS_GUARD, connected_rx)
-            .await
-            .expect("git must have reached the stalled remote")
-            .expect("the fixture must report the connection");
-
-        // The child hit its own budget and was reaped: its socket reaches EOF. A
-        // `git` still running would hold the connection open and this read would
-        // never return.
-        shutdown.cancel();
-        let mut held = task.await.unwrap();
-        let mut stream = held.pop().expect("one accepted connection");
-        tokio::time::timeout(UNBOUNDED_SUBPROCESS_GUARD, async {
-            let mut sink = [0u8; 64];
-            loop {
-                let read = tokio::io::AsyncReadExt::read(&mut stream, &mut sink)
+        async fn accept(listener: &tokio::net::TcpListener, which: &str) -> tokio::net::TcpStream {
+            tokio::time::timeout(UNBOUNDED_SUBPROCESS_GUARD, listener.accept())
+                .await
+                .unwrap_or_else(|_| panic!("git must reach the stalled remote ({which})"))
+                .expect("accepting the fixture connection")
+                .0
+        }
+        // A `git` still running holds its connection open, so reaching EOF
+        // proves the child was terminated and reaped at its own budget.
+        async fn read_to_eof(mut stream: tokio::net::TcpStream, which: &str) {
+            tokio::time::timeout(UNBOUNDED_SUBPROCESS_GUARD, async {
+                let mut sink = [0u8; 64];
+                while tokio::io::AsyncReadExt::read(&mut stream, &mut sink)
                     .await
-                    .expect("reading the fixture connection");
-                if read == 0 {
-                    break;
-                }
-            }
-        })
-        .await
-        .expect("the stalled git child must be terminated and reaped at its own budget");
+                    .expect("reading the fixture connection")
+                    != 0
+                {}
+            })
+            .await
+            .unwrap_or_else(|_| panic!("the stalled git child must be reaped ({which})"));
+        }
 
-        // The remote is gone with the fixture, so the next lookup fails fast and
-        // the wait settles on evidence rather than on a clock. Whatever it says,
-        // it must not be the operation-level timeout: no deadline was ever asked
-        // for, so none could expire.
-        let output = waiting.await.unwrap();
+        let first = accept(&listener, "first lookup").await;
+        read_to_eof(first, "first lookup").await;
+        let second = accept(&listener, "second lookup").await;
+        // Child 2 already read the old URL, so the next lookup is guaranteed to
+        // read the reachable one.
+        repo.git(&[
+            "remote",
+            "set-url",
+            "upstream",
+            remote_path.to_str().unwrap(),
+        ]);
+        read_to_eof(second, "second lookup").await;
+        drop(listener);
+
+        let output = tokio::time::timeout(UNBOUNDED_SUBPROCESS_GUARD, waiting)
+            .await
+            .expect("the wait must settle once the remote answers")
+            .unwrap();
         let parsed = envelope(&output);
-        assert_ne!(
+        assert_eq!(
             parsed["outcome"],
-            "timeout",
-            "a per-subprocess expiry must never become the operation's timeout, stderr={}",
+            "completed",
+            "per-subprocess expiries must neither become a timeout nor an uncertified claim, \
+             stderr={}",
             stderr_of(&output)
         );
         assert_eq!(parsed["detail"]["commands_submitted"], 0);

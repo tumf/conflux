@@ -1168,7 +1168,9 @@ impl CompletionSinkRegistry {
                     debug!(change_id = %change_id, detail = %detail, "terminal mode has no repository proof");
                     return None;
                 }
-                Verdict::NotCompleted { detail } => {
+                // An unreachable remote proved nothing either way; retry it
+                // like evidence that has not landed yet.
+                Verdict::NotCompleted { detail } | Verdict::Inconclusive { detail, .. } => {
                     debug!(
                         change_id = %change_id,
                         attempt = attempt + 1,
