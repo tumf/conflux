@@ -1,0 +1,11 @@
+## Implementation Tasks
+
+- [ ] Add `pub const APPLY_HISTORY_CONTEXT_MAX_BYTES: usize = 16_384` to `src/history.rs` and change `ApplyHistory::format_context` to keep entries from newest to oldest while the `"\n\n"`-joined result stays within the limit (newest always kept), emitting the kept entries in chronological order and returning fitting histories unchanged. Completion: the selection lives only in `format_context`; `count`, `last`, `clear`, and `format_orchestration_feedback_context` are untouched (verification: unit - `cargo test --lib apply_history_byte_bound_`; verification-id: apply-history-byte-bound).
+- [ ] In `src/agent/prompt.rs`, make `build_apply_prompt_with_skill` push `bounded_prompt_component(history_context, crate::history::APPLY_HISTORY_CONTEXT_MAX_BYTES)` instead of the raw history. Completion: the fresh and resume apply prompts both go through the cap because the resume builder wraps this function (verification: unit - `cargo test --lib apply_history_byte_bound_`; verification-id: apply-history-byte-bound).
+- [ ] Add `apply_history_byte_bound_keeps_newest_attempts` (60 failed attempts with 1 KiB stderr each: result length <= the constant, contains `<last_apply attempt="60">`, lacks `<last_apply attempt="1">`) and `apply_history_byte_bound_small_history_is_unchanged` (two small attempts render both blocks in chronological order, identical to the pre-change rendering built in the test) to `src/history.rs` tests, and `apply_history_byte_bound_prompt_stays_below_arg_limit` (one attempt with a single 200 KiB stdout line: `build_apply_prompt_with_skill` output is shorter than 131072 bytes and contains `...[truncated]`) to `src/agent/prompt.rs` tests. Completion: the first and third fail on the base commit and all pass after the change (verification: unit - `cargo test --lib apply_history_byte_bound_`; verification-id: apply-history-byte-bound).
+- [ ] Keep every existing `src/history.rs` test assertion unchanged and passing. Completion: no existing test in `history::tests` is edited (verification: unit - `cargo test --lib history::tests`; verification-id: apply-history-format-unchanged).
+
+## Final Validation
+
+Archive validation is the authoritative OpenSpec gate:
+`cflx openspec validate bound-apply-history-prompt-bytes --archive-gate`.
