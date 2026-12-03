@@ -156,7 +156,10 @@ pub fn build_apply_prompt_with_skill(
     }
 
     if !history_context.is_empty() {
-        parts.push(history_context.to_string());
+        parts.push(bounded_prompt_component(
+            history_context,
+            crate::history::APPLY_HISTORY_CONTEXT_MAX_BYTES,
+        ));
     }
 
     parts.join("\n\n")
@@ -2363,5 +2366,65 @@ pub(crate) mod tests {
             "context length was {}",
             context.len()
         );
+    }
+
+    #[test]
+    fn apply_history_byte_bound_prompt_stays_below_arg_limit() {
+        let mut history = crate::history::ApplyHistory::new();
+        history.record(
+            "change-a",
+            crate::history::ApplyAttempt {
+                attempt: 1,
+                success: false,
+                duration: std::time::Duration::from_secs(1),
+                error: None,
+                exit_code: Some(1),
+                stdout_tail: Some("y".repeat(200 * 1024)),
+                stderr_tail: None,
+            },
+        );
+        let history_context = history.format_context("change-a");
+        assert!(history_context.len() > crate::history::APPLY_HISTORY_CONTEXT_MAX_BYTES);
+        let prompt = build_apply_prompt_with_skill(
+            "cflx-apply",
+            None,
+            "change-a",
+            "",
+            &history_context,
+            "",
+            "",
+        );
+        assert!(prompt.len() < 131_072);
+        assert!(prompt.ends_with("...[truncated]"));
+    }
+
+    #[test]
+    fn apply_history_byte_bound_resume_prompt_keeps_newest_feedback() {
+        let mut history = crate::history::ApplyHistory::new();
+        for i in 1..=60 {
+            history.record_orchestration_feedback(
+                "change-a",
+                crate::history::ApplyOrchestrationFeedback {
+                    kind: crate::history::ApplyOrchestrationFeedback::INCOMPLETE_STAGE,
+                    summary: format!("FEEDBACK_{}_ {}", i, "x".repeat(1024)),
+                    command: None,
+                    exit_code: None,
+                    stdout_tail: None,
+                    stderr_tail: None,
+                    required_action: "stage files".to_string(),
+                },
+            );
+        }
+        let prompt = build_apply_resume_prompt_with_skill(
+            "cflx-apply",
+            None,
+            "change-a",
+            "",
+            &history.format_orchestration_feedback_context("change-a"),
+            "",
+            "",
+        );
+        assert!(prompt.contains("FEEDBACK_60_"));
+        assert!(!prompt.contains("FEEDBACK_1_"));
     }
 }
