@@ -529,13 +529,24 @@ impl UnixApiClient {
             if seen.contains(STATE_MARKER) {
                 return Ok(Wake::Activity);
             }
-            // Keep only enough tail to span a marker split across two reads.
-            if seen.len() > 64 * 1024 {
-                let tail = seen.split_off(seen.len() - 128);
-                seen = tail;
-            }
+            retain_marker_tail(&mut seen);
         }
     }
+}
+
+/// Keep only enough tail to span a marker split across two reads.
+///
+/// The cut moves back to the previous character boundary (at most three
+/// bytes), so non-ASCII event text can never make `split_off` panic.
+fn retain_marker_tail(seen: &mut String) {
+    if seen.len() <= 64 * 1024 {
+        return;
+    }
+    let mut at = seen.len() - 128;
+    while !seen.is_char_boundary(at) {
+        at -= 1;
+    }
+    *seen = seen.split_off(at);
 }
 
 /// Percent-encode one query value.
@@ -673,5 +684,65 @@ mod tests {
         let error = client.get("/api/v2/health").await.expect_err("no owner");
         assert!(matches!(error, TransportError::NotListening { .. }));
         assert!(error.to_string().contains("no Conflux owner is listening"));
+    }
+
+    #[test]
+    fn event_stream_tail_trim_respects_char_boundary() {
+        let mut seen = String::from("a");
+        seen.extend(std::iter::repeat_n('\u{2014}', 22_000));
+        assert_eq!(seen.len(), 66_001);
+        // The counterexample on which the old inline `split_off` panicked.
+        assert!(!seen.is_char_boundary(seen.len() - 128));
+        let original = seen.clone();
+        retain_marker_tail(&mut seen);
+        assert!((128..=130).contains(&seen.len()), "{}", seen.len());
+        assert!(original.ends_with(&seen));
+        assert!(original.is_char_boundary(original.len() - seen.len()));
+    }
+
+    async fn wake_after_multibyte_prefix(marker: &str) -> Wake {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let tmp = tempfile::tempdir().unwrap();
+        let socket = tmp.path().join("api.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let marker = marker.to_string();
+        let server = tokio::spawn(async move {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = conn.read(&mut buf).await.unwrap();
+            conn.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n")
+                .await
+                .unwrap();
+            let prefix = "\u{2014}".repeat(70_000);
+            for part in prefix.as_bytes().chunks(4096) {
+                if conn.write_all(part).await.is_err() {
+                    return;
+                }
+            }
+            let _ = conn.write_all(marker.as_bytes()).await;
+        });
+        let client = UnixApiClient::new(socket, None).expect("no token");
+        let wake = tokio::time::timeout(
+            Duration::from_secs(10),
+            client.read_stream_until_activity(0, "instance"),
+        )
+        .await
+        .expect("hang guard")
+        .expect("stream read");
+        server.await.unwrap();
+        wake
+    }
+
+    #[tokio::test]
+    async fn event_stream_tail_multibyte_prefix_still_reports_activity() {
+        assert_eq!(
+            wake_after_multibyte_prefix(STATE_MARKER).await,
+            Wake::Activity
+        );
+    }
+
+    #[tokio::test]
+    async fn event_stream_tail_multibyte_prefix_still_reports_gap() {
+        assert_eq!(wake_after_multibyte_prefix(GAP_MARKER).await, Wake::Gap);
     }
 }
