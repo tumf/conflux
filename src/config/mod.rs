@@ -750,6 +750,11 @@ mod tests {
         )
         .unwrap();
 
+        // load() also reads `.cflx.jsonc` in the cwd and the XDG env, which other
+        // tests change while holding these locks.
+        let _env_lock = env_test_lock();
+        let _cwd_lock = crate::test_support::cwd_lock().lock().unwrap();
+
         // Load from custom path
         let config = OrchestratorConfig::load(Some(temp_file.path())).unwrap();
 
