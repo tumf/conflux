@@ -936,7 +936,7 @@ fn detect_verdict_in_line(line: &str) -> Option<&'static str> {
 
 #[derive(Default)]
 pub(crate) struct VerdictStreamDetector {
-    code_fence: Option<(char, usize)>,
+    fences: crate::task_parser::FenceTracker,
 }
 
 impl VerdictStreamDetector {
@@ -955,40 +955,13 @@ impl VerdictStreamDetector {
 
     fn detect_unwrapped(&mut self, line: &str) -> Option<&'static str> {
         let trimmed = line.trim();
-        if let Some((marker, length, closing)) = verdict_markdown_fence(trimmed, self.code_fence) {
-            if closing {
-                self.code_fence = None;
-            } else if self.code_fence.is_none() {
-                self.code_fence = Some((marker, length));
-            }
-            return None;
-        }
-        if self.code_fence.is_some() {
+        if self.fences.observe(trimmed) {
             return None;
         }
         parse_json_verdict(trimmed)
             .map(|verdict| verdict.kind)
             .or_else(|| canonical_verdict_kind(trimmed))
     }
-}
-
-fn verdict_markdown_fence(line: &str, open: Option<(char, usize)>) -> Option<(char, usize, bool)> {
-    let marker = line.chars().next()?;
-    if marker != '`' && marker != '~' {
-        return None;
-    }
-    let length = line
-        .chars()
-        .take_while(|character| *character == marker)
-        .count();
-    if length < 3 {
-        return None;
-    }
-    let remainder = &line[length..];
-    let closing = open.is_some_and(|(open_marker, open_length)| {
-        marker == open_marker && length >= open_length && remainder.trim().is_empty()
-    });
-    Some((marker, length, closing))
 }
 
 /// Parse acceptance output text and determine pass/fail/continue/gated status.
@@ -1027,9 +1000,7 @@ pub fn parse_acceptance_output(output: &str) -> AcceptanceResult {
             .unwrap_or_else(|| raw_line.to_string());
         for line in unwrapped.lines() {
             let candidate = line.trim();
-            let fence = verdict_markdown_fence(candidate, detector.code_fence);
-            let detected = detector.detect_unwrapped(candidate);
-            if fence.is_some() || detector.code_fence.is_some() {
+            if detector.fences.observe(candidate) {
                 continue;
             }
 
@@ -1038,7 +1009,7 @@ pub fn parse_acceptance_output(output: &str) -> AcceptanceResult {
             }
 
             if fallback_kind.is_none() {
-                if let Some(kind) = detected {
+                if let Some(kind) = canonical_verdict_kind(candidate) {
                     fallback_kind = Some(kind);
                     collecting_findings = false;
                 }
@@ -1494,6 +1465,34 @@ ACCEPTANCE: PASS
         assert_eq!(
             parse_acceptance_output(output),
             AcceptanceResult::MissingVerdict
+        );
+    }
+
+    #[test]
+    fn verdict_inline_code_line_does_not_hide_json_verdict() {
+        assert_eq!(
+            parse_acceptance_output(
+                "```cargo test``` passes\n{\"acceptance\":\"pass\",\"findings\":[]}"
+            ),
+            AcceptanceResult::Pass
+        );
+    }
+
+    #[test]
+    fn verdict_inline_code_line_does_not_hide_stream_verdict() {
+        let mut detector = VerdictStreamDetector::default();
+        assert_eq!(detector.detect("```cargo test``` passes"), None);
+        assert_eq!(
+            detector.detect(r#"{"acceptance":"pass","findings":[]}"#),
+            Some("pass")
+        );
+    }
+
+    #[test]
+    fn verdict_inline_code_line_does_not_hide_legacy_marker() {
+        assert_eq!(
+            parse_acceptance_output("```x``` ok\nACCEPTANCE: PASS"),
+            AcceptanceResult::Pass
         );
     }
 
