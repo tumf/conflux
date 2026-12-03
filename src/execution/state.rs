@@ -207,7 +207,7 @@ pub async fn classify_base_completion_within(
     let archive_entry_exists = output.lines().any(|line| {
         // Parse line format: "040000 tree <hash>\t<name>"
         if let Some(name) = line.split('\t').nth(1) {
-            name == change_id || name.ends_with(&format!("-{}", change_id))
+            crate::archive_layout::is_valid_archive_entry_name(name, change_id)
         } else {
             false
         }
@@ -422,29 +422,8 @@ pub async fn has_archive_files(change_id: &str, repo_root: &Path) -> Result<bool
     // 1. openspec/changes/archive/{change_id}
     // 2. openspec/changes/archive/{date}-{change_id}
     let archive_base = repo_root.join("openspec/changes/archive");
-    let mut archive_entry_exists = false;
-
-    if archive_base.exists() {
-        // Check for exact match first
-        let exact_match = archive_base.join(change_id);
-        if exact_match.exists() && exact_match.is_dir() {
-            archive_entry_exists = true;
-        } else {
-            // Check for date-prefixed match
-            if let Ok(entries) = std::fs::read_dir(&archive_base) {
-                for entry in entries.filter_map(|e| e.ok()) {
-                    let name = entry.file_name();
-                    let name_str = name.to_string_lossy();
-
-                    // Check if it ends with "-{change_id}" and is a directory
-                    if name_str.ends_with(&format!("-{}", change_id)) && entry.path().is_dir() {
-                        archive_entry_exists = true;
-                        break;
-                    }
-                }
-            }
-        }
-    }
+    let archive_entry_exists =
+        crate::archive_layout::find_valid_archive_entry(change_id, &archive_base).is_some();
 
     debug!(
         change_id = %change_id,
@@ -1471,6 +1450,67 @@ mod tests {
 
         let result = has_archive_files("nonexistent", repo_root).await.unwrap();
         assert!(!result);
+    }
+
+    fn write_proposal(repo_root: &Path, rel_dir: &str) {
+        let dir = repo_root.join(rel_dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("proposal.md"), "# Test").unwrap();
+    }
+
+    #[tokio::test]
+    async fn archive_entry_match_dated_suffix_is_not_completion() {
+        let temp_dir = TempDir::new().unwrap();
+        let repo_root = temp_dir.path();
+        init_git_repo(repo_root);
+        write_proposal(repo_root, "openspec/changes/archive/2026-10-01-add-auth");
+        commit(repo_root, "base");
+
+        assert!(matches!(
+            classify_base_completion("auth", repo_root, "main").await,
+            BaseCompletionEvidence::NotCompleted
+        ));
+        assert!(matches!(
+            classify_base_completion("add-auth", repo_root, "main").await,
+            BaseCompletionEvidence::Completed
+        ));
+
+        write_proposal(repo_root, "openspec/changes/archive/auth");
+        commit(repo_root, "exact");
+        assert!(matches!(
+            classify_base_completion("auth", repo_root, "main").await,
+            BaseCompletionEvidence::Completed
+        ));
+    }
+
+    #[tokio::test]
+    async fn archive_entry_match_dated_suffix_is_not_contradictory() {
+        let temp_dir = TempDir::new().unwrap();
+        let repo_root = temp_dir.path();
+        init_git_repo(repo_root);
+        write_proposal(repo_root, "openspec/changes/archive/2026-10-01-add-auth");
+        write_proposal(repo_root, "openspec/changes/auth");
+        commit(repo_root, "base");
+
+        assert!(matches!(
+            classify_base_completion("auth", repo_root, "main").await,
+            BaseCompletionEvidence::NotCompleted
+        ));
+    }
+
+    #[tokio::test]
+    async fn archive_entry_match_has_archive_files_requires_valid_name() {
+        let temp_dir = TempDir::new().unwrap();
+        let repo_root = temp_dir.path();
+        init_git_repo(repo_root);
+        commit(repo_root, "Initial commit");
+
+        // Dirty tree holding only another change's dated entry.
+        write_proposal(repo_root, "openspec/changes/archive/2026-10-01-add-auth");
+        assert!(!has_archive_files("auth", repo_root).await.unwrap());
+
+        write_proposal(repo_root, "openspec/changes/archive/2026-10-01-auth");
+        assert!(has_archive_files("auth", repo_root).await.unwrap());
     }
 
     #[tokio::test]
