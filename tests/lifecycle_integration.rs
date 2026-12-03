@@ -682,14 +682,6 @@ fn tracked_herdr_adapter_no_ops_outside_a_herdr_pane() {
 // These tests spawn the real `cflx` binary, so they exceed the one-second
 // default-suite budget and stay behind the `heavy-tests` feature.
 
-/// Unreachable endpoint used to end a TUI entrypoint before terminal setup.
-///
-/// The TUI itself needs a real terminal, so these tests exercise the entrypoint
-/// wiring around it: the adapter must already be running before the TUI would be
-/// presented, and shutdown must still close the stream.
-#[cfg(feature = "heavy-tests")]
-const UNREACHABLE_SERVER: &str = "http://127.0.0.1:1";
-
 /// Create a minimal project whose configuration records lifecycle messages.
 ///
 /// Returns the record path the configured adapter writes to.
@@ -807,26 +799,148 @@ fn run_entrypoint_streams_ordered_lifecycle_to_a_configured_adapter() {
     );
 }
 
+/// Generous safeguard for each wait on the real TUI; never an ordering device.
+#[cfg(feature = "heavy-tests")]
+const TUI_STEP_DEADLINE: Duration = Duration::from_secs(30);
+
+/// Kill the child's whole process group (cflx and its adapter), reap it, fail.
+#[cfg(feature = "heavy-tests")]
+fn kill_tui_and_fail(child: &mut std::process::Child, why: &str) -> ! {
+    unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
+    let _ = child.wait();
+    panic!("{why}");
+}
+
+/// Run a TUI entrypoint on a real pseudo-terminal and stop it with SIGTERM.
+///
+/// There is no pre-terminal failure path to end the entrypoint on any more, so
+/// the TUI is presented for real. SIGTERM is sent only once the adapter has
+/// recorded the TUI's first semantic state, and every wait has a deadline that
+/// kills the process group before failing.
+///
+/// Returns the exit status and everything the TUI wrote to the terminal.
+#[cfg(feature = "heavy-tests")]
+fn run_tui_until_sigterm(
+    cwd: &Path,
+    args: &[&str],
+    record: &Path,
+) -> (std::process::ExitStatus, Vec<u8>) {
+    use std::os::fd::FromRawFd;
+    use std::os::unix::process::CommandExt;
+
+    let (mut master, mut slave) = (0, 0);
+    let mut size = libc::winsize {
+        ws_row: 24,
+        ws_col: 80,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    let rc = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            // A raw `*mut` fits both the Linux (`*const`) and macOS (`*mut`) signatures.
+            std::ptr::addr_of_mut!(size),
+        )
+    };
+    assert_eq!(rc, 0, "openpty: {}", std::io::Error::last_os_error());
+    let (mut master, slave) =
+        unsafe { (fs::File::from_raw_fd(master), fs::File::from_raw_fd(slave)) };
+
+    // The Command (and its slave copies) is dropped at the end of this
+    // statement, so the master sees EOF once the child's group has exited.
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_cflx"))
+        .args(args)
+        .current_dir(cwd)
+        .env("TERM", "xterm-256color")
+        .stdin(slave.try_clone().expect("pty slave"))
+        .stdout(slave.try_clone().expect("pty slave"))
+        .stderr(slave)
+        .process_group(0)
+        .spawn()
+        .expect("cflx binary must run");
+
+    // Drain the terminal so the TUI never blocks on a full pty buffer.
+    let (screen_tx, screen_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut screen = Vec::new();
+        let _ = master.read_to_end(&mut screen);
+        let _ = screen_tx.send(screen);
+    });
+
+    // Raw matching: the adapter may be mid-line while it is being polled.
+    let started = Instant::now();
+    loop {
+        let raw = fs::read_to_string(record).unwrap_or_default();
+        if raw.contains(r#""kind":"process_started""#) && raw.contains(r#""kind":"state_changed""#)
+        {
+            break;
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            kill_tui_and_fail(
+                &mut child,
+                &format!("the TUI exited before reporting a state: {status:?} {raw}"),
+            );
+        }
+        if started.elapsed() > TUI_STEP_DEADLINE {
+            kill_tui_and_fail(&mut child, &format!("no TUI state was recorded: {raw}"));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+    let stopping = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("child status") {
+            break status;
+        }
+        if stopping.elapsed() > TUI_STEP_DEADLINE {
+            kill_tui_and_fail(&mut child, "the TUI did not stop after SIGTERM");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+
+    let screen = match screen_rx.recv_timeout(TUI_STEP_DEADLINE) {
+        Ok(screen) => screen,
+        // The leader is gone; whatever still holds the terminal is ours to kill.
+        Err(_) => kill_tui_and_fail(&mut child, "the terminal was never released"),
+    };
+    (status, screen)
+}
+
+// Spec: external-lifecycle-integrations "Versioned lifecycle event stream".
 #[cfg(feature = "heavy-tests")]
 #[test]
-fn tui_entrypoints_start_the_adapter_before_presenting_the_tui() {
+fn tui_entrypoints_stream_process_start_before_tui_state_and_stop_on_sigterm() {
     let _guard = spawn_guard();
 
-    for args in [
-        vec!["--server", UNREACHABLE_SERVER],
-        vec!["tui", "--server", UNREACHABLE_SERVER],
-    ] {
+    for args in [vec![], vec!["tui"]] {
         let dir = tempfile::tempdir().expect("tempdir");
         let record = setup_lifecycle_project(dir.path());
         let workspace = fs::canonicalize(dir.path()).expect("canonical workspace");
 
-        let output = run_cflx(dir.path(), &args);
+        let (status, screen) = run_tui_until_sigterm(dir.path(), &args, &record);
         assert!(
-            !output.status.success(),
-            "an unreachable server must end the TUI entrypoint with an error: {args:?}"
+            status.success(),
+            "SIGTERM is a graceful TUI stop: {args:?} {status:?}"
+        );
+        assert!(
+            screen.windows(8).any(|w| w == b"\x1b[?1049h"),
+            "the TUI must actually have taken over the terminal: {args:?}"
         );
 
         let messages = read_messages(&record);
         assert_entrypoint_stream(&messages, "tui", &workspace);
+        // Sequence numbers are assigned in publish order, and the TUI publishes
+        // its first state only from inside its own loop: the adapter saw the
+        // process start before anything the TUI reported.
+        let first_state = messages
+            .iter()
+            .position(|m| m["kind"] == "state_changed")
+            .expect("the TUI must report a semantic state");
+        assert_eq!(messages[first_state]["state"], "idle", "{args:?}");
+        assert!(first_state > 0, "process_started precedes the TUI state");
     }
 }
