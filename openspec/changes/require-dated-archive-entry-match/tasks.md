@@ -1,0 +1,11 @@
+## Implementation Tasks
+
+- [ ] In `src/execution/state.rs`, use `crate::archive_layout::is_valid_archive_entry_name` for the `ls-tree` name predicate in `classify_base_completion_within` and `crate::archive_layout::find_valid_archive_entry(..).is_some()` for the archive check in `has_archive_files`. Completion: neither function contains `ends_with` (verification: unit - `cargo test --lib archive_entry_match_`; verification-id: archive-entry-match).
+- [ ] Add `archive_entry_match_dated_suffix_is_not_completion` (criteria 1 and 3: temp Git repo, base commit containing `openspec/changes/archive/2026-10-01-add-auth/proposal.md`, then a second case with `openspec/changes/archive/auth/proposal.md`), `archive_entry_match_dated_suffix_is_not_contradictory` (criterion 2), and `archive_entry_match_has_archive_files_requires_valid_name` (criterion 4) to the `src/execution/state.rs` tests. Completion: the first two cases of criterion 1/2 and criterion 4 fail on the base commit and pass after the change (verification: unit - `cargo test --lib archive_entry_match_`; verification-id: archive-entry-match).
+- [ ] In `src/tui/utils.rs`, make `find_change_dir` use `crate::archive_layout::find_valid_archive_entry` for its archive fallback, and add `archive_entry_match_tui_ignores_foreign_dated_suffix` (only `archive/2026-10-01-add-auth/` exists, `find_change_dir("auth", ..)` is `None`). Completion: the new test fails on the base commit; `test_find_change_dir_falls_back_to_archived_change` still passes (verification: unit - `cargo test --lib archive_entry_match_`; verification-id: archive-entry-match).
+- [ ] Delete `find_archive_entry` in `src/orchestration/target_resolution.rs` and `find_archive_entry_path` in `src/parallel/dispatch.rs`, calling `crate::archive_layout::find_valid_archive_entry` from `change_from_workspace` and `archived_dirty_repair_candidate_from_unmerged_workspace`. Completion: the grep in criterion 6 of `proposal.md` prints only the `src/openspec_cmd.rs` test helper and the crate's tests for those modules still pass (verification: unit - `cargo test --lib archive_entry_match_`; verification-id: archive-entry-match).
+
+## Final Validation
+
+Archive validation is the authoritative OpenSpec gate:
+`cflx openspec validate require-dated-archive-entry-match --archive-gate`.
