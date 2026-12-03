@@ -6,10 +6,9 @@
 //! worktrees, and local bare remotes.
 
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::time::Duration;
 
 use async_trait::async_trait;
-use tokio::process::Command;
 
 use super::classify::MergeRepositoryState;
 use super::ports::{
@@ -36,9 +35,16 @@ struct FirstParentRecord {
     parents: Vec<String>,
 }
 
+/// Per-child bound for upstream network Git (`fetch`, `push`, `ls-remote`).
+///
+/// It bounds one child, not the merge lock: one publication runs several
+/// network children for up to `MAX_FINALIZE_ATTEMPTS` cycles.
+const UPSTREAM_NETWORK_GIT_BUDGET: Duration = Duration::from_secs(600);
+
 /// Native Git operations rooted at the cumulative base checkout.
 pub struct GitUpstreamOps {
     repo_root: PathBuf,
+    network_budget: Duration,
     /// Non-authoritative record of every Git invocation, for in-crate tests that
     /// assert command shape (for example that recovery discovery issues no
     /// `ls-tree`). It is never read by production code and does not exist
@@ -51,9 +57,16 @@ impl GitUpstreamOps {
     pub fn new(repo_root: impl Into<PathBuf>) -> Self {
         Self {
             repo_root: repo_root.into(),
+            network_budget: UPSTREAM_NETWORK_GIT_BUDGET,
             #[cfg(test)]
             observed_commands: std::sync::Mutex::new(Vec::new()),
         }
+    }
+
+    #[cfg(test)]
+    fn with_network_budget(mut self, budget: Duration) -> Self {
+        self.network_budget = budget;
+        self
     }
 
     pub fn repo_root(&self) -> &Path {
@@ -76,13 +89,28 @@ impl GitUpstreamOps {
             .unwrap_or_else(|e| e.into_inner())
             .push(args.iter().map(|a| a.to_string()).collect());
 
-        let output = Command::new("git")
-            .args(args)
-            .current_dir(&self.repo_root)
-            .stdin(Stdio::null())
-            .output()
+        use crate::bounded_git::{run_git, GitDeadline, GitOutcome};
+
+        // Only network children can stall on a remote; local ones stay unbounded.
+        let deadline = match args.first() {
+            Some(&("fetch" | "push" | "ls-remote")) => GitDeadline::PerChild(self.network_budget),
+            _ => GitDeadline::Unbounded,
+        };
+        let output = match run_git(&self.repo_root, args, deadline)
             .await
-            .map_err(|e| UpstreamPortError::new(operation, e.to_string()))?;
+            .map_err(|e| UpstreamPortError::new(operation, e.to_string()))?
+        {
+            GitOutcome::Finished(output) => output,
+            GitOutcome::DeadlineExpired => {
+                return Err(UpstreamPortError::new(
+                    operation,
+                    format!(
+                        "timed out after {:?}; the git child was terminated and reaped",
+                        self.network_budget
+                    ),
+                ))
+            }
+        };
 
         Ok((
             output.status.success(),
@@ -682,6 +710,58 @@ mod tests {
             commits.len() * 2,
             "the evidence-bearing walk reads archive and active trees per commit"
         );
+    }
+
+    /// A repository with a local bare `origin` holding `main`, whose upload-pack
+    /// is replaced by `uploadpack` (git appends the repository path).
+    fn repo_with_uploadpack(uploadpack: &str) -> (TempDir, PathBuf) {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("repo");
+        let remote = dir.path().join("remote.git");
+        fs::create_dir_all(&root).unwrap();
+        git(
+            dir.path(),
+            &["init", "-q", "--bare", "-b", "main", "remote.git"],
+        );
+        git(&root, &["init", "-q", "-b", "main"]);
+        git(&root, &["config", "commit.gpgsign", "false"]);
+        write(&root, "README.md", "base\n");
+        git(&root, &["add", "-A"]);
+        git(&root, &["commit", "-q", "-m", "root"]);
+        git(
+            &root,
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+        );
+        git(&root, &["push", "-q", "origin", "main"]);
+        git(&root, &["config", "remote.origin.uploadpack", uploadpack]);
+        (dir, root)
+    }
+
+    #[tokio::test]
+    async fn upstream_network_git_fetch_is_terminated_at_its_budget() {
+        let (_dir, root) = repo_with_uploadpack("sleep 5; git-upload-pack");
+        let ops = GitUpstreamOps::new(&root).with_network_budget(Duration::from_millis(200));
+
+        // Hang guard only; the assertion is on the port's own outcome.
+        let result = tokio::time::timeout(Duration::from_secs(30), ops.fetch("origin", "main"))
+            .await
+            .expect("bounded fetch must return before the hang guard");
+        let err = result.expect_err("a fetch past its budget must fail");
+        assert!(err.to_string().contains("timed out"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn upstream_network_git_children_never_prompt_for_credentials() {
+        let probe = TempDir::new().unwrap();
+        let record = probe.path().join("prompt.txt");
+        let (_dir, root) = repo_with_uploadpack(&format!(
+            "printf '%s' \"${{GIT_TERMINAL_PROMPT-unset}}\" > '{}'; git-upload-pack",
+            record.display()
+        ));
+        let ops = GitUpstreamOps::new(&root);
+
+        ops.fetch("origin", "main").await.expect("fetch succeeds");
+        assert_eq!(fs::read_to_string(&record).unwrap(), "0");
     }
 }
 

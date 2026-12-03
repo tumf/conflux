@@ -1498,23 +1498,39 @@ impl ParallelExecutor {
         }
     }
 
-    fn spawn_merge_task(
-        &self,
-        workspace_result: WorkspaceResult,
-        merge_result_tx: mpsc::Sender<MergeResult>,
-    ) {
-        let mut merge_executor = ParallelExecutor::new(
+    /// Build the executor that runs a scheduler-owned base-lane task
+    /// (post-archive merge or ResolveWait / reject-review retry).
+    ///
+    /// The single construction point: it inherits the run context (terminal
+    /// action, upstream coordinator, AI runner and its scope, shared reducer
+    /// state) so `--push`, `-u`, and run stop reach background merges.
+    pub(super) fn base_lane_executor(&self) -> ParallelExecutor {
+        let mut executor = ParallelExecutor::new(
             self.repo_root.clone(),
             self.config.clone(),
             self.event_tx.clone(),
         );
-        merge_executor.max_conflict_retries = self.max_conflict_retries;
-        merge_executor.shared_stagger_state = self.shared_stagger_state.clone();
-        merge_executor.auto_resolve_count = self.auto_resolve_count.clone();
-        merge_executor.pending_merge_count = self.pending_merge_count.clone();
-        merge_executor.cancel_token = self.cancel_token.clone();
-        merge_executor.manual_resolve_count = self.manual_resolve_count.clone();
-        merge_executor.hooks = self.hooks.clone();
+        executor.max_conflict_retries = self.max_conflict_retries;
+        executor.shared_stagger_state = self.shared_stagger_state.clone();
+        executor.auto_resolve_count = self.auto_resolve_count.clone();
+        executor.pending_merge_count = self.pending_merge_count.clone();
+        executor.cancel_token = self.cancel_token.clone();
+        executor.manual_resolve_count = self.manual_resolve_count.clone();
+        executor.hooks = self.hooks.clone();
+        executor.post_archive_action = self.post_archive_action.clone();
+        executor.upstream = self.upstream.clone();
+        executor.ai_runner = self.ai_runner.clone();
+        executor.run_command_scope = self.run_command_scope.clone();
+        executor.shared_orchestrator_state = self.shared_orchestrator_state.clone();
+        executor
+    }
+
+    pub(super) fn spawn_merge_task(
+        &self,
+        workspace_result: WorkspaceResult,
+        merge_result_tx: mpsc::Sender<MergeResult>,
+    ) {
+        let mut merge_executor = self.base_lane_executor();
 
         self.pending_merge_count.fetch_add(1, Ordering::Relaxed);
 
@@ -1847,19 +1863,7 @@ impl ParallelExecutor {
         merge_result_tx: mpsc::Sender<MergeResult>,
         manual_continuation: Option<Arc<ManualContinuationAuthorization>>,
     ) {
-        let mut retry_executor = ParallelExecutor::new(
-            self.repo_root.clone(),
-            self.config.clone(),
-            self.event_tx.clone(),
-        );
-        retry_executor.max_conflict_retries = self.max_conflict_retries;
-        retry_executor.shared_stagger_state = self.shared_stagger_state.clone();
-        retry_executor.auto_resolve_count = self.auto_resolve_count.clone();
-        retry_executor.pending_merge_count = self.pending_merge_count.clone();
-        retry_executor.cancel_token = self.cancel_token.clone();
-        retry_executor.manual_resolve_count = self.manual_resolve_count.clone();
-        retry_executor.hooks = self.hooks.clone();
-        retry_executor.shared_orchestrator_state = self.shared_orchestrator_state.clone();
+        let mut retry_executor = self.base_lane_executor();
 
         // Scheduler-owned base-lane work is admitted work too: a resolve or
         // rejection review starting here ends the persistent-idle episode, so
