@@ -16346,3 +16346,284 @@ async fn cancel_cleanup_archive_returns_after_process_group_gone() {
     let err = result.expect_err("archive should be cancelled");
     assert!(err.to_string().contains("Cancelled archive"), "got {err}");
 }
+
+/// Both scheduler-owned base-lane executors are built from the run owner, so
+/// the owner's run context must reach the built executor by identity.
+#[tokio::test]
+async fn base_lane_executor_inherits_parent_run_context() {
+    let repo = TempDir::new().or_fail("create repo tempdir");
+    let mut parent = ParallelExecutor::new(repo.path().to_path_buf(), create_test_config(), None);
+    parent.set_post_archive_action(PostArchiveAction::PushToRemote {
+        remote: "origin".to_string(),
+    });
+    parent.set_upstream_integration(crate::upstream::UpstreamRuntime {
+        config: crate::upstream::UpstreamIntegrationConfig::new("origin", "true"),
+        branch: "main".to_string(),
+    });
+    let scope = crate::ai_command_runner::RunCommandScope::new();
+    parent.set_run_command_scope(scope.clone());
+    let shared = Arc::new(RwLock::new(OrchestratorState::new(Vec::new(), 1)));
+    parent.set_shared_orchestrator_state(shared.clone());
+
+    let child = parent.base_lane_executor();
+
+    assert_eq!(
+        child.post_archive_action_for_test(),
+        parent.post_archive_action_for_test()
+    );
+    assert!(Arc::ptr_eq(
+        child.upstream.as_ref().or_fail("child upstream"),
+        parent.upstream.as_ref().or_fail("parent upstream"),
+    ));
+    assert!(child.run_command_scope().is_same(&scope));
+    assert!(child
+        .ai_runner_for_test()
+        .run_command_scope()
+        .or_fail("child runner scope")
+        .is_same(&scope));
+    assert!(Arc::ptr_eq(
+        child
+            .shared_orchestrator_state
+            .as_ref()
+            .or_fail("child shared state"),
+        &shared,
+    ));
+}
+
+#[tokio::test]
+async fn base_lane_executor_default_parent_stays_merge_to_base() {
+    let repo = TempDir::new().or_fail("create repo tempdir");
+    let parent = ParallelExecutor::new(repo.path().to_path_buf(), create_test_config(), None);
+
+    let child = parent.base_lane_executor();
+
+    assert_eq!(
+        child.post_archive_action_for_test(),
+        &PostArchiveAction::MergeToBase
+    );
+    assert!(child.upstream.is_none());
+    assert!(child
+        .run_command_scope()
+        .is_same(parent.run_command_scope()));
+}
+
+/// Build the `push_post_archive_*` fixture: a repo with a local bare `origin`
+/// and an `alpha` worktree carrying one archive commit.
+#[cfg(feature = "heavy-tests")]
+async fn spawn_merge_task_fixture(
+    push_main: bool,
+) -> (
+    [TempDir; 3],
+    OrchestratorConfig,
+    crate::vcs::Workspace,
+    String,
+) {
+    let repo = TempDir::new().or_fail("create repo tempdir");
+    let remote = TempDir::new().or_fail("create remote tempdir");
+    // Outside the repo so the base working tree stays clean for a real merge.
+    let worktrees = TempDir::new().or_fail("create worktree tempdir");
+    let workspace_base = worktrees.path().to_path_buf();
+    init_git_repo(repo.path()).await;
+    Command::new("git")
+        .args(["init", "--bare", "-b", "main"])
+        .current_dir(remote.path())
+        .output()
+        .await
+        .or_fail("init bare remote");
+    Command::new("git")
+        .args([
+            "remote",
+            "add",
+            "origin",
+            remote.path().to_str().or_fail("remote path utf8"),
+        ])
+        .current_dir(repo.path())
+        .output()
+        .await
+        .or_fail("add origin remote");
+    if push_main {
+        let pushed = Command::new("git")
+            .args(["push", "-u", "origin", "main"])
+            .current_dir(repo.path())
+            .output()
+            .await
+            .or_fail("push initial main");
+        assert!(pushed.status.success(), "initial push must succeed");
+    }
+
+    let config = create_test_config_with(OrchestratorConfig {
+        workspace_base_dir: Some(workspace_base.to_string_lossy().to_string()),
+        ..Default::default()
+    });
+    let mut manager = GitWorkspaceManager::new(
+        workspace_base.clone(),
+        repo.path().to_path_buf(),
+        1,
+        config.clone(),
+    );
+    let workspace = manager
+        .create_workspace("alpha", None)
+        .await
+        .or_fail("create alpha workspace");
+    std::fs::create_dir_all(workspace.path.join("openspec/changes/archive/alpha"))
+        .or_fail("create archive dir");
+    std::fs::write(
+        workspace
+            .path
+            .join("openspec/changes/archive/alpha/proposal.md"),
+        "# alpha\n",
+    )
+    .or_fail("write archive marker");
+    std::fs::write(
+        workspace
+            .path
+            .join("openspec/changes/archive/alpha/tasks.md"),
+        "## Implementation Tasks\n- [x] done\n",
+    )
+    .or_fail("write archived tasks");
+    Command::new("git")
+        .args(["add", "-A"])
+        .current_dir(&workspace.path)
+        .output()
+        .await
+        .or_fail("git add archive in workspace");
+    Command::new("git")
+        .args(["commit", "-m", "Archive: alpha"])
+        .current_dir(&workspace.path)
+        .output()
+        .await
+        .or_fail("git commit archive in workspace");
+    let workspace_head = get_current_commit(&workspace.path)
+        .await
+        .or_fail("read workspace head");
+    ([repo, remote, worktrees], config, workspace, workspace_head)
+}
+
+#[cfg(feature = "heavy-tests")]
+async fn dispatch_through_spawn_merge_task(
+    executor: &ParallelExecutor,
+    workspace: &crate::vcs::Workspace,
+    workspace_head: &str,
+) -> MergeResult {
+    let (merge_tx, mut merge_rx) = mpsc::channel(4);
+    executor.spawn_merge_task(
+        WorkspaceResult {
+            change_id: "alpha".to_string(),
+            workspace_name: workspace.name.clone(),
+            final_revision: Some(workspace_head.to_string()),
+            error: None,
+            rejected: None,
+        },
+        merge_tx,
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(120), merge_rx.recv())
+        .await
+        .or_fail("merge task hang guard")
+        .or_fail("merge result")
+}
+
+#[cfg(feature = "heavy-tests")]
+#[tokio::test]
+async fn push_post_archive_through_spawn_merge_task_pushes_instead_of_merging() {
+    let _merge_lock_test_guard = merge_lock_test_mutex().lock().await;
+    let ([repo, remote, _worktrees], config, workspace, workspace_head) =
+        spawn_merge_task_fixture(false).await;
+    let base_head = get_current_commit(repo.path())
+        .await
+        .or_fail("read base head before push");
+
+    let (tx, mut rx) = mpsc::channel(64);
+    let mut executor = ParallelExecutor::new(repo.path().to_path_buf(), config, Some(tx));
+    executor.set_post_archive_action(PostArchiveAction::PushToRemote {
+        remote: "origin".to_string(),
+    });
+
+    let result = dispatch_through_spawn_merge_task(&executor, &workspace, &workspace_head).await;
+    assert_eq!(result.outcome, MergeTaskOutcome::Merged);
+    assert_eq!(
+        get_current_commit(repo.path())
+            .await
+            .or_fail("read base head after push"),
+        base_head,
+        "push mode must not merge into base"
+    );
+    let remote_head =
+        crate::vcs::git::commands::run_git(&["rev-parse", "refs/heads/alpha"], remote.path())
+            .await
+            .or_fail("read pushed remote branch");
+    assert_eq!(remote_head, workspace_head);
+
+    let mut saw_push_completed = false;
+    let mut saw_merge_completed = false;
+    while let Ok(event) = rx.try_recv() {
+        match event {
+            ExecutionEvent::PushCompleted { change_id, .. } if change_id == "alpha" => {
+                saw_push_completed = true;
+            }
+            ExecutionEvent::MergeCompleted { change_id, .. } if change_id == "alpha" => {
+                saw_merge_completed = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_push_completed);
+    assert!(!saw_merge_completed);
+}
+
+#[cfg(feature = "heavy-tests")]
+#[tokio::test]
+async fn upstream_post_archive_through_spawn_merge_task_publishes_to_remote() {
+    let _merge_lock_test_guard = merge_lock_test_mutex().lock().await;
+    let ([repo, remote, _worktrees], config, workspace, workspace_head) =
+        spawn_merge_task_fixture(true).await;
+
+    let config = OrchestratorConfig {
+        // The sequential merge is delegated to the resolve command; a
+        // deterministic shell merge stands in for the agent.
+        resolve_command: Some(format!(
+            "git merge --no-ff -m 'Merge change: alpha' {workspace_head}"
+        )),
+        command_queue_stagger_delay_ms: Some(0),
+        command_queue_max_retries: Some(0),
+        command_queue_retry_delay_ms: Some(0),
+        command_queue_retry_if_duration_under_secs: Some(0),
+        ..config
+    };
+    let (tx, mut rx) = mpsc::channel(256);
+    let mut executor = ParallelExecutor::new(repo.path().to_path_buf(), config, Some(tx));
+    executor.set_upstream_integration(crate::upstream::UpstreamRuntime {
+        config: crate::upstream::UpstreamIntegrationConfig::new("origin", "true"),
+        branch: "main".to_string(),
+    });
+
+    let result = dispatch_through_spawn_merge_task(&executor, &workspace, &workspace_head).await;
+    assert_eq!(result.outcome, MergeTaskOutcome::Merged);
+
+    let merged = Command::new("git")
+        .args(["merge-base", "--is-ancestor", &workspace_head, "main"])
+        .current_dir(repo.path())
+        .output()
+        .await
+        .or_fail("check archived change merged into main");
+    assert!(merged.status.success(), "local main must contain alpha");
+    let local_head = get_current_commit(repo.path())
+        .await
+        .or_fail("read local head");
+    let remote_head =
+        crate::vcs::git::commands::run_git(&["rev-parse", "refs/heads/main"], remote.path())
+            .await
+            .or_fail("read remote main");
+    assert_eq!(
+        remote_head, local_head,
+        "-u must publish base to the remote"
+    );
+
+    let mut saw_push_completed = false;
+    while let Ok(event) = rx.try_recv() {
+        if matches!(&event, ExecutionEvent::PushCompleted { change_id, .. } if change_id == "alpha")
+        {
+            saw_push_completed = true;
+        }
+    }
+    assert!(saw_push_completed);
+}

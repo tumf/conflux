@@ -11,8 +11,10 @@
 //! it. On expiry the child is signalled and then reaped here, before the caller
 //! is told the deadline passed.
 //!
-//! Every command routed through this module is read-only by construction of its
-//! caller; nothing here fetches, writes a ref, or touches a working tree.
+//! Most callers are read-only; the upstream port also routes its network
+//! `fetch` and `push` here so a stalled remote cannot hold the merge lane.
+//! Every child runs with `GIT_TERMINAL_PROMPT=0`, so a missing credential fails
+//! instead of waiting on a terminal nobody is watching.
 
 use std::path::Path;
 use std::process::{Output, Stdio};
@@ -76,7 +78,7 @@ impl GitDeadline {
     }
 }
 
-/// Run one read-only `git` command under `deadline`.
+/// Run one `git` command under `deadline`.
 ///
 /// `Ok(GitOutcome::DeadlineExpired)` means the child was killed and waited for,
 /// so no `git` process outlives this call. `Err` is reserved for a `git` that
@@ -91,6 +93,7 @@ pub async fn run_git(
     command
         .args(args)
         .current_dir(repo_root)
+        .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
