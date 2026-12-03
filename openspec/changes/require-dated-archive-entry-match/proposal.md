@@ -99,12 +99,20 @@ already; `src/archive_layout.rs` is not changed.
 6. `rg -n 'ends_with\(&format!\("-\{' src` prints only the
    `archive_entry_exists` helper inside the `#[cfg(test)]` module of
    `src/openspec_cmd.rs`.
+7. Each of the two added entry points —
+   `target_resolution::change_from_workspace` and
+   `dispatch::archived_dirty_repair_candidate_from_unmerged_workspace` —
+   returns `None` for `auth` when the workspace archive holds only
+   `2026-10-01-add-auth/`, and returns the change when it holds `auth/` or
+   `2026-10-01-auth/` (each with `proposal.md`). The grep in criterion 6 alone
+   does not prove this, so each entry point has its own test.
 
 ## Explicit Completion Conditions
 
 The five sites call the `archive_layout` helpers and the two private finders
 are deleted; `cargo test --lib archive_entry_match_` runs the new tests
-(nonzero count) and passes; criteria 1, 2, 4 and 5 fail on the base commit.
+(nonzero count) and passes; criteria 1, 2, 4, 5 and the foreign-suffix cases of
+criterion 7 fail on the base commit.
 
 ## Scope / Preserved Contracts
 
