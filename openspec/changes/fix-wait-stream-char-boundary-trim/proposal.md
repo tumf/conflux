@@ -71,21 +71,26 @@ fixes the same bug with a larger diff and changes the marker search code.
 
 ## Acceptance Criteria
 
-1. A stream that delivers an ASCII HTTP header followed by more than 64 KiB of
+1. For a string made of one ASCII byte and 22 000 `—` characters (66 001
+   bytes), `len - 128` is not a character boundary (the input on which the old
+   inline `split_off` panics), and `retain_marker_tail` leaves a suffix of the
+   original that starts on a character boundary and is between 128 and 130
+   bytes long.
+2. A stream that delivers an HTTP header followed by 210 000 bytes of
    three-byte UTF-8 characters and then the state marker makes
-   `read_stream_until_activity` return `Wake::Activity` instead of panicking.
-   (With an ASCII header followed only by three-byte characters, `len - 128`
-   is never a character boundary, so the base commit panics deterministically.)
-2. A gap marker delivered after the same multibyte prefix returns `Wake::Gap`.
-3. `retain_marker_tail` on a string of three-byte characters longer than
-   64 KiB leaves a suffix of the original that starts on a character boundary
-   and is between 128 and 130 bytes long.
+   `read_stream_until_activity` return `Wake::Activity`; with the gap marker
+   instead it returns `Wake::Gap`. The prefix forces at least one trim before
+   the marker is read.
 
 ## Explicit Completion Conditions
 
 `retain_marker_tail` exists and is the only trim in the reader;
 `cargo test --lib event_stream_tail_` runs the new tests (nonzero count) and
-passes; the socket-level test fails (panics) on the base commit.
+passes. The deterministic regression evidence is the pure test's
+counterexample (criterion 1); the socket tests prove the Activity/Gap contract
+across trimming and are not required to fail on the base commit, because the
+reader detects a marker before trimming and the test does not control its read
+boundaries.
 
 ## Scope / Preserved Contracts
 
