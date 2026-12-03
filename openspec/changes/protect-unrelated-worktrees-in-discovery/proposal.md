@@ -66,14 +66,27 @@ All in `src/vcs/git/mod.rs`; existing Git helpers only.
    digits (unchanged rule); the "Fallback: return everything after `ws-`" branch
    is removed, so any other branch — including `ws-reconnect` and `ws-x` — maps
    to itself. `oso-session-*` still maps to `None`.
-2. **Exact branch first.** Add
+2. **Exact branch first, across the whole list.** Add
    `fn branch_matches_change(branch: &str, sanitized_change_id: &str) -> bool`
    returning `branch == sanitized_change_id ||
-   extract_change_id_from_worktree_name(branch).as_deref() == Some(sanitized_change_id)`,
-   and use it for the match in `find_all_worktrees_for_change` (both the
-   in-loop and last-entry blocks) and in `get_worktree_path_for_change`. A
-   change literally named like the legacy form (`ws-foo-abcdef1`) is then still
-   found by its own id.
+   extract_change_id_from_worktree_name(branch).as_deref() == Some(sanitized_change_id)`
+   and use it to collect candidates in `find_all_worktrees_for_change` (both the
+   in-loop and last-entry blocks). This predicate only decides whether one
+   worktree is a candidate; choosing among candidates is a separate step:
+   - `find_existing_workspace` uses only the candidate whose branch equals the
+     expected branch (step 3).
+   - `get_worktree_path_for_change` stops returning the first match. Its parsing
+     moves into a pure
+     `fn select_worktree_for_change(porcelain: &str, sanitized_change_id: &str) -> Option<PathBuf>`
+     that scans the whole `git worktree list --porcelain` output and returns the
+     worktree whose branch equals the change id if there is one, wherever it
+     appears in the list; otherwise the single legacy `ws-<id>-<hex7+>`
+     worktree if exactly one exists; otherwise `None` (two or more legacy
+     candidates are ambiguous and none is chosen; the async wrapper logs a
+     `warn!` naming them). `get_worktree_path_for_change` runs the same Git
+     command as today and returns `Ok(select_worktree_for_change(..))`.
+   A change literally named like the legacy form (`ws-foo-abcdef1`) is still
+   found by its own id, because the exact match wins.
 3. **Discovery never deletes a candidate whose branch is not the change's
    branch.** In `find_existing_workspace`, a candidate whose `workspace_name`
    differs from the expected sanitized branch is logged with `warn!` (worktree
@@ -85,10 +98,21 @@ All in `src/vcs/git/mod.rs`; existing Git helpers only.
 4. **Cleanup keeps work.** `cleanup_inconsistent_worktree`:
    - when the worktree path exists, first calls
      `commands::has_uncommitted_changes(path)`; on `Ok((true, _))` or `Err(_)`
-     it skips the removal with a `warn!` naming the path and reason;
-   - deletes the branch with `commands::branch_delete_if_merged` (`git branch -d`)
-     instead of `branch_delete`; a refusal is logged with `warn!` and the branch
-     is kept.
+     it skips the removal with a `warn!` naming the path and reason. That
+     helper uses `--untracked-files=normal --ignored=no`
+     (`src/vcs/git/commands/status_policy.rs:51`), so untracked files count as
+     work and ignored files do not;
+   - replaces `branch_delete` (`git branch -D`) with an explicit base-ancestry
+     check instead of `git branch -d`, because `-d` accepts a branch merged
+     into its configured upstream even when base never received it
+     (`src/vcs/git/commands/basic.rs:306`). The sequence is:
+     `commands::branch_ref_oid(repo_root, branch)` → `None`: nothing to delete;
+     `Some(oid)`: resolve the base with `self.ensure_original_branch()`, then
+     `commands::is_ancestor(repo_root, &oid, &base)`; only when that is
+     `Ok(true)` delete with `commands::branch_delete_at_oid(repo_root, branch, &oid)`
+     (compare-and-delete, so a branch that moved is kept). Any `Err`, a
+     `false` ancestry answer, or a failed compare-and-delete keeps the ref and
+     logs a `warn!`.
 
    When the function then returns `Ok(None)`, the existing create path is
    already safe: `worktree_add` refuses an occupied destination without cleanup
@@ -106,7 +130,9 @@ Callers of the changed functions:
   with `ws-` the result is unchanged.
 - `find_existing_workspace`: the call sites listed above.
 - `get_worktree_path_for_change`: `src/orchestration/apply_commit_evidence.rs:106`,
-  `src/orchestration/target_resolution.rs:552`, `src/web/state.rs:2061`.
+  `src/orchestration/target_resolution.rs:552`, `src/web/state.rs:2061`. With
+  both `foo` and `ws-foo-abcdef12` present and the legacy one listed first,
+  these callers get the legacy worktree today; after the change they get `foo`.
 - `cleanup_inconsistent_worktree`: only `find_existing_workspace`.
 
 Rejected alternative: keeping deletion in discovery but running
@@ -126,22 +152,34 @@ place is the only safe default and is smaller.
    an unmerged commit and an untracked file, `find_existing_workspace("foo")`
    returns `foo`; the legacy worktree, its file, and its branch remain.
 4. `cleanup_inconsistent_worktree` for a `WorkspaceInfo` whose path does not
-   exist and whose branch carries an unmerged commit (and is not checked out)
-   keeps the branch (base commit: `git branch -D` deletes it).
+   exist and whose branch carries a commit that base does not contain (and is
+   not checked out) keeps the branch (base commit: `git branch -D` deletes it).
+   The same holds when that branch was pushed with `-u` to a local bare remote,
+   so it is fully merged into its upstream but not into base (plain
+   `git branch -d` would delete it). A branch whose tip is already contained in
+   base is deleted.
 5. `cleanup_inconsistent_worktree` for a `WorkspaceInfo` whose existing path
-   has an uncommitted change keeps the directory and the change.
+   has a modified tracked file, or an untracked file, keeps the directory and
+   the file.
 6. `extract_change_id_from_worktree_name`: `ws-my-change-1234abcd` → `my-change`;
    `ws-my-change`, `ws-change-abc`, `ws-change-notahex!` → themselves;
    `oso-session-1` → `None`; `main` → `main`.
+7. `select_worktree_for_change(porcelain, "foo")` returns the `foo` worktree
+   both when the `ws-foo-abcdef12` entry precedes it and when it follows it;
+   returns the legacy worktree when it is the only candidate; and returns
+   `None` when `ws-foo-abcdef12` and `ws-foo-1234567` are the only candidates.
 
 ## Explicit Completion Conditions
 
-`branch_matches_change` exists and is used by both matchers; the fallback branch
-is gone; `find_existing_workspace` never calls `cleanup_inconsistent_worktree`
-for a foreign-branch candidate; `cleanup_inconsistent_worktree` uses
-`has_uncommitted_changes` and `branch_delete_if_merged`;
-`cargo test --lib vcs::git::tests` runs the new `worktree_discovery_*` tests and
-the updated extract tests and passes; criteria 1–4 fail on the base commit.
+`branch_matches_change` collects candidates and `select_worktree_for_change`
+chooses for `get_worktree_path_for_change`; the fallback branch is gone;
+`find_existing_workspace` never calls `cleanup_inconsistent_worktree` for a
+foreign-branch candidate; `cleanup_inconsistent_worktree` uses
+`has_uncommitted_changes`, `branch_ref_oid`, `is_ancestor` against the original
+branch, and `branch_delete_at_oid`, and no longer calls `branch_delete` or
+`branch_delete_if_merged`; `cargo test --lib vcs::git::tests` runs the new
+`worktree_discovery_*` tests and the updated extract tests and passes; criteria
+1–4 and the legacy-first order of criterion 7 fail on the base commit.
 
 ## Scope / Preserved Contracts
 
@@ -159,8 +197,12 @@ paths, so the focused gate stays explicit.
 ## Failure Behavior
 
 Any Git error while inspecting a candidate for uncommitted changes is treated as
-"holds work" and the worktree is kept (fail closed). Refused branch deletion
-keeps the branch and logs a warning; discovery still returns its normal result.
+"holds work" and the worktree is kept (fail closed). A branch whose containment
+in base cannot be proven (ancestry false, any Git error, the base cannot be
+resolved, or the ref moved before compare-and-delete) is kept and a warning is
+logged; discovery still returns its normal result. Ambiguous legacy-only
+candidates make `get_worktree_path_for_change` return `None`, which its callers
+already handle as "no worktree".
 
 ## Out of Scope
 
