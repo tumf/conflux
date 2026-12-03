@@ -230,6 +230,30 @@ mod tests {
     use std::process::Command;
     use tempfile::TempDir;
 
+    #[test]
+    fn archive_entry_match_dispatch_entry() {
+        for (entry, expected) in [
+            ("2026-10-01-add-auth", false),
+            ("auth", true),
+            ("2026-10-01-auth", true),
+        ] {
+            let workspace = TempDir::new().unwrap();
+            let dir = workspace
+                .path()
+                .join("openspec/changes/archive")
+                .join(entry);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("proposal.md"), "# Test").unwrap();
+
+            let found =
+                archived_dirty_repair_candidate_from_unmerged_workspace("auth", workspace.path());
+            assert_eq!(found.is_some(), expected, "archive entry {entry}");
+            if let Some(change) = found {
+                assert_eq!(change.id, "auth");
+            }
+        }
+    }
+
     /// How the parallel run boundary reports an Apply-stage error.
     ///
     /// Cleanup-review runs inside Apply, so its cancellation arrives here; a
@@ -1393,7 +1417,7 @@ fn archived_dirty_repair_candidate_from_unmerged_workspace(
     }
 
     let archive_dir = workspace_path.join("openspec/changes/archive");
-    let archive_entry = find_archive_entry_path(change_id, &archive_dir)?;
+    let archive_entry = crate::archive_layout::find_valid_archive_entry(change_id, &archive_dir)?;
     if !archive_entry.join("proposal.md").exists() {
         return None;
     }
@@ -1416,22 +1440,6 @@ fn archived_dirty_repair_candidate_from_unmerged_workspace(
         dependencies,
         metadata,
     })
-}
-
-fn find_archive_entry_path(change_id: &str, archive_dir: &Path) -> Option<std::path::PathBuf> {
-    if !archive_dir.exists() {
-        return None;
-    }
-
-    std::fs::read_dir(archive_dir)
-        .ok()?
-        .filter_map(|entry| entry.ok())
-        .find(|entry| {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            (name == change_id || name.ends_with(&format!("-{change_id}"))) && entry.path().is_dir()
-        })
-        .map(|entry| entry.path())
 }
 
 fn should_run_apply(skip_apply_once: &mut bool) -> bool {
