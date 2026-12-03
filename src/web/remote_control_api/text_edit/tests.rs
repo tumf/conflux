@@ -456,3 +456,44 @@ fn remote_text_edit_capability_publishes_every_reason_and_bound() {
         ["write_change_text", "write_worktree_text"]
     );
 }
+
+#[test]
+fn remote_text_edit_refuses_conflux_owned_paths_case_insensitively() {
+    for path in [
+        ".WT/setup",
+        ".Wt/teardown",
+        ".WT",
+        ".CONFLUX-INFLIGHT",
+        ".Conflux-Inflight",
+    ] {
+        let components: Vec<&str> = path.split('/').collect();
+        assert_eq!(
+            lexical_refusal(&components),
+            Some(NotEditable::ConfluxOwnedPath),
+            "{path}"
+        );
+    }
+    for path in [
+        "sub/.WT/setup",
+        "sub/.Conflux-Inflight",
+        ".wtx/setup",
+        "x.wt",
+    ] {
+        let components: Vec<&str> = path.split('/').collect();
+        assert_eq!(lexical_refusal(&components), None, "{path}");
+    }
+}
+
+#[test]
+fn remote_text_edit_refuses_uppercase_wt_setup_write() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join(".wt")).unwrap();
+
+    assert_eq!(
+        write_text(root, ".WT/setup", &TextExpectation::Absent {}, b"echo"),
+        WriteSettlement::Refused(TextFailure::NotEditable(NotEditable::ConfluxOwnedPath))
+    );
+    assert_eq!(listing(root), vec![".wt".to_string()]);
+    assert!(listing(&root.join(".wt")).is_empty());
+}

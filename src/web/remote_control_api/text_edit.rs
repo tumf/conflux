@@ -196,8 +196,11 @@ fn lexical_refusal(components: &[&str]) -> Option<NotEditable> {
     }
     // The project configuration holds shell commands the owner executes, so
     // editing it remotely would be argv registration over TCP.
-    if components.first() == Some(&".wt")
-        || components == [".conflux-inflight"]
+    // ASCII case is ignored because `.WT/setup` is `.wt/setup` on APFS.
+    if components
+        .first()
+        .is_some_and(|first| first.eq_ignore_ascii_case(".wt"))
+        || (components.len() == 1 && components[0].eq_ignore_ascii_case(".conflux-inflight"))
         || components.iter().any(|component| {
             component.eq_ignore_ascii_case(crate::config::defaults::PROJECT_CONFIG_FILE)
         })

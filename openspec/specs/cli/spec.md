@@ -1124,7 +1124,7 @@ The TUI archive phase SHALL NOT send redundant status transition events for chan
 
 ### Requirement: Apply Context History
 
-The orchestrator MUST use one history-injection loop for every managed-worktree apply attempt. Each attempt summary and one-shot acceptance failure tail MUST retain their existing bounded injection semantics.
+The orchestrator MUST use one history-injection loop for every managed-worktree apply attempt. Each attempt summary and one-shot acceptance failure tail MUST retain their existing bounded injection semantics. The apply history component injected into a prompt MUST be at most 16 384 bytes: when the rendered history is larger, the oldest entries MUST be omitted first and the newest entry MUST always be kept, and a newest entry that alone exceeds the limit MUST be truncated on a UTF-8 boundary with the existing truncation marker. A history within the limit MUST be injected unchanged, in chronological order. This bound and the newest-first selection MUST apply to fresh prompts (attempt history and feedback) and to resumed prompts (feedback-only history) alike. The byte limit is a guarantee on the injected component, not on intermediate history rendering.
 
 #### Scenario: second apply includes history
 
@@ -1132,6 +1132,30 @@ The orchestrator MUST use one history-injection loop for every managed-worktree 
 - **WHEN** its second apply starts
 - **THEN** the prompt includes `<last_apply attempt="1">`
 - **AND** the block contains the first summary
+
+#### Scenario: long retry history keeps the newest attempts within the byte bound
+
+- **GIVEN** a change has 60 recorded apply attempts whose rendered history exceeds 16 384 bytes
+- **WHEN** the next apply prompt is built
+- **THEN** the injected history is at most 16 384 bytes
+- **AND** it contains the block for attempt 60
+- **AND** it omits the block for attempt 1
+
+#### Scenario: one oversized attempt cannot exceed the argument limit
+
+- **GIVEN** the newest apply attempt recorded a single stdout line of 200 KiB
+- **AND** the user prompt and the other prompt inputs are empty
+- **WHEN** the next apply prompt is built
+- **THEN** the injected history ends with the truncation marker
+- **AND** the whole prompt is shorter than 131 072 bytes
+
+#### Scenario: resumed apply keeps the newest feedback within the byte bound
+
+- **GIVEN** a change has 60 recorded orchestration feedback entries whose rendered feedback history exceeds 16 384 bytes
+- **WHEN** a resumed apply prompt is built
+- **THEN** the injected history is at most 16 384 bytes
+- **AND** it contains the newest feedback entry
+- **AND** it omits the oldest feedback entry
 
 ### Requirement: Apply History Context Format
 
@@ -3140,3 +3164,27 @@ The process-level `Stopped` event SHALL close every open interval through the sa
 - **WHEN** the process ends
 - **THEN** it prints `ERROR: No changes started`, still prints `Orchestrator completed successfully`, reports `completed` to `on_finish`, and exits 0, exactly as before this requirement
 - **AND** this outcome is documented as a retained exception to the success rule and as a separate issue candidate, not as a completed run
+
+### Requirement: Client wait event-stream reading never splits a character
+
+While `cflx client wait` reads the owner's event stream to decide when to
+re-observe, it MUST bound the text it retains between reads without ever
+cutting inside a UTF-8 character. Non-ASCII event content of any length MUST
+NOT terminate the wait; the wait MUST still recognize the state and gap
+activity markers after any amount of preceding non-ASCII content and MUST still
+end with exactly one typed result envelope.
+
+#### Scenario: Long non-ASCII event content before activity
+
+- **GIVEN** the owner's event stream delivers more than 64 KiB of multi-byte UTF-8 text
+- **AND** then publishes a state event
+- **WHEN** the waiting client reads the stream
+- **THEN** the client reports activity and re-observes the owner
+- **AND** the process does not panic
+
+#### Scenario: Long non-ASCII event content before a gap
+
+- **GIVEN** the owner's event stream delivers more than 64 KiB of multi-byte UTF-8 text
+- **AND** then reports an event gap
+- **WHEN** the waiting client reads the stream
+- **THEN** the client reports the gap and rehydrates every resource

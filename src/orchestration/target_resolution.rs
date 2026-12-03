@@ -632,8 +632,10 @@ fn change_from_workspace(change_id: &str, workspace_path: &Path) -> Option<Chang
         }
     }
 
-    let archive_entry =
-        find_archive_entry(change_id, &workspace_path.join("openspec/changes/archive"))?;
+    let archive_entry = crate::archive_layout::find_valid_archive_entry(
+        change_id,
+        &workspace_path.join("openspec/changes/archive"),
+    )?;
     let proposal_path = archive_entry.join("proposal.md");
     if !proposal_path.is_file() {
         return None;
@@ -658,19 +660,32 @@ fn change_from_workspace(change_id: &str, workspace_path: &Path) -> Option<Chang
     })
 }
 
-/// Find an exact or date-prefixed archive entry directory.
-fn find_archive_entry(change_id: &str, archive_dir: &Path) -> Option<PathBuf> {
-    if !archive_dir.is_dir() {
-        return None;
-    }
+#[cfg(test)]
+mod tests {
+    use super::change_from_workspace;
+    use std::fs;
+    use tempfile::TempDir;
 
-    std::fs::read_dir(archive_dir)
-        .ok()?
-        .filter_map(|entry| entry.ok())
-        .find(|entry| {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            (name == change_id || name.ends_with(&format!("-{change_id}"))) && entry.path().is_dir()
-        })
-        .map(|entry| entry.path())
+    #[test]
+    fn archive_entry_match_target_resolution_entry() {
+        for (entry, expected) in [
+            ("2026-10-01-add-auth", false),
+            ("auth", true),
+            ("2026-10-01-auth", true),
+        ] {
+            let workspace = TempDir::new().unwrap();
+            let dir = workspace
+                .path()
+                .join("openspec/changes/archive")
+                .join(entry);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("proposal.md"), "# Test").unwrap();
+
+            let found = change_from_workspace("auth", workspace.path());
+            assert_eq!(found.is_some(), expected, "archive entry {entry}");
+            if let Some(change) = found {
+                assert_eq!(change.id, "auth");
+            }
+        }
+    }
 }
