@@ -101,16 +101,28 @@ pub fn strip_jsonc_features(content: &str) -> String {
     remove_trailing_commas(&result)
 }
 
-/// Remove trailing commas before `]` or `}`.
+/// Remove trailing commas before `]` or `}`, leaving string contents unchanged.
 fn remove_trailing_commas(content: &str) -> String {
     let mut result = String::with_capacity(content.len());
     let chars: Vec<char> = content.chars().collect();
     let mut i = 0;
+    let mut in_string = false;
+    let mut escape_next = false;
 
     while i < chars.len() {
         let c = chars[i];
 
-        if c == ',' {
+        if escape_next {
+            escape_next = false;
+        } else if in_string {
+            if c == '\\' {
+                escape_next = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+        } else if c == '"' {
+            in_string = true;
+        } else if c == ',' {
             // Look ahead, skipping whitespace, for ] or }
             let mut j = i + 1;
             while j < chars.len() && chars[j].is_whitespace() {
@@ -238,5 +250,30 @@ mod tests {
         let jsonc = r#"{"url": "https://example.com/path"}"#;
         let stripped = strip_jsonc_features(jsonc);
         assert!(stripped.contains("https://example.com/path"));
+    }
+
+    #[test]
+    fn jsonc_trailing_comma_inside_string_is_preserved() {
+        let jsonc = r#"{"apply_command": "cp tasks.md{.orig,} && echo [a, ]",}"#;
+        let config: TestConfig = parse(jsonc).unwrap();
+        assert_eq!(
+            config.apply_command.as_deref(),
+            Some("cp tasks.md{.orig,} && echo [a, ]")
+        );
+    }
+
+    #[test]
+    fn jsonc_trailing_comma_after_escaped_quote_is_preserved() {
+        let jsonc = r#"{"url": "a\",}",}"#;
+        assert_eq!(strip_jsonc_features(jsonc), r#"{"url": "a\",}"}"#);
+    }
+
+    #[test]
+    fn jsonc_trailing_comma_outside_strings_is_still_removed() {
+        assert_eq!(strip_jsonc_features("[1, /* c */ ]"), "[1  ]");
+        assert_eq!(
+            strip_jsonc_features("{\"a\": [1,\n],\n}"),
+            "{\"a\": [1\n]\n}"
+        );
     }
 }
