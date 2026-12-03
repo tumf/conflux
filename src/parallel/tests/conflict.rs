@@ -1165,6 +1165,11 @@ async fn sequential_resolve_tracks_the_full_reported_regression() {
         ],
     )
     .await;
+    // Completed task evidence travels with the archive: the final merge is not
+    // authorized without it.
+    let archive_tasks = worktree.join("openspec/changes/archive/2026-08-03-change-a/tasks.md");
+    std::fs::create_dir_all(archive_tasks.parent().unwrap()).unwrap();
+    std::fs::write(archive_tasks, "## Tasks\n- [x] done\n").unwrap();
     write_and_commit(
         &worktree,
         "openspec/changes/archive/2026-08-03-change-a/proposal.md",

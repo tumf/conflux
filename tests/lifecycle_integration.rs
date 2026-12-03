@@ -702,6 +702,7 @@ fn setup_lifecycle_project(dir: &Path) -> PathBuf {
         "archive_command": "echo archive",
         "analyze_command": "echo analyze",
         "acceptance_command": "",
+        "resolve_command": "echo resolve",
         "lifecycle_integration": { "command": [adapter.display().to_string()] },
     });
     fs::write(
@@ -710,6 +711,13 @@ fn setup_lifecycle_project(dir: &Path) -> PathBuf {
     )
     .expect("config must be written");
     fs::create_dir_all(dir.join("openspec/changes")).expect("openspec dir");
+    // Every owner entrypoint refuses to start outside a Git repository.
+    let init = std::process::Command::new("git")
+        .args(["init", "--quiet"])
+        .current_dir(dir)
+        .status()
+        .expect("git init must run");
+    assert!(init.success(), "git init must succeed");
     record
 }
 
@@ -778,8 +786,7 @@ fn run_entrypoint_streams_ordered_lifecycle_to_a_configured_adapter() {
     let record = setup_lifecycle_project(dir.path());
     let workspace = fs::canonicalize(dir.path()).expect("canonical workspace");
 
-    // The workspace is deliberately outside Git, so the default repository
-    // socket has no identity to bind; this test is about the lifecycle stream.
+    // No repository socket: this test is about the lifecycle stream.
     let output = run_cflx(dir.path(), &["run", "--all", "--no-web-unix-socket"]);
     assert!(
         output.status.success(),

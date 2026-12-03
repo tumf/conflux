@@ -110,6 +110,19 @@ async fn commit_workspace_change(
         .or_fail("unexpected error");
 }
 
+/// Write what Archive leaves on a change branch: final-merge admission requires a
+/// dated archive proposal and complete task evidence on the branch tip.
+fn write_archived_change(workspace_path: &Path, change_id: &str) {
+    let archive_dir = workspace_path
+        .join("openspec/changes/archive")
+        .join(format!("2026-01-01-{change_id}"));
+    std::fs::create_dir_all(&archive_dir).or_fail("create archive entry");
+    std::fs::write(archive_dir.join("proposal.md"), format!("# {change_id}\n"))
+        .or_fail("write archived proposal");
+    std::fs::write(archive_dir.join("tasks.md"), "## Tasks\n- [x] done\n")
+        .or_fail("write archived tasks");
+}
+
 fn write_change_proposal(repo_root: &Path, change_id: &str, dependencies: &[&str]) {
     let change_dir = repo_root.join("openspec/changes").join(change_id);
     std::fs::create_dir_all(&change_dir).or_fail("create change proposal directory");
@@ -1032,12 +1045,14 @@ async fn test_merge_conflict_path_emits_resolve_started_event() {
 
     let temp_dir = tempfile::TempDir::new().or_fail("unexpected error");
     let repo_root = temp_dir.path();
-    let base_dir = repo_root.join("worktrees");
+    // Worktrees live outside the target: untracked content there is target dirt.
+    let worktree_dir = tempfile::TempDir::new().or_fail("create worktree base");
+    let base_dir = worktree_dir.path().to_path_buf();
 
     init_git_repo(repo_root).await;
 
     let config = create_test_config_with(OrchestratorConfig {
-        resolve_command: Some("sh merge-resolver.sh".to_string()),
+        resolve_command: Some("sh .git/merge-resolver.sh".to_string()),
         ..Default::default()
     });
     let mut manager =
@@ -1063,6 +1078,7 @@ async fn test_merge_conflict_path_emits_resolve_started_event() {
         .await
         .or_fail("unexpected error");
     std::fs::write(workspace_a.path.join("conflict.txt"), "worktree").or_fail("unexpected error");
+    write_archived_change(&workspace_a.path, "change-a");
     Command::new("git")
         .args(["add", "-A"])
         .current_dir(&workspace_a.path)
@@ -1076,7 +1092,7 @@ async fn test_merge_conflict_path_emits_resolve_started_event() {
         .await
         .or_fail("unexpected error");
 
-    let resolver_script = repo_root.join("merge-resolver.sh");
+    let resolver_script = repo_root.join(".git/merge-resolver.sh");
     let script_contents = format!(
         "#!/bin/sh\nset -e\nROOT=\"$(pwd)\"\n\
             cd \"{}\"\n\
@@ -1219,7 +1235,9 @@ async fn test_merge_conflict_path_emits_resolve_started_event() {
 async fn test_merge_retries_when_merge_commit_missing() {
     let temp_dir = tempfile::TempDir::new().or_fail("unexpected error");
     let repo_root = temp_dir.path();
-    let base_dir = repo_root.join("worktrees");
+    // Worktrees live outside the target: untracked content there is target dirt.
+    let worktree_dir = tempfile::TempDir::new().or_fail("create worktree base");
+    let base_dir = worktree_dir.path().to_path_buf();
 
     Command::new("git")
         .args(["init", "-b", "main"])
@@ -1259,7 +1277,7 @@ async fn test_merge_retries_when_merge_commit_missing() {
         .or_fail("unexpected error");
 
     let config = create_test_config_with(OrchestratorConfig {
-        resolve_command: Some("sh merge-resolver.sh".to_string()),
+        resolve_command: Some("sh .git/merge-resolver.sh".to_string()),
         ..Default::default()
     });
     let mut manager =
@@ -1275,6 +1293,7 @@ async fn test_merge_retries_when_merge_commit_missing() {
         .or_fail("unexpected error");
 
     std::fs::write(workspace_a.path.join("change-a.txt"), "A").or_fail("unexpected error");
+    write_archived_change(&workspace_a.path, "change-a");
     Command::new("git")
         .args(["add", "-A"])
         .current_dir(&workspace_a.path)
@@ -1289,6 +1308,7 @@ async fn test_merge_retries_when_merge_commit_missing() {
         .or_fail("unexpected error");
 
     std::fs::write(workspace_b.path.join("change-b.txt"), "B").or_fail("unexpected error");
+    write_archived_change(&workspace_b.path, "change-b");
     Command::new("git")
         .args(["add", "-A"])
         .current_dir(&workspace_b.path)
@@ -1302,7 +1322,7 @@ async fn test_merge_retries_when_merge_commit_missing() {
         .await
         .or_fail("unexpected error");
 
-    let resolver_script = repo_root.join("merge-resolver.sh");
+    let resolver_script = repo_root.join(".git/merge-resolver.sh");
     let script_contents = format!(
         "#!/bin/sh\nset -e\nROOT=\"$(pwd)\"\n\
             if [ -f .git/merge-missing-marker ]; then\n\
@@ -1444,7 +1464,9 @@ async fn test_merge_retries_when_merge_commit_missing() {
 async fn test_merge_resolves_conflict_with_resolve_command() {
     let temp_dir = tempfile::TempDir::new().or_fail("unexpected error");
     let repo_root = temp_dir.path();
-    let base_dir = repo_root.join("worktrees");
+    // Worktrees live outside the target: untracked content there is target dirt.
+    let worktree_dir = tempfile::TempDir::new().or_fail("create worktree base");
+    let base_dir = worktree_dir.path().to_path_buf();
 
     Command::new("git")
         .args(["init", "-b", "main"])
@@ -1484,7 +1506,7 @@ async fn test_merge_resolves_conflict_with_resolve_command() {
         .or_fail("unexpected error");
 
     let config = create_test_config_with(OrchestratorConfig {
-        resolve_command: Some("sh merge-resolver.sh".to_string()),
+        resolve_command: Some("sh .git/merge-resolver.sh".to_string()),
         ..Default::default()
     });
     let mut manager =
@@ -1500,6 +1522,7 @@ async fn test_merge_resolves_conflict_with_resolve_command() {
         .or_fail("unexpected error");
 
     std::fs::write(workspace_a.path.join("conflict.txt"), "A").or_fail("unexpected error");
+    write_archived_change(&workspace_a.path, "change-a");
     Command::new("git")
         .args(["add", "-A"])
         .current_dir(&workspace_a.path)
@@ -1514,6 +1537,7 @@ async fn test_merge_resolves_conflict_with_resolve_command() {
         .or_fail("unexpected error");
 
     std::fs::write(workspace_b.path.join("conflict.txt"), "B").or_fail("unexpected error");
+    write_archived_change(&workspace_b.path, "change-b");
     Command::new("git")
         .args(["add", "-A"])
         .current_dir(&workspace_b.path)
@@ -1527,7 +1551,7 @@ async fn test_merge_resolves_conflict_with_resolve_command() {
         .await
         .or_fail("unexpected error");
 
-    let resolver_script = repo_root.join("merge-resolver.sh");
+    let resolver_script = repo_root.join(".git/merge-resolver.sh");
     let script_contents = format!(
         "#!/bin/sh\nset -e\nROOT=\"$(pwd)\"\n\
             cd \"{}\"\n\
@@ -1668,7 +1692,9 @@ async fn test_merge_resolves_conflict_with_resolve_command() {
 async fn test_merge_retries_after_pre_commit_changes() {
     let temp_dir = tempfile::TempDir::new().or_fail("unexpected error");
     let repo_root = temp_dir.path();
-    let base_dir = repo_root.join("worktrees");
+    // Worktrees live outside the target: untracked content there is target dirt.
+    let worktree_dir = tempfile::TempDir::new().or_fail("create worktree base");
+    let base_dir = worktree_dir.path().to_path_buf();
 
     Command::new("git")
         .args(["init", "-b", "main"])
@@ -1708,7 +1734,7 @@ async fn test_merge_retries_after_pre_commit_changes() {
         .or_fail("unexpected error");
 
     let config = create_test_config_with(OrchestratorConfig {
-        resolve_command: Some("sh merge-resolver.sh".to_string()),
+        resolve_command: Some("sh .git/merge-resolver.sh".to_string()),
         ..Default::default()
     });
     let mut manager =
@@ -1771,7 +1797,7 @@ async fn test_merge_retries_after_pre_commit_changes() {
         std::fs::set_permissions(&hook_path, perms).or_fail("unexpected error");
     }
 
-    let resolver_script = repo_root.join("merge-resolver.sh");
+    let resolver_script = repo_root.join(".git/merge-resolver.sh");
     let script_contents = format!(
         "#!/bin/sh\nset -e\nROOT=\"$(pwd)\"\n\
             cd \"{}\"\n\
