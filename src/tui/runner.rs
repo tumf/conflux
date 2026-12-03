@@ -19,7 +19,10 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-use super::command_handlers::{handle_tui_command, TuiCommandContext};
+use super::command_handlers::{run_command_frame, TuiCommandContext};
+use super::delete_lifecycle::{
+    frame_input, leave_frame_loop, DeleteLifecycle, DeleteQuitGate, FrameEnd, KeyRoute,
+};
 use super::events::{LogEntry, OrchestratorEvent, TuiCommand, TuiRefreshObservation};
 use super::key_handlers::{handle_key_event, KeyEventContext};
 use super::lifecycle::TuiLifecycleSnapshot;
@@ -163,6 +166,10 @@ fn should_apply_event_to_tui_reducer(event: &crate::events::ExecutionEvent) -> b
         // commit. It never changes the canonical `applying` display status.
         ExecutionEvent::ApplyCommitPhase { .. } => true,
 
+        // The reducer holds the latest Acceptance provenance the details popup
+        // renders. Presentation only; no display status changes with it.
+        ExecutionEvent::AcceptanceSettled { .. } => true,
+
         // Presentation-only or unrelated TUI events do not affect reducer display state.
         ExecutionEvent::ApplyCommitOutput { .. }
         | ExecutionEvent::ApplyOutput { .. }
@@ -245,7 +252,7 @@ pub(crate) async fn sync_reducer_display_caches(
     if !should_apply_event_to_tui_reducer(event) {
         return;
     }
-    let (display_map, archived, blocker_views, error_details, apply_operations) = {
+    let (display_map, archived, blocker_views, error_details, apply_operations, provenance) = {
         let state = shared_state.read().await;
         (
             state.all_display_statuses(),
@@ -258,6 +265,7 @@ pub(crate) async fn sync_reducer_display_caches(
             state.all_blocker_views(),
             state.all_error_details(),
             state.all_apply_operation_labels(),
+            state.all_acceptance_provenance(),
         )
     };
     app.apply_display_statuses_from_reducer(&display_map);
@@ -270,6 +278,9 @@ pub(crate) async fn sync_reducer_display_caches(
     // never observed the failure event itself, so the row can still name its
     // failure after the matching log entry has been evicted.
     app.apply_error_details_from_reducer(&error_details);
+    // Presentation-only: the details popup renders who decided the latest
+    // Acceptance settlement and about which candidate.
+    app.apply_acceptance_provenance_from_reducer(&provenance);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -534,8 +545,14 @@ async fn run_tui_loop(
     // Create shared stagger state for all AI commands (worktree, apply, archive, acceptance)
     use crate::ai_command_runner::{AiCommandRunner, SharedStaggerState};
     let shared_stagger_state: SharedStaggerState = Arc::new(tokio::sync::Mutex::new(None));
-    let ai_runner =
+    // The one writer ledger of this owner process. Installed before anything
+    // can spawn, so every run scope and every unscoped runner the TUI builds —
+    // including this one, whose `worktree_command` sessions bypass every run
+    // scope — reports into it.
+    let writer_ledger = crate::ai_command_runner::ManagedWriterLedger::for_owner_process();
+    let mut ai_runner =
         AiCommandRunner::from_orchestrator_config(&config, shared_stagger_state.clone());
+    ai_runner.set_writer_ledger(writer_ledger.clone());
 
     // Two directions, deliberately not one channel.
     //
@@ -642,17 +659,20 @@ async fn run_tui_loop(
     // The TUI adapter and the `/api/v2` adapter drive it through the same
     // run-control service, so neither can start or cancel a run the other
     // cannot see.
-    let supervisor = Arc::new(crate::tui::run_supervisor::TuiRunSupervisor::new(
-        repo_root.clone(),
-        config.clone(),
-        dispatcher.clone(),
-        dynamic_queue.clone(),
-        shared_state.clone(),
-        manual_resolve_counter.clone(),
-        post_archive_action.clone(),
-        upstream_runtime.clone(),
-        graceful_stop_flag.clone(),
-    ));
+    let supervisor = Arc::new(
+        crate::tui::run_supervisor::TuiRunSupervisor::new(
+            repo_root.clone(),
+            config.clone(),
+            dispatcher.clone(),
+            dynamic_queue.clone(),
+            shared_state.clone(),
+            manual_resolve_counter.clone(),
+            post_archive_action.clone(),
+            upstream_runtime.clone(),
+            graceful_stop_flag.clone(),
+        )
+        .with_writer_ledger(writer_ledger.clone()),
+    );
 
     // External SIGINT/SIGTERM become a quit *request* the event loop drains, so
     // they leave through the same bounded shutdown boundary as a keypress
@@ -671,7 +691,10 @@ async fn run_tui_loop(
         Arc::new(
             crate::orchestration::operator_command::LiveRunManagedProcesses::new(move || {
                 scope_owner.run_command_scope()
-            }),
+            })
+            // Writer coverage for the remote editor: every scope the supervisor
+            // ever installed plus every unscoped spawn, never only the live run.
+            .with_writer_ledger(writer_ledger.clone()),
         )
     };
 
@@ -728,6 +751,15 @@ async fn run_tui_loop(
                     },
                     accept_skill_name.clone(),
                     config.get_state_base_dir().map(str::to_string),
+                ),
+            ))
+            // Where `refresh_proposal` reads the source ref and writes the
+            // candidate: the same project root and managed-worktree layout the
+            // Acceptance admission port above resolves.
+            .with_candidate_worktrees(Arc::new(
+                crate::orchestration::operator_command::WorktreeBaseDirCandidates::new(
+                    repo_root.clone(),
+                    acceptance_worktree_base_dir.clone(),
                 ),
             )),
         )
@@ -798,8 +830,20 @@ async fn run_tui_loop(
     // One worktree service for this repository, for the same reason: it owns the
     // repository mutation guard, and two instances would be two guards that
     // cannot see each other's in-flight deletion.
-    let worktree_service =
-        crate::tui::command_handlers::build_worktree_service(&repo_root, &config, &tx);
+    //
+    // Configured-command worktree sessions live for the whole TUI process: the
+    // registry owns its own run-command scope, runs the TUI's own runner clone
+    // (same stagger, retry policy, and process-group handling), and is probed
+    // by the shared service so a running session's worktree cannot be deleted
+    // from either frontend.
+    let worktree_sessions =
+        crate::worktree_ops::session::WorktreeSessionRegistry::new(ai_runner.clone());
+    let worktree_service = crate::tui::command_handlers::build_worktree_service_with_sessions(
+        &repo_root,
+        &config,
+        &tx,
+        worktree_sessions.clone(),
+    );
 
     // Bind `/api/v2` command delegation to the shared application services.
     //
@@ -814,25 +858,47 @@ async fn run_tui_loop(
         // worktrees exist and which opaque IDs address them. It is wired to the
         // *same* service the TUI commands through, so a remote delete and a
         // keypress contend for one guard rather than racing through two.
+        let remote_worktrees = Arc::new(
+            crate::web::remote_control_api::worktrees::RemoteWorktreeOperations::new(
+                worktree_service.clone(),
+                Arc::new(crate::web::remote_control_api::worktrees::WorktreeRegistry::new()),
+                repo_root.clone(),
+            ),
+        );
         let worktree_port: Arc<dyn crate::web::remote_control_api::worktrees::WorktreeOperations> =
-            Arc::new(
-                crate::web::remote_control_api::worktrees::RemoteWorktreeOperations::new(
-                    worktree_service.clone(),
-                    Arc::new(crate::web::remote_control_api::worktrees::WorktreeRegistry::new()),
-                    repo_root.clone(),
-                ),
-            );
+            remote_worktrees.clone();
 
         let runtime = ws.remote_control();
+        // Session state events are presentation events on the same projection:
+        // they take a sequence and never move the revision.
+        worktree_sessions.set_event_sink(Arc::new(
+            crate::web::remote_control_api::worktree_sessions::ProjectionSessionEvents::new(
+                runtime.projection(),
+            ),
+        ));
+        let session_port: Arc<
+            dyn crate::web::remote_control_api::worktree_sessions::WorktreeSessionOperations,
+        > = Arc::new(
+            crate::web::remote_control_api::worktree_sessions::RemoteSessionOperations::new(
+                worktree_sessions.clone(),
+                remote_worktrees,
+                worktree_service.clone(),
+                repo_root.clone(),
+                config.get_worktree_command().map(str::to_string),
+            )
+            .await,
+        );
         runtime
             .bind(Arc::new(
                 crate::web::remote_control_api::executor::SharedServiceExecutor::new(
                     application.clone(),
                     ws.clone(),
                 )
-                .with_worktrees(worktree_port.clone()),
+                .with_worktrees(worktree_port.clone())
+                .with_worktree_sessions(session_port.clone()),
             ))
             .await;
+        runtime.bind_worktree_sessions(session_port);
         runtime.bind_worktrees(worktree_port).await;
         // The same gate a keypress takes. Binding it is what turns `/api/v2`
         // admission from "atomic for the record" into "serialized through
@@ -1086,17 +1152,33 @@ async fn run_tui_loop(
 
     publish_lifecycle_state(&app);
 
-    loop {
+    // The runner-owned deletion slot and its quit gate. A confirmed deletion
+    // runs on the slot's own task; the frame keeps drawing and reading keys.
+    let mut deletes = DeleteLifecycle::new();
+    let mut gate = DeleteQuitGate::new();
+
+    // Every exit from the frame loop carries its reason out as a value, so the
+    // single exit barrier below can join an in-flight deletion first.
+    let frame_exit: std::io::Result<()> = loop {
         // Increment spinner frame for animation (updates every 100ms)
         app.spinner_frame = (app.spinner_frame + 1) % SPINNER_CHARS.len();
 
-        // Draw the UI
-        terminal.draw(|frame| render(frame, &mut app))?;
+        // Draw the UI, then handle events with timeout. The three fallible
+        // terminal calls are made in one place; an error leaves through the
+        // exit barrier instead of returning past a live deletion.
+        let input = match frame_input(
+            || terminal.draw(|frame| render(frame, &mut app)).map(|_| ()),
+            || event::poll(Duration::from_millis(100)),
+            event::read,
+        ) {
+            Ok(input) => input,
+            Err(io) => break Err(io),
+        };
 
-        // Handle events with timeout
-        if event::poll(Duration::from_millis(100))? {
-            match event::read()? {
-                Event::Key(key) if key.kind == KeyEventKind::Press => {
+        match input {
+            Some(Event::Key(key)) if key.kind == KeyEventKind::Press => {
+                // While a quit waits for a deletion, every key is suppressed.
+                if let KeyRoute::Deliver = gate.route_key(&key) {
                     // Create context for key event handling
                     let mut key_ctx = KeyEventContext {
                         app: &mut app,
@@ -1132,25 +1214,25 @@ async fn run_tui_loop(
                     apply_pending_mark_writes(&mut app, &operator_service).await;
 
                     // Check if app should quit (set by Ctrl+C)
-                    if app.should_quit {
-                        break;
+                    if let FrameEnd::Exit = gate.end_of_frame(&mut app, false, &deletes) {
+                        break Ok(());
                     }
                 }
-                Event::Mouse(mouse) => {
-                    match mouse.kind {
-                        MouseEventKind::ScrollUp => {
-                            // Scroll logs up (show older entries) - 3 lines at a time
-                            app.scroll_logs_up(3);
-                        }
-                        MouseEventKind::ScrollDown => {
-                            // Scroll logs down (show newer entries) - 3 lines at a time
-                            app.scroll_logs_down(3);
-                        }
-                        _ => {}
-                    }
-                }
-                _ => {}
             }
+            Some(Event::Mouse(mouse)) => {
+                match mouse.kind {
+                    MouseEventKind::ScrollUp => {
+                        // Scroll logs up (show older entries) - 3 lines at a time
+                        app.scroll_logs_up(3);
+                    }
+                    MouseEventKind::ScrollDown => {
+                        // Scroll logs down (show newer entries) - 3 lines at a time
+                        app.scroll_logs_down(3);
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
         }
 
         // Authoritative deliveries from the process-lifetime dispatch owner —
@@ -1177,8 +1259,9 @@ async fn run_tui_loop(
         // TUI command submissions. The coordinator work runs off this loop, so
         // neither the application gate nor a termination waiter is ever awaited
         // inside event processing or rendering; accepted outcomes return through
-        // the authoritative dispatch above.
-        while let Ok(cmd) = cmd_rx.try_recv() {
+        // the authoritative dispatch above. A finished deletion is applied here
+        // once; an unfinished one is never awaited.
+        {
             let mut cmd_ctx = TuiCommandContext {
                 app: &mut app,
                 tx: &tx,
@@ -1186,11 +1269,15 @@ async fn run_tui_loop(
                 submissions: &submission_tx,
                 feedback: &feedback_tx,
                 worktree_service: &worktree_service,
+                deletes: &deletes,
             };
-
-            if let Err(e) = handle_tui_command(cmd, &mut cmd_ctx, &shared_state).await {
-                app.add_log(LogEntry::error(format!("Command handling error: {}", e)));
-            }
+            run_command_frame(
+                &mut cmd_rx,
+                &mut cmd_ctx,
+                &shared_state,
+                gate.is_quiescing(),
+            )
+            .await;
         }
 
         // Wording for commands the worker settled since the last frame. The
@@ -1212,33 +1299,49 @@ async fn run_tui_loop(
         publish_lifecycle_state(&app);
 
         // An external SIGINT/SIGTERM is drained here as an ordinary quit
-        // request, so it reaches the same cleanup below that a keypress does.
-        if external_shutdown.is_requested() {
-            app.should_quit = true;
+        // request, so it reaches the same gate — and the same cleanup below —
+        // that a keypress does.
+        if let FrameEnd::Exit =
+            gate.end_of_frame(&mut app, external_shutdown.is_requested(), &deletes)
+        {
+            break Ok(());
         }
+    };
 
-        if app.should_quit {
-            break;
+    // The single way out: join any in-flight deletion, then — unless the frame
+    // loop ended on a terminal I/O error — run the ordered owner cleanup.
+    leave_frame_loop(frame_exit, &mut deletes, &mut app, || async move {
+        // Cleanup: cancel all TUI-scoped tasks and force-stop local orchestration launched by this TUI.
+        cancel_token.cancel();
+
+        // Wait for tasks to finish gracefully. Remote mode has no local orchestrator handle here;
+        // remote server-side work is stopped only by explicit Stop/ForceStop commands.
+        refresh_handle.abort();
+        // Owner shutdown terminates and reaps every configured-command session
+        // through the runner's own cancellation path, under one bounded deadline,
+        // before the listeners close. Scheduler stop never reaches here.
+        let session_cleanup = worktree_sessions
+            .shutdown(crate::worktree_ops::session::SHUTDOWN_DEADLINE)
+            .await;
+        if !session_cleanup.is_quiescent() {
+            warn!(
+                "worktree sessions were not all confirmed terminated at shutdown: {}",
+                session_cleanup.diagnostics()
+            );
         }
-    }
-
-    // Cleanup: cancel all TUI-scoped tasks and force-stop local orchestration launched by this TUI.
-    cancel_token.cancel();
-
-    // Wait for tasks to finish gracefully. Remote mode has no local orchestrator handle here;
-    // remote server-side work is stopped only by explicit Stop/ForceStop commands.
-    refresh_handle.abort();
-    // Remote mode has no local run, so the supervisor holds no handle and no
-    // scope and this is a no-op: closing a remote TUI client still sends no stop.
-    //
-    // The outcome is not discarded. Cleanup that could not prove the owned
-    // process groups empty means detached descendants may still be mutating the
-    // managed worktree, and reporting a clean exit there would tell the operator
-    // the opposite of what happened.
-    supervisor
-        .shutdown_run(LOCAL_ORCHESTRATOR_SHUTDOWN_GRACE)
-        .await
-        .into_exit_result()
+        // Remote mode has no local run, so the supervisor holds no handle and no
+        // scope and this is a no-op: closing a remote TUI client still sends no stop.
+        //
+        // The outcome is not discarded. Cleanup that could not prove the owned
+        // process groups empty means detached descendants may still be mutating the
+        // managed worktree, and reporting a clean exit there would tell the operator
+        // the opposite of what happened.
+        supervisor
+            .shutdown_run(LOCAL_ORCHESTRATOR_SHUTDOWN_GRACE)
+            .await
+            .into_exit_result()
+    })
+    .await
 }
 
 #[cfg(test)]

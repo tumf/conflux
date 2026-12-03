@@ -130,24 +130,25 @@ impl AppState {
 
     /// Transition to `AppExecutionMode::Select` if no active changes remain.
     ///
-    /// "Active" means any change is still in a processing queue status:
-    /// Queued, Blocked, Applying, Accepting, Archiving, Resolving, or ResolveWait.
+    /// "Active" is the shared lifecycle vocabulary
+    /// ([`is_active_status`](crate::orchestration::operator_command::is_active_status):
+    /// preparing, applying, accepting, rejecting, archiving, resolving) plus
+    /// exactly the TUI-only waits `queued`, `blocked`, and `resolve pending`.
+    /// Presentation only: Core admission and the row reducer stay authoritative.
     pub(crate) fn try_transition_to_select(&mut self) {
+        self.try_transition_to_select_at(std::time::Instant::now());
+    }
+
+    /// [`AppState::try_transition_to_select`] at an injected instant.
+    pub(crate) fn try_transition_to_select_at(&mut self, now: std::time::Instant) {
         if !matches!(self.execution_mode, AppExecutionMode::Running) {
             return;
         }
 
         let has_active = self.changes.iter().any(|c| {
-            matches!(
-                c.display_status_cache.as_str(),
-                "queued"
-                    | "blocked"
-                    | "applying"
-                    | "accepting"
-                    | "archiving"
-                    | "resolving"
-                    | "resolve pending"
-            )
+            let status = c.display_status_cache.as_str();
+            crate::orchestration::operator_command::is_active_status(status)
+                || matches!(status, "queued" | "blocked" | "resolve pending")
         });
 
         if !has_active {
@@ -155,9 +156,7 @@ impl AppState {
             self.execution_mode = AppExecutionMode::Select;
             self.current_change = None;
             self.stop_mode = StopMode::None;
-            if let Some(started) = self.orchestration_started_at {
-                self.orchestration_elapsed = Some(started.elapsed());
-            }
+            self.freeze_run_elapsed_at(now);
             self.add_log(LogEntry::success("All changes processed successfully"));
         }
     }
@@ -177,14 +176,17 @@ impl AppState {
     /// frontend already applied the stop) still reconciles mode state, but must
     /// not append a duplicate terminal message.
     pub(crate) fn handle_stopped(&mut self) {
+        self.handle_stopped_at(std::time::Instant::now());
+    }
+
+    /// [`AppState::handle_stopped`] at an injected instant.
+    pub(crate) fn handle_stopped_at(&mut self, now: std::time::Instant) {
         let already_stopped = matches!(self.execution_mode, AppExecutionMode::Stopped);
         self.reset_analysis_log_dedupe();
         self.execution_mode = AppExecutionMode::Stopped;
         self.current_change = None;
         self.stop_mode = StopMode::None;
-        if let Some(started) = self.orchestration_started_at {
-            self.orchestration_elapsed = Some(started.elapsed());
-        }
+        self.freeze_run_elapsed_at(now);
 
         // Close the active interval of every run that was still timing, through
         // the same centralized idempotent pause a status transition uses. The
@@ -195,7 +197,7 @@ impl AppState {
         // synchronization close the interval exactly once between them, in
         // either order.
         for change in &mut self.changes {
-            change.pause_active_interval();
+            change.pause_active_interval_at(now);
         }
         if !already_stopped {
             self.add_log(LogEntry::warn("Processing stopped"));
@@ -583,5 +585,402 @@ mod tests {
             2,
             "a later run owns its own terminal stop message"
         );
+    }
+
+    /// Bounded proof for `unify-tui-select-activity`: the design inventory rows
+    /// A/W/RS/RF/T/N/S. Every test here is prefixed `try_transition_to_select`
+    /// so `cargo test --lib try_transition_to_select` selects exactly them.
+    mod select_activity {
+        use super::*;
+        use crate::orchestration::operator_command::{OperatorMode, ACTIVE_STATUSES};
+        use crate::tui::types::ViewMode;
+        use ratatui::backend::TestBackend;
+        use ratatui::buffer::Buffer;
+        use ratatui::Terminal;
+
+        const GLOBAL_SUCCESS: &str = "All changes processed successfully";
+        const PREFIX: &str = "zz-test-only-select-activity";
+        const EXPECTED_ACTIVE: [&str; 6] = [
+            "preparing",
+            "applying",
+            "accepting",
+            "rejecting",
+            "archiving",
+            "resolving",
+        ];
+        const TUI_WAITS: [&str; 3] = ["queued", "blocked", "resolve pending"];
+        const INACTIVE: [&str; 8] = [
+            "not queued",
+            "merge wait",
+            "archived",
+            "merged",
+            "pushed",
+            "rejected",
+            "error",
+            "unknown",
+        ];
+        const NON_RUNNING: [AppExecutionMode; 4] = [
+            AppExecutionMode::Select,
+            AppExecutionMode::Stopping,
+            AppExecutionMode::Stopped,
+            AppExecutionMode::Error,
+        ];
+        const FIXTURE_LOG: &str = "fixture-select-activity-log";
+
+        fn id(suffix: &str) -> String {
+            format!("{PREFIX}-{suffix}")
+        }
+
+        /// Remaining-row statuses: the shared active set followed by the TUI waits.
+        fn holding_statuses() -> Vec<&'static str> {
+            assert_eq!(
+                ACTIVE_STATUSES, EXPECTED_ACTIVE,
+                "the shared active vocabulary changed; review this inventory"
+            );
+            ACTIVE_STATUSES
+                .iter()
+                .chain(TUI_WAITS.iter())
+                .copied()
+                .collect()
+        }
+
+        /// Fixture ids must never resolve to a real proposal: the resolve
+        /// handler reads task progress for the resolver id.
+        fn assert_fixture_ids_absent(app: &AppState) {
+            for change in &app.changes {
+                assert!(change.id.starts_with(PREFIX));
+                let dir = std::path::Path::new("openspec/changes").join(&change.id);
+                assert!(
+                    !dir.exists(),
+                    "fixture id must be absent: {}",
+                    dir.display()
+                );
+            }
+        }
+
+        /// A Running app whose run opened at `t0`, with the given extra rows.
+        fn running_app(rows: &[(&str, &str)], stop_mode: StopMode) -> (AppState, Instant) {
+            let changes = rows
+                .iter()
+                .map(|(suffix, _)| create_test_change(&id(suffix), 0, 1))
+                .collect();
+            let mut app = AppState::new(changes);
+            for (change, (_, status)) in app.changes.iter_mut().zip(rows) {
+                change.set_display_status_cache(status);
+            }
+            app.logs.clear();
+            app.web_url = None;
+            app.set_project_path("/projects/conflux");
+            app.view_mode = ViewMode::Changes;
+            app.logs_panel_enabled = true;
+            app.execution_mode = AppExecutionMode::Running;
+            let t0 = Instant::now();
+            app.reset_for_run_at(t0);
+            app.current_change = Some(id("current"));
+            app.stop_mode = stop_mode;
+            app.add_log(LogEntry::info(FIXTURE_LOG));
+            assert_fixture_ids_absent(&app);
+            (app, t0)
+        }
+
+        fn global_success_count(app: &AppState) -> usize {
+            app.logs
+                .iter()
+                .filter(|entry| entry.message == GLOBAL_SUCCESS)
+                .count()
+        }
+
+        fn assert_running_retained(app: &AppState, t0: Instant, stop_mode: StopMode, label: &str) {
+            assert_eq!(app.execution_mode, AppExecutionMode::Running, "{label}");
+            assert_eq!(app.orchestration_started_at, Some(t0), "{label}");
+            assert_eq!(app.orchestration_elapsed, None, "{label}");
+            assert_eq!(app.current_change, Some(id("current")), "{label}");
+            assert_eq!(app.stop_mode, stop_mode, "{label}");
+            assert_eq!(global_success_count(app), 0, "{label}");
+        }
+
+        fn render_buffer(app: &mut AppState, width: u16, height: u16) -> Buffer {
+            let backend = TestBackend::new(width, height);
+            let mut terminal = Terminal::new(backend).expect("terminal init");
+            terminal
+                .draw(|frame| crate::tui::render::render(frame, app))
+                .expect("draw");
+            terminal.backend().buffer().clone()
+        }
+
+        fn row_text(buffer: &Buffer, y: u16, x0: u16, x1: u16) -> String {
+            (x0..x1).map(|x| buffer[(x, y)].symbol()).collect()
+        }
+
+        /// The exact header row (render.rs: header block, inner row y=1).
+        fn header_line(buffer: &Buffer) -> String {
+            row_text(buffer, 1, 0, buffer.area.width)
+        }
+
+        /// The interior of the Logs block: rows strictly between its titled
+        /// top border and its bottom border, columns inside the side borders.
+        /// Panics when the panel is absent, so absence assertions can never
+        /// pass merely because no panel was drawn.
+        fn logs_interior(buffer: &Buffer) -> String {
+            let width = buffer.area.width;
+            let top = (0..buffer.area.height)
+                .find(|&y| {
+                    let line = row_text(buffer, y, 0, width);
+                    line.starts_with('┌') && line.contains(" Logs")
+                })
+                .expect("Logs block top border");
+            let bottom = (top + 1..buffer.area.height)
+                .find(|&y| row_text(buffer, y, 0, width).starts_with('└'))
+                .expect("Logs block bottom border");
+            (top + 1..bottom)
+                .map(|y| row_text(buffer, y, 1, width - 1))
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+
+        enum Resolution {
+            Success,
+            Failure,
+        }
+
+        /// RS/RF fixture: `resolver` is resolving, `other` holds `status` and
+        /// carries an execution mark; the real handler settles the resolver.
+        fn resolve_with_remaining(status: &str, resolution: &Resolution) -> (AppState, Instant) {
+            let (mut app, t0) = running_app(
+                &[("resolver", "resolving"), ("other", status)],
+                StopMode::None,
+            );
+            app.changes[1].selected = true;
+            app.cursor_index = 1;
+            app.set_resolving(&id("resolver"));
+            match resolution {
+                Resolution::Success => app.handle_resolve_completed(id("resolver"), None),
+                Resolution::Failure => {
+                    app.handle_resolve_failed(id("resolver"), "fixture failure".to_string())
+                }
+            }
+            (app, t0)
+        }
+
+        fn assert_resolution_effects(
+            app: &AppState,
+            status: &str,
+            resolution: &Resolution,
+            label: &str,
+        ) {
+            assert_eq!(app.changes.len(), 2, "{label}");
+            assert_eq!(app.changes[1].display_status_cache, status, "{label}");
+            assert!(app.changes[1].selected, "{label}: mark preserved");
+            assert!(!app.changes[0].selected, "{label}");
+            assert_eq!(app.cursor_index, 1, "{label}");
+            let resolver = id("resolver");
+            match resolution {
+                Resolution::Success => {
+                    assert_eq!(app.changes[0].display_status_cache, "merged", "{label}");
+                    assert_eq!(
+                        count_logs(app, &format!("Merge resolved for '{resolver}'")),
+                        1,
+                        "{label}"
+                    );
+                }
+                Resolution::Failure => {
+                    assert_eq!(app.changes[0].display_status_cache, "merge wait", "{label}");
+                    assert_eq!(
+                        count_logs(app, &format!("Failed to resolve merge for '{resolver}'")),
+                        1,
+                        "{label}"
+                    );
+                }
+            }
+        }
+
+        /// Row A: each shared active status alone keeps Running.
+        #[test]
+        fn try_transition_to_select_a_row_active_statuses_hold_running() {
+            let mut covered = 0;
+            for status in ACTIVE_STATUSES {
+                let (mut app, t0) = running_app(&[("other", status)], StopMode::GracefulPending);
+                app.try_transition_to_select();
+                assert_running_retained(&app, t0, StopMode::GracefulPending, status);
+                assert_eq!(app.changes[0].display_status_cache, status);
+                covered += 1;
+            }
+            assert_eq!(covered, EXPECTED_ACTIVE.len());
+        }
+
+        /// Row W: each TUI-only wait alone keeps Running.
+        #[test]
+        fn try_transition_to_select_w_row_tui_waits_hold_running() {
+            let mut covered = 0;
+            for status in TUI_WAITS {
+                let (mut app, t0) = running_app(&[("other", status)], StopMode::GracefulPending);
+                app.try_transition_to_select();
+                assert_running_retained(&app, t0, StopMode::GracefulPending, status);
+                assert_eq!(app.changes[0].display_status_cache, status);
+                covered += 1;
+            }
+            assert_eq!(covered, 3);
+        }
+
+        /// Rows RS/RF: a real resolve success or failure with another holding
+        /// row remaining, before and after Core Running re-adoption.
+        #[test]
+        fn try_transition_to_select_rs_rf_rows_remaining_rows_hold_running() {
+            let mut covered = 0;
+            for resolution in [Resolution::Success, Resolution::Failure] {
+                for status in holding_statuses() {
+                    let (mut app, t0) = resolve_with_remaining(status, &resolution);
+                    let label = format!("{status} (handler)");
+                    assert_running_retained(&app, t0, StopMode::None, &label);
+                    assert_resolution_effects(&app, status, &resolution, &label);
+
+                    app.adopt_core_mode(OperatorMode::Running);
+                    let label = format!("{status} (after Core adoption)");
+                    assert_running_retained(&app, t0, StopMode::None, &label);
+                    assert_resolution_effects(&app, status, &resolution, &label);
+                    covered += 1;
+                }
+            }
+            assert_eq!(covered, 2 * (EXPECTED_ACTIVE.len() + TUI_WAITS.len()));
+        }
+
+        /// Row T: empty and each inactive token keep the existing Select
+        /// transition, exact clock freeze and a single global success log.
+        #[test]
+        fn try_transition_to_select_t_row_inactive_inputs_transition_once() {
+            let mut cases: Vec<Vec<(&str, &str)>> = vec![Vec::new()];
+            cases.extend(INACTIVE.iter().map(|status| vec![("other", *status)]));
+            assert_eq!(cases.len(), 1 + INACTIVE.len());
+            for rows in cases {
+                let label = format!("{rows:?}");
+                let (mut app, t0) = running_app(&rows, StopMode::GracefulPending);
+                let t1 = t0 + Duration::from_secs(7);
+                app.try_transition_to_select_at(t1);
+                assert_eq!(app.execution_mode, AppExecutionMode::Select, "{label}");
+                assert_eq!(app.current_change, None, "{label}");
+                assert_eq!(app.stop_mode, StopMode::None, "{label}");
+                assert_eq!(app.orchestration_started_at, Some(t0), "{label}");
+                assert_eq!(
+                    app.orchestration_elapsed,
+                    Some(Duration::from_secs(7)),
+                    "{label}"
+                );
+                assert_eq!(global_success_count(&app), 1, "{label}");
+
+                app.try_transition_to_select_at(t1 + Duration::from_secs(3));
+                assert_eq!(global_success_count(&app), 1, "{label}: no duplicate");
+                assert_eq!(
+                    app.orchestration_elapsed,
+                    Some(Duration::from_secs(7)),
+                    "{label}"
+                );
+            }
+        }
+
+        /// Row N: outside Running the whole transition is a no-op.
+        #[test]
+        fn try_transition_to_select_n_row_non_running_modes_are_no_ops() {
+            let mut covered = 0;
+            for mode in NON_RUNNING {
+                let statuses = holding_statuses()
+                    .into_iter()
+                    .chain(INACTIVE)
+                    .collect::<Vec<_>>();
+                assert_eq!(statuses.len(), 17);
+                for status in statuses {
+                    let label = format!("{mode:?}/{status}");
+                    let (mut app, t0) =
+                        running_app(&[("other", status)], StopMode::GracefulPending);
+                    app.execution_mode = mode;
+                    app.try_transition_to_select();
+                    assert_eq!(app.execution_mode, mode, "{label}");
+                    assert_eq!(app.current_change, Some(id("current")), "{label}");
+                    assert_eq!(app.stop_mode, StopMode::GracefulPending, "{label}");
+                    assert_eq!(app.orchestration_started_at, Some(t0), "{label}");
+                    assert_eq!(app.orchestration_elapsed, None, "{label}");
+                    assert_eq!(global_success_count(&app), 0, "{label}");
+                    assert_eq!(app.changes[0].display_status_cache, status, "{label}");
+                    covered += 1;
+                }
+            }
+            assert_eq!(covered, 4 * 17);
+        }
+
+        /// Row S: the existing Stopped path with active rows is unchanged, and
+        /// a later Select-return attempt stays a no-op.
+        #[test]
+        fn try_transition_to_select_s_row_stopped_path_is_preserved() {
+            let (mut app, t0) = running_app(
+                &[("a", "applying"), ("b", "preparing"), ("c", "queued")],
+                StopMode::GracefulPending,
+            );
+            for change in &mut app.changes {
+                change.selected = true;
+            }
+            let t1 = t0 + Duration::from_secs(5);
+            app.handle_stopped_at(t1);
+            app.handle_stopped_at(t1 + Duration::from_secs(1));
+            app.try_transition_to_select();
+
+            assert_eq!(app.execution_mode, AppExecutionMode::Stopped);
+            assert_eq!(app.current_change, None);
+            assert_eq!(app.stop_mode, StopMode::None);
+            assert_eq!(app.orchestration_elapsed, Some(Duration::from_secs(6)));
+            assert_eq!(count_logs(&app, "Processing stopped"), 1);
+            assert_eq!(global_success_count(&app), 0);
+            assert!(app.changes.iter().all(|c| c.selected));
+        }
+
+        /// Renderer proof at both character viewports: the T positive control
+        /// renders the exact global success text inside the Logs interior after
+        /// Core Running re-adoption, so its absence for RS/RF preparing and
+        /// rejecting in the same region is discriminating.
+        #[test]
+        fn try_transition_to_select_render_rs_rf_hold_running_with_t_control() {
+            let mut rendered = 0;
+            for (width, height) in [(120u16, 36u16), (80, 24)] {
+                // T control: the last resolver completes with nothing remaining.
+                let (mut control, _) = running_app(&[("resolver", "resolving")], StopMode::None);
+                control.set_resolving(&id("resolver"));
+                control.handle_resolve_completed(id("resolver"), None);
+                assert_eq!(control.execution_mode, AppExecutionMode::Select);
+                let header = header_line(&render_buffer(&mut control, width, height));
+                assert!(header.contains("Ready"), "{width}x{height}: {header}");
+                control.adopt_core_mode(OperatorMode::Running);
+                let buffer = render_buffer(&mut control, width, height);
+                let logs = logs_interior(&buffer);
+                assert!(logs.contains(FIXTURE_LOG), "{width}x{height}:\n{logs}");
+                assert!(logs.contains(GLOBAL_SUCCESS), "{width}x{height}:\n{logs}");
+
+                for resolution in [Resolution::Success, Resolution::Failure] {
+                    for status in ["preparing", "rejecting"] {
+                        let label = format!("{status} {width}x{height}");
+                        let (mut app, _) = resolve_with_remaining(status, &resolution);
+
+                        // Handler-intermediate buffer: not claimed as a real
+                        // operator-visible frame.
+                        let buffer = render_buffer(&mut app, width, height);
+                        let header = header_line(&buffer);
+                        assert!(header.contains("[Running 1]"), "{label}: {header}");
+                        assert!(!header.contains("Ready"), "{label}: {header}");
+                        let logs = logs_interior(&buffer);
+                        assert!(logs.contains(FIXTURE_LOG), "{label}:\n{logs}");
+                        assert!(!logs.contains(GLOBAL_SUCCESS), "{label}:\n{logs}");
+
+                        // After Core adoption the header is a non-discriminating
+                        // control; the log region carries the proof.
+                        app.adopt_core_mode(OperatorMode::Running);
+                        let buffer = render_buffer(&mut app, width, height);
+                        let header = header_line(&buffer);
+                        assert!(header.contains("[Running 1]"), "{label}: {header}");
+                        let logs = logs_interior(&buffer);
+                        assert!(logs.contains(FIXTURE_LOG), "{label}:\n{logs}");
+                        assert!(!logs.contains(GLOBAL_SUCCESS), "{label}:\n{logs}");
+                        rendered += 1;
+                    }
+                }
+            }
+            assert_eq!(rendered, 2 * 2 * 2);
+        }
     }
 }

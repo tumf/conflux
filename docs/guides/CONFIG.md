@@ -94,6 +94,7 @@ Command templates support these placeholders:
 |---|---|---:|---|---|
 | `apply_command` | string | Yes | none | Supports `{change_id}` and `{prompt}` |
 | `apply_escalation_command` | string | No | unset | Used only for late empty-WIP retries |
+| `apply_resume_command` | string | No | unset | Continues the previous Apply session; requires `{session_id}` and `{prompt}`. See [Apply Session Resume](#apply-session-resume) |
 | `apply_stall_diagnose_command` | string | No | unset | Used only before final empty-WIP stall |
 | `archive_command` | string | Yes | none | Supports `{change_id}` |
 | `analyze_command` | string | Yes | none | Supports `{prompt}` |
@@ -128,10 +129,10 @@ Command templates support these placeholders:
 | `propose_command` | string | No | unset | Enables proposal creation command |
 | `worktree_command` | string | No | unset | Enables proposal worktree command |
 | `command_queue_stagger_delay_ms` | integer | No | `2000` | Delay between command starts |
-| `command_queue_max_retries` | integer | No | `2` | Retry count for command failures |
+| `command_queue_max_retries` | integer | No | `2` | Attempt limit for ordinary exits and signal terminations: attempts are numbered from 1 and another one starts only while the current number is below the limit. `0` and `1` disable these retries |
 | `command_queue_retry_delay_ms` | integer | No | `5000` | Delay between command retries |
-| `command_queue_retry_patterns` | string[] | No | built-in regex list | Regexes that trigger retry |
-| `command_queue_retry_if_duration_under_secs` | integer | No | `5` | Retry only for quick failures |
+| `command_queue_retry_patterns` | string[] | No | built-in regex list | Regexes matched against stderr of a numerical nonzero exit. Omitted uses the built-in list; an explicit `[]` disables every retry of numerical exits, fast ones included. See [Command Retries](#command-retries) |
+| `command_queue_retry_if_duration_under_secs` | integer | No | `5` | With a nonempty pattern list, also retry a numerical nonzero exit that took strictly less than this, matched or not. `0` disables the duration rule |
 | `acceptance_max_continues` | integer | No | `10` | CONTINUE verdict retry cap |
 | `command_inactivity_timeout_secs` | integer | No | `900` | `0` disables inactivity timeout |
 | `command_inactivity_kill_grace_secs` | integer | No | `5` | Grace period before force kill |
@@ -142,6 +143,47 @@ Command templates support these placeholders:
 | `command_strict_process_cleanup` | boolean | No | `true` | Sweeps the full process group after completion and verifies that no members remain |
 | `lifecycle_integration` | object | No | unset | External lifecycle adapter (observability only) |
 | `judge_commands` | object | No | unset | Purpose-scoped judge commands (shadow observers only) |
+
+### Apply Session Resume
+
+`apply_resume_command` is an optional alternative to `apply_command` that continues the previous Apply agent session of the same change instead of starting a new one, which saves the agent re-exploring the repository on a repair iteration. It supports `{session_id}`, `{change_id}` and `{prompt}`; `{session_id}` and `{prompt}` are required.
+
+```jsonc
+"apply_resume_command": "claude --dangerously-skip-permissions --verbose --output-format stream-json --resume {session_id} -p '{prompt}'"
+```
+
+This is the template `apply_command` plus `--resume {session_id}`. The resume command must keep the same flags and model selection as `apply_command`: a missing permission flag can cause permission denials, and a missing `--output-format stream-json` yields no session id.
+
+If apply_resume_command cannot continue a session, Conflux falls back to apply_command.
+
+- A normal Apply dispatch resumes only when the previous one succeeded, had no permission denial, was not an empty-WIP iteration, and printed a session id (for a resumed dispatch, the same id it was given). The workspace path and `proposal.md` must also be unchanged. Otherwise the dispatch uses `apply_command` with the full prompt.
+- Only Claude Code's stream-json `system`/`init` event is recognized as the session id today. Other harnesses never resume.
+- A resume that fails is one ordinary Apply failure, and the change does not resume again until its retry reset. A resume that succeeds without an id stays a success; the next dispatch is fresh.
+- Transport retries are conditional: a non-zero exit is retried only when it is fast (`retry_if_duration_under_secs`) or matches a retry pattern, as for every command.
+- Resume runs at most three times in a row; the next dispatch is fresh.
+- A malformed key (missing `{session_id}` or `{prompt}`) is ignored with a warning; it never stops startup or a run.
+- Escalation and stall-diagnosis dispatches never resume, and Acceptance always starts a new session.
+- Resume state lives only in memory and is never persisted, but the expanded command, including the session id, appears in command logs.
+
+### Command Retries
+
+A completed command that exits on its own is retried by one rule, whichever
+caller ran it, while its attempt number (counted from 1) is below
+`command_queue_max_retries`:
+
+| How the child ended | Retried |
+|---|---|
+| Exit code `0` | Never |
+| Numerical nonzero exit, effective pattern list nonempty | When a `command_queue_retry_patterns` regex matches stderr, or the attempt took strictly less than `command_queue_retry_if_duration_under_secs` |
+| Numerical nonzero exit, `command_queue_retry_patterns: []` | Never, however fast it failed or whatever it printed |
+| Genuine Unix signal termination | Yes, independently of the patterns and the threshold |
+
+A shell-encoded `128 + signal` value such as `137` is a numerical exit, not a
+signal. A stop, shutdown, or runtime limit is never retried as a signal, even
+though it ends the process with one. An inactivity timeout follows
+`command_inactivity_timeout_max_retries` only; the legacy queue streaming helper
+does not retry an inactivity kill at all. The retry notice keeps its historical
+`crash` label for every admitted non-inactivity retry.
 
 ## Storage Roots
 
@@ -380,7 +422,7 @@ Unlike the `stall_detection` escalation keys, the two policy values carry positi
 }
 ```
 
-Scope: `apply_command`, `apply_escalation_command`, `apply_stall_diagnose_command`, `archive_command`, `analyze_command`, `acceptance_command`, `acceptance_escalation_command`, `resolve_command`, and `worktree_command`.
+Scope: `apply_command`, `apply_escalation_command`, `apply_resume_command`, `apply_stall_diagnose_command`, `archive_command`, `analyze_command`, `acceptance_command`, `acceptance_escalation_command`, `resolve_command`, and `worktree_command`.
 
 Values expand at command-spawn time from the Conflux parent process environment. Supported forms are `$VAR` and `${VAR}`. Unset variables expand to an empty string. Conflux does not run a shell while expanding `envs`; command substitution, backticks, globbing, and shell parameter operators such as `${VAR:-default}` are not supported.
 

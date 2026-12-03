@@ -44,8 +44,12 @@ enum MergeBehavior {
 #[derive(Debug, Clone)]
 enum PushBehavior {
     Succeed,
-    Reject { porcelain: String },
+    Reject {
+        porcelain: String,
+    },
     FailWithoutRefStatus,
+    /// The push reached the remote, then the bounded child timed out.
+    LandThenTimeout,
 }
 
 #[derive(Debug, Default)]
@@ -543,6 +547,16 @@ impl UpstreamGit for FakeGit {
                 exit_success: false,
                 porcelain_stdout: String::new(),
             }),
+            PushBehavior::LandThenTimeout => {
+                let head = inner.head.clone();
+                inner
+                    .remote_refs
+                    .insert(format!("{}/{}", remote, branch), head);
+                Err(UpstreamPortError::new(
+                    "git push",
+                    "timed out after 600s; the git child was terminated and reaped",
+                ))
+            }
         }
     }
 
@@ -1885,6 +1899,35 @@ async fn per_change_upstream_confirms_an_interrupted_push_without_pushing_again(
         0,
         "retry must observe the remote before pushing again"
     );
+}
+
+/// A timed-out push has an unknown remote outcome; the next publication must
+/// re-observe the remote and confirm a push that already landed.
+#[tokio::test]
+async fn upstream_network_git_push_timeout_that_landed_is_confirmed_without_repush() {
+    let mut h = harness();
+    h.git
+        .lock()
+        .push_behaviors
+        .push_back(PushBehavior::LandThenTimeout);
+    h.git.integrate_change("alpha");
+    h.coordinator
+        .record_publication_intent("alpha")
+        .await
+        .unwrap();
+
+    let first = h.coordinator.publish_change("alpha").await;
+    assert!(
+        first.is_err(),
+        "the timed-out push surfaces as a port error"
+    );
+
+    let second = h.coordinator.publish_change("alpha").await.unwrap();
+    assert_eq!(
+        second,
+        PublicationOutcome::AlreadyConfirmed { head: h.git.head() }
+    );
+    assert_eq!(h.git.push_calls(), 1, "a landed push must not be repeated");
 }
 
 #[tokio::test]

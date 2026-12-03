@@ -194,7 +194,7 @@ Defines the configuration file format, agent command templates, and settings for
 
 ### Requirement: JSONC 形式のサポート
 
-設定ファイルは JSON with Comments (JSONC) 形式をサポートしなければならない (MUST)。
+設定ファイルは JSON with Comments (JSONC) 形式をサポートしなければならない (MUST)。コメントと末尾カンマの除去は文字列リテラルの外側だけに適用し、文字列の中身（`,}`、`,]`、エスケープされた引用符を含む）を一切書き換えてはならない (MUST NOT)。
 
 #### Scenario: コメント付き設定ファイルの解析
 
@@ -216,6 +216,17 @@ Defines the configuration file format, agent command templates, and settings for
   }
   ```
 - **THEN** 末尾カンマは無視され、設定が正常に読み込まれる
+
+#### Scenario: 文字列の中のカンマは保持される
+
+- **WHEN** 設定ファイルに以下の内容が含まれる:
+  ```jsonc
+  {
+    "apply_command": "cp tasks.md{.orig,} && echo [a, ]",
+  }
+  ```
+- **THEN** 末尾カンマだけが除去される
+- **AND** `apply_command` は `cp tasks.md{.orig,} && echo [a, ]` のまま読み込まれる
 
 ### Requirement: フックコマンドの設定
 
@@ -288,7 +299,7 @@ Defines the configuration file format, agent command templates, and settings for
 | `{completed_tasks}` | `OPENSPEC_COMPLETED_TASKS` | Completed tasks for current change |
 | `{total_tasks}` | `OPENSPEC_TOTAL_TASKS` | Total tasks for current change |
 | `{apply_count}` | `OPENSPEC_APPLY_COUNT` | Number of apply executions for current change |
-| `{status}` | `OPENSPEC_STATUS` | Finish status (for on_finish: completed/iteration_limit/cancelled) |
+| `{status}` | `OPENSPEC_STATUS` | Finish status (for on_finish: completed/iteration_limit/cancelled/completed_with_errors/blocked) |
 | `{error}` | `OPENSPEC_ERROR` | Error message (for on_error hook) |
 | N/A | `OPENSPEC_DRY_RUN` | Whether running in dry-run mode |
 
@@ -304,6 +315,14 @@ Defines the configuration file format, agent command templates, and settings for
 - **GIVEN** `hooks.post_apply.command` が `echo 'Apply #{apply_count} for {change_id}'` に設定されている
 - **WHEN** change `fix-bug` に対して2回目の `post_apply` が実行される
 - **THEN** 出力は `Apply #2 for fix-bug` となる
+
+#### Scenario: on_finish status follows the finite run result
+
+- **GIVEN** `hooks.on_finish` is configured for a `cflx run` invocation and no Apply iteration limit was recorded
+- **WHEN** the scheduler reports Completed, Stopped, CompletedWithErrors or BlockedOrStalled
+- **THEN** `{status}` and `OPENSPEC_STATUS` are `completed`, `cancelled`, `completed_with_errors` or `blocked` respectively
+- **AND** a recorded Apply iteration limit keeps `iteration_limit` with its exact count regardless of the report
+- **AND** a run in which every requested change is rejected at start keeps `completed`, because no scheduler report other than Completed is produced for it
 
 ### Requirement: Configuration Template Structure
 
@@ -465,21 +484,29 @@ The system SHALL validate approval by checking for the presence of the `approved
 
 ### Requirement: Max Iterations Configuration
 
-The configured `max_iterations` value SHALL be enforced by one per-change active-run cumulative Apply-dispatch counter shared by CLI, TUI, and remote-controlled worktree execution. Explicit retry, queue intent, and scheduler wake-up inside that active run SHALL NOT reset or replace its counter. A later scheduler boundary admitted after the prior boundary closes SHALL create fresh active-run state and a fresh counter from current workspace and Git evidence. A fresh process SHALL do the same; no log, API snapshot, local-state file, or durable retry artifact SHALL restore the prior counter.
+The configured `max_iterations` value SHALL be enforced by one per-change cumulative Apply-dispatch counter owned by the scheduler boundary and shared by CLI, TUI, and remote-controlled worktree execution. Ordinary queue intent, execution marks, mark settlement, dequeue followed by requeue, acceptance-stall retry, queue reconciliation, and scheduler wake-up SHALL NOT reset or replace that counter. Only an accepted, state-changing explicit retry of a settled terminal Error, delivered as one target-specific terminal-error explicit-retry edge, SHALL release that change's counter, and it SHALL do so exactly once per accepted command. A later scheduler boundary or a fresh process SHALL create a fresh counter from current workspace and Git evidence; no log, API snapshot, local-state file, or durable retry artifact SHALL restore the prior counter.
 
 #### Scenario: Configure max iterations in config file
 
 - **GIVEN** `.cflx.jsonc` contains `"max_iterations": 100`
 - **WHEN** one change enters Apply through any executable frontend
-- **THEN** that change starts no more than 100 configured Apply-agent dispatches during the active run
+- **THEN** that change starts no more than 100 configured Apply-agent dispatches per counter
 - **AND** another change owns an independent total
 
-#### Scenario: Retry cannot replenish the active counter
+#### Scenario: Non-retry intent cannot replenish the counter
 
-- **GIVEN** one change has exhausted its Apply-dispatch counter in an active scheduler boundary
-- **WHEN** an operator requests retry, queue addition, or scheduler wake-up for that change before the boundary closes
-- **THEN** the active counter remains exhausted and unchanged
-- **AND** no replacement Apply budget is created for that boundary
+- **GIVEN** one change has spent Apply dispatches in a live scheduler boundary
+- **WHEN** an operator marks it, adds it to the queue, dequeues and requeues it, retries an acceptance stall, or the scheduler wakes
+- **THEN** the counter is unchanged and any failed-dependency marker is retained
+- **AND** no automatic path redispatches a settled terminal Error
+
+#### Scenario: Explicit terminal-error retry opens one fresh counter
+
+- **GIVEN** a change settled into terminal Error in a live scheduler boundary
+- **WHEN** individual retry, bulk retry, Start-selected retry, or the per-target terminal-error queue alias is accepted
+- **THEN** exactly one terminal-error explicit-retry edge is published for that change
+- **AND** the scheduler releases that change's counter and ephemeral failed classification once
+- **AND** dependents remain blocked until repository and dependency evidence resolves
 
 #### Scenario: Later scheduler boundary receives a fresh counter
 
@@ -492,38 +519,45 @@ The configured `max_iterations` value SHALL be enforced by one per-change active
 
 ### Requirement: Iteration Limit Finish Status
 
-When one change exhausts its positive per-change Apply-dispatch budget, the sole budget owner SHALL record a typed `iteration_limit` outcome with the change ID, exact cumulative attempts, and configured maximum. CLI, TUI, and remote-controlled worktree run boundaries SHALL preserve that evidence through their existing sole finish-hook attempt. In a command-capable boundary, shared operator admission SHALL treat the record as a retry gate only while the owning scheduler task reports live through `RunSchedulerPort::is_running()`. The existing task handle SHALL remain live through the finish-hook attempt and terminal publication; task exit SHALL retire the gate without clearing the record or adding a separate closing barrier. A later admission SHALL NOT notify the exited scheduler.
+When one change exhausts its positive per-change Apply-dispatch budget, the sole budget owner SHALL record a typed `iteration_limit` outcome with the change ID, exact cumulative attempts **for the counter that was exhausted**, and configured maximum. A record not consumed by an accepted explicit retry SHALL remain available to the existing sole finish-hook owner through its attempt; hook failure SHALL NOT consume it. An accepted explicit retry may consume the old record before the run tail, so a later finish-hook SHALL NOT report that consumed record as a still-current iteration limit. The record SHALL prevent further automatic dispatch inside the invocation that exhausted the budget. After that invocation settles as terminal Error, an unconsumed record SHALL remain observational: it SHALL NOT block a later explicit retry while the scheduler task remains live, and only explicit retry SHALL consume it. No durable blocker SHALL be created.
 
 #### Scenario: All frontends preserve typed iteration-limit ownership
 
 - **GIVEN** the same per-change budget is exhausted through CLI, TUI, or remote-controlled execution
 - **WHEN** the outcome crosses the respective run boundary
 - **THEN** each boundary preserves `iteration_limit`
-- **AND** the sole `on_finish` owner receives the exact cumulative Apply count
+- **AND** when the first recorded limit has not been consumed by an accepted explicit retry, the sole `on_finish` owner receives its exact Apply count for the exhausted counter
+- **AND** any additional exhausted changes are not claimed to be independently reported by this first-record finish hook
 - **AND** no inner and outer owner invoke `on_finish` twice
 
-#### Scenario: Active evidence survives until finish-hook ownership completes
+#### Scenario: Unconsumed evidence survives to finish-hook ownership
 
-- **GIVEN** an active boundary recorded typed iteration-limit evidence
-- **WHEN** its finish hook is still pending or running
-- **THEN** the record remains available to the finish-hook owner
-- **AND** command-capable retry admission still treats the owning boundary as limited
+- **GIVEN** an invocation recorded typed iteration-limit evidence and no explicit retry consumed it
+- **WHEN** the sole finish hook is pending or running
+- **THEN** the record stays available to that owner through its attempt
+- **AND** the settled error is not automatically redispatched
 
-#### Scenario: Hook failure does not make the gate permanent
+#### Scenario: Explicit retry consumes the prior evidence
 
-- **GIVEN** the finish-hook owner observed typed iteration-limit evidence
+- **GIVEN** an invocation recorded typed iteration-limit evidence and settled as terminal Error
+- **AND** the persistent scheduler task remains live
+- **WHEN** an explicit retry of that settled error is accepted
+- **THEN** the prior record is consumed with the terminal Error and the next invocation receives a fresh budget
+- **AND** a later finish hook does not report the consumed record as a current iteration limit
+
+#### Scenario: Hook failure does not consume evidence
+
+- **GIVEN** an unconsumed iteration-limit record is available to the finish-hook owner
 - **WHEN** the hook command returns an error
 - **THEN** the boundary reports the hook error through existing behavior
-- **AND** scheduler-task exit still retires the active retry gate
-- **AND** no durable blocker is created
+- **AND** the hook failure does not consume the iteration-limit record or create a durable blocker
 
-#### Scenario: Scheduler-task liveness closes the admission race
+#### Scenario: Retry racing an exited scheduler does not notify it
 
-- **GIVEN** the limited boundary's scheduler task remains live through `on_finish` and terminal publication
-- **WHEN** retry races with the task tail
-- **THEN** admission is refused while `RunSchedulerPort::is_running()` is true
-- **OR** retry is admitted only after task exit makes the old scheduler unavailable
-- **AND** no accepted retry is notified into the exhausted or closing scheduler
+- **GIVEN** a scheduler task has exited after a limited invocation
+- **WHEN** an explicit retry is accepted for the settled terminal Error
+- **THEN** the accepted retry is not notified into that exited scheduler
+- **AND** a later boundary re-derives routing from current workspace and Git evidence
 
 ### Requirement: Parallel Execution Configuration
 
@@ -733,10 +767,10 @@ The configuration file SHALL support web monitoring settings to control HTTP ser
 設定可能な項目は以下の通りとする：
 
 1. `command_queue_stagger_delay_ms` - コマンド実行間の遅延時間（ミリ秒）、デフォルト: 2000
-2. `command_queue_max_retries` - 自動リトライの最大回数、デフォルト: 2
+2. `command_queue_max_retries` - 通常終了・シグナル終了の既存の試行上限（1 起算で `attempt < limit` の場合だけ再試行）、デフォルト: 2
 3. `command_queue_retry_delay_ms` - リトライ間の待機時間（ミリ秒）、デフォルト: 5000
-4. `command_queue_retry_patterns` - リトライ対象のエラーパターン（正規表現のリスト）
-5. `command_queue_retry_if_duration_under_secs` - この秒数未満の実行時間で失敗した場合、リトライ対象とする、デフォルト: 5
+4. `command_queue_retry_patterns` - リトライ対象の stderr パターン（正規表現のリスト）。省略時は組み込みリスト、明示的な `[]` は通常の非ゼロ終了に対する自動リトライを無効化する
+5. `command_queue_retry_if_duration_under_secs` - 有効な設定リストが空でない場合に限り、通常の非ゼロ終了をこの秒数未満でリトライ対象とする。0 は時間による判定を無効化する。デフォルト: 5
 
 デフォルトのリトライパターンは以下を含む：
 - `Cannot find module` - モジュール解決エラー
@@ -749,7 +783,7 @@ The configuration file SHALL support web monitoring settings to control HTTP ser
 #### Scenario: デフォルト設定でキューが動作
 
 - **WHEN** 設定ファイルにキュー設定が存在しない
-- **THEN** デフォルト値（遅延2秒、最大2回リトライ、リトライ待機5秒）が使用される
+- **THEN** デフォルト値（遅延2秒、試行上限2、リトライ待機5秒）が使用される
 - **AND** デフォルトのエラーパターンが適用される
 
 #### Scenario: カスタム遅延時間の設定
@@ -777,7 +811,7 @@ The configuration file SHALL support web monitoring settings to control HTTP ser
   }
   ```
 - **WHEN** コマンド実行が `ECONNREFUSED` エラーで失敗
-- **THEN** 最大5回まで自動リトライされる
+- **THEN** 1 起算の試行番号が 5 未満である限り自動リトライされる
 - **AND** 各リトライ間に10秒の待機が発生する
 
 #### Scenario: 空のリトライパターンリスト
@@ -788,8 +822,9 @@ The configuration file SHALL support web monitoring settings to control HTTP ser
     "command_queue_retry_patterns": []
   }
   ```
-- **WHEN** コマンド実行が任意のエラーで失敗
-- **THEN** 自動リトライは実行されない（リトライパターンにマッチしないため）
+- **WHEN** コマンドが通常の非ゼロ終了コードを返す
+- **THEN** 閾値未満でも自動リトライは実行されない
+- **AND** 確認済みの自発的なシグナル終了の判定および専用の無出力タイムアウト設定には影響しない
 
 #### Scenario: 遅延時間ゼロの設定
 
@@ -810,14 +845,15 @@ The configuration file SHALL support web monitoring settings to control HTTP ser
     "command_queue_retry_if_duration_under_secs": 5
   }
   ```
-- **WHEN** コマンド実行が2秒で失敗
+- **AND** 有効なパターンリストが空ではない
+- **WHEN** コマンドが2秒で通常の非ゼロ終了コードを返す
 - **AND** エラーメッセージがリトライパターンにマッチしない
 - **THEN** 実行時間が5秒未満のため、自動リトライされる
 
 #### Scenario: 長時間実行後のエラーはリトライしない
 
 - **GIVEN** `.cflx.jsonc` にデフォルト設定が使用される
-- **WHEN** コマンド実行が30秒で失敗
+- **WHEN** コマンドが30秒で通常の非ゼロ終了コードを返す
 - **AND** エラーメッセージがリトライパターンにマッチしない
 - **THEN** 実行時間が5秒を超えているため、リトライされない
 
@@ -1504,3 +1540,47 @@ A higher-priority configuration layer that supplies `parallel_dependency` SHALL 
 **When**: configuration validation runs
 **Then**: loading fails before orchestration starts
 **And**: the diagnostic names the invalid configuration field
+
+### Requirement: Positive effective workspace limit
+
+Full orchestration configuration validation SHALL reject a `max_concurrent_workspaces` value of zero after merging configuration layers. It SHALL preserve the default of 3 when all layers omit the field and preserve every representable positive value unchanged.
+
+#### Scenario: Winning zero is rejected
+
+- **GIVEN** otherwise valid layers with a lower-priority limit of 4 and a higher-priority limit of 0
+- **WHEN** the merged orchestration configuration is validated
+- **THEN** validation fails before orchestration with a configuration error identifying `max_concurrent_workspaces`, the rejected 0, and the minimum 1
+
+#### Scenario: Positive override supersedes a lower zero
+
+- **GIVEN** otherwise valid layers with a lower-priority limit of 0 and a higher-priority limit of 1
+- **WHEN** the merged orchestration configuration is validated
+- **THEN** validation succeeds and the effective limit is 1
+
+#### Scenario: No override is supplied
+
+- **WHEN** a higher-priority layer omits the key
+- **THEN** the lower value is inherited and validated by the same rule, or the default 3 is used if no layer specifies it
+
+### Requirement: Optional Apply resume command
+
+The configuration MAY define `apply_resume_command`, an alternative to `apply_command` that continues the previous Apply agent session of the same change. It MUST support the `{session_id}`, `{change_id}` and `{prompt}` placeholders, and it requires `{session_id}` and `{prompt}`.
+
+When `apply_resume_command` is unset, every Apply dispatch MUST use `apply_command` exactly as before.
+
+When it is set without `{session_id}` or `{prompt}`, configuration loading MUST still succeed. The runtime MUST log a warning that names `apply_resume_command` and each missing placeholder, and MUST treat the key as unset. A malformed optional resume command MUST NOT stop a run or prevent startup.
+
+#### Scenario: Unset key keeps today's behavior
+
+- **GIVEN** the configuration does not define `apply_resume_command`
+- **WHEN** configuration is loaded and changes are applied
+- **THEN** loading succeeds
+- **AND** every Apply dispatch uses `apply_command`
+
+#### Scenario: Missing required placeholder is ignored with a warning
+
+- **GIVEN** `apply_resume_command` is `"claude --resume -p '{prompt}'"`
+- **WHEN** configuration is loaded
+- **THEN** loading succeeds
+- **AND** a warning names `apply_resume_command` and `{session_id}`
+- **AND** every Apply dispatch uses `apply_command`

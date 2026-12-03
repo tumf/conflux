@@ -229,6 +229,10 @@ pub struct OrchestratorConfig {
     #[serde(default)]
     pub apply_escalation_command: Option<String>,
 
+    /// Optional command used instead of `apply_command` to continue the previous Apply agent session. Supports `{session_id}`, `{change_id}` and `{prompt}`; `{session_id}` and `{prompt}` are required, otherwise the key is ignored with a warning.
+    #[serde(default)]
+    pub apply_resume_command: Option<String>,
+
     /// Optional command template for diagnosing final empty-WIP apply stalls.
     /// Supports `{change_id}` and `{prompt}` placeholders. When absent, diagnosis is a silent no-op.
     #[serde(default)]
@@ -961,6 +965,7 @@ impl OrchestratorConfig {
         let Self {
             apply_command,
             apply_escalation_command,
+            apply_resume_command,
             apply_stall_diagnose_command,
             archive_command,
             apply_skill,
@@ -1020,6 +1025,7 @@ impl OrchestratorConfig {
         // a higher-priority Some value overwrites, while None preserves the existing value.
         overwrite_if_some(&mut self.apply_command, apply_command);
         overwrite_if_some(&mut self.apply_escalation_command, apply_escalation_command);
+        overwrite_if_some(&mut self.apply_resume_command, apply_resume_command);
         overwrite_if_some(
             &mut self.apply_stall_diagnose_command,
             apply_stall_diagnose_command,
@@ -1189,6 +1195,36 @@ impl OrchestratorConfig {
     /// Get the optional apply escalation command template.
     pub fn get_apply_escalation_command(&self) -> Option<&str> {
         self.apply_escalation_command.as_deref()
+    }
+
+    /// Placeholders `apply_resume_command` must contain to be usable.
+    const APPLY_RESUME_REQUIRED_PLACEHOLDERS: [&'static str; 2] = ["{session_id}", "{prompt}"];
+
+    /// Get the optional apply resume command template, or `None` when it is
+    /// unset or lacks a required placeholder (a malformed key is ignored).
+    pub fn get_apply_resume_command(&self) -> Option<&str> {
+        self.apply_resume_command.as_deref().filter(|cmd| {
+            Self::APPLY_RESUME_REQUIRED_PLACEHOLDERS
+                .iter()
+                .all(|p| cmd.contains(p))
+        })
+    }
+
+    /// Warn (never fail) when `apply_resume_command` lacks a required placeholder.
+    pub fn warn_invalid_apply_resume_command(&self) {
+        let Some(cmd) = self.apply_resume_command.as_deref() else {
+            return;
+        };
+        let missing: Vec<&str> = Self::APPLY_RESUME_REQUIRED_PLACEHOLDERS
+            .into_iter()
+            .filter(|p| !cmd.contains(p))
+            .collect();
+        if !missing.is_empty() {
+            tracing::warn!(
+                "apply_resume_command is missing required placeholder(s) {}; ignoring it and using apply_command",
+                missing.join(", ")
+            );
+        }
     }
 
     /// Get the optional apply stall diagnosis command template.
@@ -1504,6 +1540,25 @@ impl OrchestratorConfig {
         )))
     }
 
+    /// Reject a merged `max_concurrent_workspaces` of zero.
+    ///
+    /// This runs on the merged value only, so the last layer that specifies the
+    /// key decides: a lower zero overridden by a positive value loads, and a
+    /// winning zero is refused rather than reaching admission with no slot.
+    /// An omitted key keeps the default; every positive value is unchanged.
+    pub fn validate_max_concurrent_workspaces(&self) -> Result<()> {
+        const MIN: usize = 1;
+        match self.max_concurrent_workspaces {
+            Some(configured) if configured < MIN => Err(OrchestratorError::ConfigLoad(format!(
+                "Configuration error: `max_concurrent_workspaces` must be at least {MIN} \
+                 (got {configured}). A zero workspace limit leaves no slot for work; omit the \
+                 key to use the default of {}.",
+                defaults::DEFAULT_MAX_CONCURRENT_WORKSPACES
+            ))),
+            _ => Ok(()),
+        }
+    }
+
     /// Get whether stream-json output textification is enabled.
     /// Default: true (convert stream-json events to human-readable text)
     pub fn get_stream_json_textify(&self) -> bool {
@@ -1567,8 +1622,10 @@ impl OrchestratorConfig {
         self.validate_operation_skills()?;
         self.validate_lifecycle_integration()?;
         self.validate_acceptance_max_runtime_secs()?;
+        self.validate_max_concurrent_workspaces()?;
         self.validate_acceptance_escalation()?;
         self.validate_judge_commands()?;
+        self.warn_invalid_apply_resume_command();
 
         let mut missing = Vec::new();
 

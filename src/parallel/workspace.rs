@@ -6,9 +6,11 @@
 //! - Workspace lifecycle management (create, resume, cleanup)
 
 use crate::error::Result;
+use crate::events::LogEntry;
 use crate::parallel::events::send_event;
 use crate::parallel::ParallelEvent;
-use crate::vcs::{Workspace, WorkspaceManager};
+use crate::vcs::git::commands;
+use crate::vcs::{Workspace, WorkspaceInfo, WorkspaceManager};
 use std::collections::HashSet;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
@@ -60,6 +62,33 @@ pub async fn get_or_create_workspace(
     if force_recreate {
         if let Ok(Some(workspace_info)) = workspace_manager.find_existing_workspace(change_id).await
         {
+            if let Some(reason) = workspace_holds_work(&workspace_info, base_revision).await {
+                // Unmerged work is authoritative state; resume instead of destroying it.
+                warn!(
+                    "Dependency resolved for '{}': keeping workspace '{}' ({}); fresh recreation skipped",
+                    change_id, workspace_info.workspace_name, reason
+                );
+                let ws = workspace_manager.reuse_workspace(&workspace_info).await?;
+                send_event(
+                    event_tx,
+                    ParallelEvent::WorkspaceResumed {
+                        change_id: change_id.to_string(),
+                        workspace: ws.name.clone(),
+                    },
+                )
+                .await;
+                send_event(
+                    event_tx,
+                    ParallelEvent::Log(
+                        LogEntry::warn(format!(
+                            "Dependency resolved: keeping existing workspace for {change_id} ({reason}); fresh recreation skipped"
+                        ))
+                        .with_change_id(change_id),
+                    ),
+                )
+                .await;
+                return Ok((ws, true));
+            }
             info!(
                 "Dependency resolved for '{}': cleaning up stale workspace '{}' before fresh recreation",
                 change_id, workspace_info.workspace_name
@@ -91,4 +120,19 @@ pub async fn get_or_create_workspace(
     .await;
 
     Ok((ws, false))
+}
+
+/// `Some(reason)` when the workspace holds work that recreation would destroy.
+/// Any git error is an unknown answer and counts as holding work (fail closed).
+async fn workspace_holds_work(info: &WorkspaceInfo, base_revision: &str) -> Option<String> {
+    match commands::has_uncommitted_changes(&info.path).await {
+        Ok((true, _)) => return Some("uncommitted changes".to_string()),
+        Ok((false, _)) => {}
+        Err(err) => return Some(format!("git inspection failed: {err}")),
+    }
+    match commands::count_commits_ahead(&info.path, base_revision, &info.workspace_name).await {
+        Ok(0) => None,
+        Ok(n) => Some(format!("{n} commit(s) ahead of base")),
+        Err(err) => Some(format!("git inspection failed: {err}")),
+    }
 }

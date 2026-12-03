@@ -23,6 +23,48 @@ use tokio::sync::{mpsc, Mutex};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
+/// Requests termination of a cancelled agent command and waits for its typed
+/// process-group cleanup evidence, so a cancelled phase never returns while the
+/// agent may still be writing in the worktree.
+pub(crate) async fn terminate_and_confirm_cleanup(
+    child: &mut crate::process_manager::StreamingChildHandle,
+    operation: &str,
+    change_id: &str,
+    workspace_path: &Path,
+) -> Result<()> {
+    let _ = child.terminate();
+    // Bounded: a runner parked in leader wait never reads the terminate signal.
+    let report = match tokio::time::timeout(
+        crate::ai_command_runner::RUN_COMMAND_CLEANUP_DEADLINE,
+        child.process_group_cleanup(),
+    )
+    .await
+    {
+        Ok(report) => report,
+        Err(_) => crate::process_manager::ProcessGroupCleanupReport::missing(
+            "no process-group cleanup evidence arrived within the run-command cleanup deadline after termination was requested",
+        ),
+    };
+    if report.is_confirmed() {
+        return Ok(());
+    }
+    warn!(
+        operation = operation,
+        change_id = change_id,
+        workspace = %workspace_path.display(),
+        diagnostics = %report.diagnostics(),
+        "Process-group cleanup could not be confirmed after cancellation"
+    );
+    // Must not contain "Cancelled": dispatch treats that text as an intentional stop.
+    Err(OrchestratorError::AgentCommand(format!(
+        "{} process-group cleanup could not be confirmed after cancellation for '{}' in workspace '{}'; the stopped agent may still be running in the worktree. {}. Resolve or terminate the surviving processes before retrying.",
+        operation,
+        change_id,
+        workspace_path.display(),
+        report.diagnostics()
+    )))
+}
+
 async fn wait_for_streaming_child_with_cancel(
     child: &mut crate::process_manager::StreamingChildHandle,
     cancel_token: Option<&CancellationToken>,
@@ -41,7 +83,7 @@ async fn wait_for_streaming_child_with_cancel(
                     attempt = attempt,
                     "Cancellation observed while waiting for child status; terminating child"
                 );
-                let _ = child.terminate();
+                terminate_and_confirm_cleanup(child, operation, change_id, workspace_path).await?;
                 // Typed intentional stop: the run boundary must be able to tell
                 // cancellation apart from an agent-command crash without
                 // matching on message text.
@@ -389,9 +431,11 @@ async fn run_cleanup_review_attempt(
                     );
                     // Terminate through the managed handle, then drain and close
                     // the owned channel so no producer is left writing into it.
-                    let _ = child.terminate();
                     output_rx.close();
+                    let cleanup =
+                        terminate_and_confirm_cleanup(&mut child, "cleanup-review", change_id, workspace_path).await;
                     while output_rx.recv().await.is_some() {}
+                    cleanup?;
                     return Err(OrchestratorError::cancelled(
                         "cleanup-review",
                         change_id,
@@ -1157,7 +1201,8 @@ pub async fn execute_archive_in_workspace(
                             attempt = attempt,
                             "Archive cancellation observed while waiting for streaming output; terminating child"
                         );
-                        let _ = child.terminate();
+                        output_rx.close();
+                        terminate_and_confirm_cleanup(&mut child, "archive", change_id, workspace_path).await?;
                         return Err(OrchestratorError::AgentCommand(format!(
                             "Cancelled archive for '{}' in workspace '{}'",
                             change_id,
@@ -1676,7 +1721,7 @@ pub(crate) async fn run_acceptance_boundary(
         live_acceptance_holds, partition_deadline, AcceptanceExecutionHold, AcceptanceHoldCategory,
     };
     use crate::orchestration::acceptance::gate_execution::{
-        classify_gate_results, execute_declared_gates, plan_manifest_reuse, GateBudget,
+        classify_boundary, execute_declared_gates, plan_manifest_reuse, GateBudget,
     };
     use crate::orchestration::acceptance::manifest_builder::{
         build_manifest_for_workspace, repository_project_root,
@@ -1810,6 +1855,27 @@ pub(crate) async fn run_acceptance_boundary(
         );
     }
 
+    // An invalid required manifest is a verdict about the candidate's own
+    // declarations. Nothing is run, nothing is reused, no evidence is read or
+    // written, and no hold is recorded — the persisted manifest above is what
+    // explains it.
+    if manifest.is_declaration_invalid() {
+        warn!(
+            change_id = change_id,
+            defects = manifest.declaration_defects.len(),
+            "Acceptance boundary refused: required verification declarations are invalid"
+        );
+        let gates = crate::orchestration::acceptance::execution_manifest::GateResults::default();
+        return Ok(Some(AcceptanceBoundary {
+            verdict: classify_boundary(&manifest, &gates),
+            manifest,
+            gates,
+            review_budget: partition.work_duration(),
+            store,
+            review_base_ref: review_base.map(str::to_string),
+        }));
+    }
+
     let reuse_decisions = plan_manifest_reuse(
         &GitRepositoryFacts,
         workspace_path,
@@ -1903,7 +1969,7 @@ pub(crate) async fn run_acceptance_boundary(
         "Acceptance execution manifest frozen"
     );
     Ok(Some(AcceptanceBoundary {
-        verdict: classify_gate_results(&gates),
+        verdict: classify_boundary(&manifest, &gates),
         manifest,
         gates,
         review_budget,
@@ -2021,6 +2087,106 @@ pub(crate) async fn emit_acceptance_execution_hold(
     }
 }
 
+/// What one Acceptance invocation did on the way to its result, recorded as it
+/// happens so the settlement can be attributed without re-deriving anything.
+///
+/// Filled by [`run_acceptance_invocation`] at exactly two points — when the
+/// boundary is frozen and when a reviewer subprocess is actually spawned — and
+/// read once, after the invocation returns, by [`settle_acceptance_provenance`].
+#[derive(Default)]
+pub(crate) struct AcceptanceSettlementTrace {
+    pub manifest:
+        Option<crate::orchestration::acceptance::execution_manifest::AcceptanceExecutionManifest>,
+    pub gates: crate::orchestration::acceptance::execution_manifest::GateResults,
+    pub verdict: Option<crate::orchestration::acceptance::gate_execution::GateVerdict>,
+    pub reviewer_started: bool,
+}
+
+/// Map a typed Acceptance result to its settlement kind.
+///
+/// Exhaustive on purpose: a new result variant fails to compile here rather
+/// than silently publishing no provenance. `None` is the one non-settlement —
+/// an explicit `CONTINUE` asks for another invocation, and the record that
+/// invocation settles with is the one worth publishing.
+pub(crate) fn acceptance_settlement_kind(
+    result: &crate::orchestration::AcceptanceResult,
+    trace: &AcceptanceSettlementTrace,
+) -> Option<crate::orchestration::acceptance::provenance::SettlementKind> {
+    use crate::orchestration::acceptance::gate_execution::GateVerdict;
+    use crate::orchestration::acceptance::provenance::{ReasonCode, SettlementKind};
+    use crate::orchestration::AcceptanceResult as R;
+
+    let reviewer_started = trace.reviewer_started;
+    let reason = match result {
+        R::Continue => return None,
+        R::Pass => ReasonCode::ReviewerPass,
+        R::Fail { .. } if reviewer_started => ReasonCode::ReviewerFail,
+        R::Fail { .. } => match trace.verdict {
+            Some(GateVerdict::DeclarationInvalid { .. }) => ReasonCode::DeclarationInvalid,
+            _ => ReasonCode::GateFailed,
+        },
+        R::Stalled { .. } if reviewer_started => ReasonCode::ReviewerStalled,
+        // The only pre-reviewer `Stalled` is the gate phase's external
+        // prerequisite, which is a missing declared tool.
+        R::Stalled { .. } => ReasonCode::ToolUnavailable,
+        R::PermissionStalled { .. } => ReasonCode::ReviewerPermissionStalled,
+        R::CommandFailed { .. } => ReasonCode::ReviewerCommandFailed,
+        // Both protocol errors are "the reviewer produced no usable verdict".
+        R::MissingVerdict { .. } | R::MalformedFinding { .. } | R::BareBlocker { .. } => {
+            ReasonCode::ReviewerMissingVerdict
+        }
+        R::RuntimeLimit { .. } => ReasonCode::ReviewDeadlineExhausted,
+        R::ExecutionHold { hold } => ReasonCode::from_hold_category(hold.category),
+        R::Cancelled => ReasonCode::Cancelled,
+    };
+    Some(SettlementKind {
+        reason,
+        reviewer_started,
+    })
+}
+
+/// Build, log, and publish the provenance of one settled invocation.
+///
+/// Observability only. Nothing here can change the result being returned:
+/// identity resolution failures become `null` fields, and a closed event
+/// channel loses the record, never the verdict.
+pub(crate) async fn settle_acceptance_provenance(
+    change_id: &str,
+    workspace_path: &Path,
+    result: &crate::orchestration::AcceptanceResult,
+    trace: &AcceptanceSettlementTrace,
+    event_tx: Option<&mpsc::Sender<ParallelEvent>>,
+) -> Option<crate::orchestration::acceptance::provenance::AcceptanceProvenance> {
+    use crate::orchestration::acceptance::provenance::{
+        build_provenance, resolve_candidate_identity, BoundaryFacts,
+    };
+    use crate::orchestration::acceptance::verification_evidence::GitRepositoryFacts;
+
+    let kind = acceptance_settlement_kind(result, trace)?;
+    let identity =
+        resolve_candidate_identity(&GitRepositoryFacts, workspace_path, trace.manifest.as_ref())
+            .await;
+    let boundary = match (&trace.manifest, &trace.verdict) {
+        (Some(manifest), Some(verdict)) => Some(BoundaryFacts {
+            manifest,
+            gates: &trace.gates,
+            verdict,
+        }),
+        _ => None,
+    };
+    let provenance = build_provenance(change_id, boundary, kind, identity);
+    info!(change_id = change_id, "{}", provenance.log_line(change_id));
+    if let Some(tx) = event_tx {
+        let _ = tx
+            .send(ParallelEvent::AcceptanceSettled {
+                change_id: change_id.to_string(),
+                provenance: Box::new(provenance.clone()),
+            })
+            .await;
+    }
+    Some(provenance)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_acceptance_in_workspace(
     change_id: &str,
@@ -2035,6 +2201,82 @@ pub async fn execute_acceptance_in_workspace(
     base_branch: Option<&str>,
     protocol_retry: Option<crate::orchestration::acceptance::AcceptanceProtocolRetry>,
     command_mode: crate::orchestration::acceptance::AcceptanceCommandMode,
+) -> Result<(crate::orchestration::AcceptanceResult, u32)> {
+    let mut trace = AcceptanceSettlementTrace::default();
+    let provenance_tx = event_tx.clone();
+    let outcome = run_acceptance_invocation(
+        change_id,
+        workspace_path,
+        agent,
+        event_tx,
+        cancel_token,
+        ai_runner,
+        config,
+        acceptance_tail_injected,
+        acceptance_history,
+        base_branch,
+        protocol_retry,
+        command_mode,
+        &mut trace,
+    )
+    .await;
+    if let Ok((result, _)) = &outcome {
+        settle_acceptance_provenance(
+            change_id,
+            workspace_path,
+            result,
+            &trace,
+            provenance_tx.as_ref(),
+        )
+        .await;
+    }
+    outcome
+}
+
+/// The `fail` findings of an invalid required declaration set: one native
+/// finding per defect.
+///
+/// The human text is exactly what it always was; the typed identity travels
+/// beside it, so each distinct defect gets its own repair opportunity and
+/// nothing downstream parses the prose.
+pub(crate) fn declaration_invalid_findings(
+    change_id: &str,
+    short_candidate: &str,
+    defects: &[crate::orchestration::acceptance::verification_evidence::DeclarationDefect],
+) -> Vec<crate::acceptance::AcceptanceFinding> {
+    let proposal = format!("openspec/changes/{change_id}/proposal.md");
+    defects
+        .iter()
+        .map(|defect| {
+            crate::acceptance::AcceptanceFinding::declaration_defect(
+                format!(
+                    "[DECLARATION_INVALID] {proposal}: {} — a change-blocking verification must \
+                     be a supervisable declaration; no declared gate ran against candidate \
+                     {short_candidate}.",
+                    defect.summary()
+                ),
+                crate::acceptance::NativeDeclarationIdentity::from_defect(change_id, defect),
+            )
+        })
+        .collect()
+}
+
+/// One Acceptance invocation, recording what it did into `trace`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_acceptance_invocation(
+    change_id: &str,
+    workspace_path: &Path,
+    agent: &mut AgentRunner,
+    event_tx: Option<mpsc::Sender<ParallelEvent>>,
+    cancel_token: Option<&CancellationToken>,
+    ai_runner: &AiCommandRunner,
+    config: &OrchestratorConfig,
+    acceptance_tail_injected: &Arc<Mutex<std::collections::HashMap<String, bool>>>,
+    acceptance_history: &Arc<Mutex<crate::history::AcceptanceHistory>>,
+    base_branch: Option<&str>,
+    protocol_retry: Option<crate::orchestration::acceptance::AcceptanceProtocolRetry>,
+    command_mode: crate::orchestration::acceptance::AcceptanceCommandMode,
+    trace: &mut AcceptanceSettlementTrace,
 ) -> Result<(crate::orchestration::AcceptanceResult, u32)> {
     use crate::acceptance::{parse_acceptance_output, AcceptanceResult as ParseResult};
 
@@ -2213,54 +2455,82 @@ pub async fn execute_acceptance_in_workspace(
     // reviewer would only consume budget to rediscover what the runtime knows.
     if let Some(boundary) = boundary.as_ref() {
         use crate::orchestration::acceptance::gate_execution::GateVerdict;
-        match &boundary.verdict {
-            GateVerdict::Proceed => {}
+        trace.manifest = Some(boundary.manifest.clone());
+        trace.gates = boundary.gates.clone();
+        trace.verdict = Some(boundary.verdict.clone());
+        // Both gate-decided `fail` verdicts — a declared gate that ran and
+        // failed, and required declarations that could not be supervised at
+        // all — record a real attempt against the candidate and reach the
+        // ordinary repair cycle. Neither records a hold.
+        let candidate = &boundary.manifest.candidate_commit_oid;
+        let short_candidate = &candidate[..12.min(candidate.len())];
+        let gate_fail = match &boundary.verdict {
             GateVerdict::Failed { evidence } => {
-                let attempt_number = agent.next_acceptance_attempt_number(change_id);
                 let mut findings = vec![format!(
                     "Declared change-blocking verification failed under runtime supervision \
-                     against candidate {}.",
-                    &boundary.manifest.candidate_commit_oid
-                        [..12.min(boundary.manifest.candidate_commit_oid.len())]
+                     against candidate {short_candidate}."
                 )];
                 findings.extend(evidence.iter().cloned());
-                let findings = crate::acceptance::legacy_findings(findings);
-                let attempt = crate::history::AcceptanceAttempt {
-                    attempt: attempt_number,
-                    passed: false,
-                    duration: start_time_for_gate_phase.elapsed(),
-                    findings: Some(findings.clone()),
-                    exit_code: None,
-                    stdout_tail: None,
-                    stderr_tail: None,
-                    commit_hash: Some(boundary.manifest.candidate_commit_oid.clone()),
-                };
-                agent.record_acceptance_attempt(change_id, attempt.clone());
-                acceptance_history.lock().await.record(change_id, attempt);
-                acceptance_tail_injected.lock().await.remove(change_id);
-                if let Some(ref tx) = event_tx {
-                    let _ = tx
-                        .send(ParallelEvent::Log(
-                            crate::events::LogEntry::error(format!(
-                                "Acceptance failed on a declared change-blocking verification: {}",
-                                evidence.join(" | ")
-                            ))
+                Some((
+                    crate::acceptance::legacy_findings(findings),
+                    format!(
+                        "Acceptance failed on a declared change-blocking verification: {}",
+                        evidence.join(" | ")
+                    ),
+                ))
+            }
+            GateVerdict::DeclarationInvalid { defects } => {
+                let proposal = format!("openspec/changes/{change_id}/proposal.md");
+                Some((
+                    declaration_invalid_findings(change_id, short_candidate, defects),
+                    format!(
+                        "Acceptance failed: {} invalid required verification declaration(s) in \
+                         {proposal}",
+                        defects.len()
+                    ),
+                ))
+            }
+            _ => None,
+        };
+        if let Some((findings, log_message)) = gate_fail {
+            let attempt_number = agent.next_acceptance_attempt_number(change_id);
+            let attempt = crate::history::AcceptanceAttempt {
+                attempt: attempt_number,
+                passed: false,
+                duration: start_time_for_gate_phase.elapsed(),
+                findings: Some(findings.clone()),
+                exit_code: None,
+                stdout_tail: None,
+                stderr_tail: None,
+                commit_hash: Some(candidate.clone()),
+            };
+            agent.record_acceptance_attempt(change_id, attempt.clone());
+            acceptance_history.lock().await.record(change_id, attempt);
+            acceptance_tail_injected.lock().await.remove(change_id);
+            if let Some(ref tx) = event_tx {
+                let _ = tx
+                    .send(ParallelEvent::Log(
+                        crate::events::LogEntry::error(log_message)
                             .with_change_id(change_id)
                             .with_operation("acceptance")
                             .with_iteration(attempt_number),
-                        ))
-                        .await;
-                    let _ = tx
-                        .send(ParallelEvent::AcceptanceCompleted {
-                            change_id: change_id.to_string(),
-                        })
-                        .await;
-                }
-                return Ok((
-                    crate::orchestration::AcceptanceResult::Fail { findings },
-                    attempt_number,
-                ));
+                    ))
+                    .await;
+                let _ = tx
+                    .send(ParallelEvent::AcceptanceCompleted {
+                        change_id: change_id.to_string(),
+                    })
+                    .await;
             }
+            return Ok((
+                crate::orchestration::AcceptanceResult::Fail { findings },
+                attempt_number,
+            ));
+        }
+        match &boundary.verdict {
+            GateVerdict::Proceed
+            | GateVerdict::Failed { .. }
+            | GateVerdict::DeclarationInvalid { .. } => {}
             GateVerdict::ExternalPrerequisite { blocker } => {
                 let attempt_number = agent.next_acceptance_attempt_number(change_id);
                 if let Some(ref tx) = event_tx {
@@ -2406,6 +2676,9 @@ pub async fn execute_acceptance_in_workspace(
             Some(change_id),
         )
         .await?;
+    // From here on, whatever this invocation settles with was observed with a
+    // reviewer subprocess in existence.
+    trace.reviewer_started = true;
 
     // Create output collector for history
     let mut output_collector = crate::history::OutputCollector::new();
@@ -2463,7 +2736,8 @@ pub async fn execute_acceptance_in_workspace(
                             iteration = acceptance_iteration,
                             "Acceptance cancellation observed while waiting for streaming output; terminating child"
                         );
-                        let _ = child.terminate();
+                        output_rx.close();
+                        terminate_and_confirm_cleanup(&mut child, "acceptance", change_id, workspace_path).await?;
                         return Ok((crate::orchestration::AcceptanceResult::Cancelled, 0));
                     }
                     result = recv_with_deadline => result,
@@ -2508,7 +2782,8 @@ pub async fn execute_acceptance_in_workspace(
                         iteration = acceptance_iteration,
                         "Acceptance cancellation observed while waiting for streaming output; terminating child"
                     );
-                    let _ = child.terminate();
+                    output_rx.close();
+                    terminate_and_confirm_cleanup(&mut child, "acceptance", change_id, workspace_path).await?;
                     return Ok((crate::orchestration::AcceptanceResult::Cancelled, 0));
                 }
                 line = output_rx.recv() => match line {
@@ -2527,7 +2802,9 @@ pub async fn execute_acceptance_in_workspace(
         // wins before parsing or recording any later output.
         if cancel_token.is_some_and(|token| token.is_cancelled()) {
             warn!("Acceptance test cancelled for: {}", change_id);
-            let _ = child.terminate();
+            output_rx.close();
+            terminate_and_confirm_cleanup(&mut child, "acceptance", change_id, workspace_path)
+                .await?;
             return Ok((crate::orchestration::AcceptanceResult::Cancelled, 0));
         }
 
@@ -2596,7 +2873,7 @@ pub async fn execute_acceptance_in_workspace(
     .await
     {
         Ok(status) => status,
-        Err(err) if cancel_token.is_some_and(|token| token.is_cancelled()) => {
+        Err(err) if err.is_cancellation() => {
             warn!(
                 change_id = %change_id,
                 workspace = %workspace_path.display(),

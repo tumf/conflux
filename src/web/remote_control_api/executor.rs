@@ -24,6 +24,7 @@ use crate::web::state::WebState;
 
 use super::dto::{
     ApplyCommitEvidence, CommandResult, CommandSpec, ErrorCode, ExecutionPhase as DtoPhase,
+    RefreshProposalResult,
 };
 
 /// What a delegated command did.
@@ -97,6 +98,13 @@ pub struct CommandFailure {
     /// the reacquired settlement boundary, because unrelated commands may have
     /// advanced projection while it waited.
     pub result_revision: Option<u64>,
+    /// Typed evidence a refusal still has to report.
+    ///
+    /// `None` for every refusal that had no effect. Only a refused
+    /// `refresh_proposal` sets it: a hook rejection leaves a written, staged
+    /// file behind, and the record must say so rather than read as "nothing
+    /// happened".
+    pub result: Option<Box<CommandResult>>,
 }
 
 impl CommandFailure {
@@ -106,7 +114,14 @@ impl CommandFailure {
             error_code,
             message: message.into(),
             result_revision: None,
+            result: None,
         }
+    }
+
+    /// Bind the typed evidence this refusal reports.
+    pub fn with_result(mut self, result: CommandResult) -> Self {
+        self.result = Some(Box::new(result));
+        self
     }
 
     /// Bind the revision this refusal settles at.
@@ -225,6 +240,17 @@ pub fn map_operator_error(error: &OperatorCommandError) -> CommandFailure {
         OperatorCommandError::CancellationFailed { .. } => {
             CommandFailure::new(ErrorCode::InternalError, error.to_string())
         }
+        // The published lifecycle table refused: a different target, or the
+        // same one once it moves, is what would change the answer.
+        OperatorCommandError::RefreshIneligible { .. } => {
+            CommandFailure::new(ErrorCode::TargetIneligible, error.to_string())
+        }
+        // Eligible, but the repository refused. The effects travel with it.
+        OperatorCommandError::RefreshRefused { report } => {
+            CommandFailure::new(ErrorCode::RefreshRefused, error.to_string()).with_result(
+                CommandResult::RefreshProposal(Box::new(RefreshProposalResult::from_report(report))),
+            )
+        }
     }
 }
 
@@ -286,6 +312,17 @@ pub fn summarize_outcome(outcome: &OperatorOutcome) -> ExecutionSummary {
                 ));
             }
             ExecutionSummary::changed(detail)
+        }
+        OperatorOutcome::ProposalRefreshed(report) => {
+            let result = CommandResult::RefreshProposal(Box::new(
+                RefreshProposalResult::from_report(report),
+            ));
+            match report.outcome {
+                Some(crate::orchestration::proposal_refresh::RefreshOutcome::Refreshed) => {
+                    ExecutionSummary::changed(report.describe()).with_result(result)
+                }
+                _ => ExecutionSummary::no_op(report.describe()).with_result(result),
+            }
         }
         OperatorOutcome::NoOp { change_id, reason } => {
             let why = match reason {
@@ -513,6 +550,8 @@ pub struct SharedServiceExecutor {
     /// The same worktree port the read routes use, so a client cannot be told a
     /// worktree exists by one half of the API and denied by the other.
     worktrees: Arc<dyn super::worktrees::WorktreeOperations>,
+    /// Configured-command worktree sessions.
+    sessions: Arc<dyn super::worktree_sessions::WorktreeSessionOperations>,
 }
 
 impl SharedServiceExecutor {
@@ -522,7 +561,17 @@ impl SharedServiceExecutor {
             application,
             web_state,
             worktrees: Arc::new(super::worktrees::UnboundWorktreeOperations),
+            sessions: Arc::new(super::worktree_sessions::UnboundWorktreeSessions),
         }
+    }
+
+    /// Attach the worktree-session port.
+    pub fn with_worktree_sessions(
+        mut self,
+        sessions: Arc<dyn super::worktree_sessions::WorktreeSessionOperations>,
+    ) -> Self {
+        self.sessions = sessions;
+        self
     }
 
     /// Attach the worktree operation port.
@@ -538,7 +587,7 @@ impl SharedServiceExecutor {
     ///
     /// `None` for the worktree commands, which are repository operations rather
     /// than operator lifecycle intent and own their own guards.
-    fn intent(command: &CommandSpec) -> Option<OperatorIntent> {
+    pub(crate) fn intent(command: &CommandSpec) -> Option<OperatorIntent> {
         Some(match command {
             CommandSpec::Start => OperatorIntent::Start,
             CommandSpec::Stop => OperatorIntent::Stop,
@@ -573,10 +622,60 @@ impl SharedServiceExecutor {
                 change_id: change_id.clone(),
             },
             CommandSpec::SetAllExecutionMarks {} => OperatorIntent::SetAllExecutionMarks,
+            CommandSpec::RefreshProposal {
+                change_id,
+                source_ref,
+                expected_source,
+                expected_head,
+            } => OperatorIntent::RefreshProposal {
+                change_id: change_id.clone(),
+                source_ref: source_ref.clone(),
+                expected_source: expected_source.clone(),
+                expected_head: expected_head.clone(),
+            },
             CommandSpec::CreateWorktree { .. }
             | CommandSpec::DeleteWorktree { .. }
-            | CommandSpec::MergeWorktree { .. } => return None,
+            | CommandSpec::DeleteWorktreeConfirmed { .. }
+            | CommandSpec::MergeWorktree { .. }
+            | CommandSpec::MergeWorktreeAbortOnConflict { .. }
+            | CommandSpec::WriteChangeText { .. }
+            | CommandSpec::WriteWorktreeText { .. }
+            | CommandSpec::RunWorktreeCommand { .. }
+            | CommandSpec::CreateSessionWorktree { .. }
+            | CommandSpec::StopWorktreeSession { .. } => return None,
         })
+    }
+
+    /// Run a bounded text write, if `command` is one.
+    ///
+    /// `None` for every other command. The caller decides what the gate does:
+    /// a text write runs while it is still held, so the eligibility snapshot
+    /// and the write it admits are serialized against every other command.
+    async fn text_write(
+        &self,
+        command: &CommandSpec,
+    ) -> Option<Result<ExecutionSummary, CommandFailure>> {
+        let (scope, params) = match command {
+            CommandSpec::WriteChangeText { target, params } => (
+                super::dto::TextScope::Change {
+                    change_id: target.change_id.clone(),
+                },
+                params,
+            ),
+            CommandSpec::WriteWorktreeText { target, params } => (
+                super::dto::TextScope::Worktree {
+                    worktree_id: target.worktree_id.clone(),
+                },
+                params,
+            ),
+            _ => return None,
+        };
+        let context = super::text_edit::TextEditContext {
+            projection: self.web_state.remote_control().projection(),
+            source: Some(self.web_state.clone()),
+            worktrees: self.worktrees.clone(),
+        };
+        Some(context.write(scope, params).await)
     }
 
     /// Run a worktree command and republish the monitoring snapshot.
@@ -585,6 +684,18 @@ impl SharedServiceExecutor {
     /// vocabulary, so this is the one path that still refreshes the projection
     /// itself before the record settles.
     async fn worktree(&self, command: &CommandSpec) -> Result<ExecutionSummary, CommandFailure> {
+        // Sessions publish their own presentation events and never touch the
+        // snapshot, so they do not republish the projection either.
+        match command {
+            CommandSpec::RunWorktreeCommand { target, .. } => {
+                return self.sessions.run(&target.worktree_id).await;
+            }
+            CommandSpec::CreateSessionWorktree { .. } => return self.sessions.create().await,
+            CommandSpec::StopWorktreeSession { target, .. } => {
+                return self.sessions.stop(&target.session_id).await;
+            }
+            _ => {}
+        }
         let outcome = match command {
             CommandSpec::CreateWorktree { target, .. } => {
                 self.worktrees.create(&target.change_id).await
@@ -592,8 +703,18 @@ impl SharedServiceExecutor {
             CommandSpec::DeleteWorktree { target, .. } => {
                 self.worktrees.delete(&target.worktree_id).await
             }
+            CommandSpec::DeleteWorktreeConfirmed { target, params } => {
+                self.worktrees
+                    .delete_confirmed(&target.worktree_id, params)
+                    .await
+            }
             CommandSpec::MergeWorktree { target, .. } => {
                 self.worktrees.merge(&target.worktree_id).await
+            }
+            CommandSpec::MergeWorktreeAbortOnConflict { target, .. } => {
+                self.worktrees
+                    .merge_abort_on_conflict(&target.worktree_id)
+                    .await
             }
             other => {
                 debug_assert!(false, "not a worktree command: {other:?}");
@@ -672,6 +793,9 @@ pub fn summarize_application(
 #[async_trait]
 impl RemoteControlExecutor for SharedServiceExecutor {
     async fn execute(&self, command: &CommandSpec) -> Result<ExecutionSummary, CommandFailure> {
+        if let Some(outcome) = self.text_write(command).await {
+            return outcome;
+        }
         match Self::intent(command) {
             Some(intent) => summarize_application(self.application.apply(intent).await),
             None => self.worktree(command).await,
@@ -688,14 +812,29 @@ impl RemoteControlExecutor for SharedServiceExecutor {
         command: &CommandSpec,
         gate: Option<GateGuard>,
     ) -> Result<ExecutionSummary, CommandFailure> {
+        // A text write settles under the gate it was admitted with, and only
+        // then releases it.
+        if let Some(outcome) = self.text_write(command).await {
+            drop(gate);
+            return outcome;
+        }
         match (Self::intent(command), gate) {
             (Some(intent), Some(gate)) => {
                 summarize_application(self.application.apply_held(intent, gate).await)
             }
             (Some(intent), None) => summarize_application(self.application.apply(intent).await),
+            // Launching in an existing worktree is short (one observation, one
+            // cwd validation, one spawn), so its eligibility is evaluated under
+            // the application gate, which is held until the launch settles.
+            (None, gate @ Some(_)) if matches!(command, CommandSpec::RunWorktreeCommand { .. }) => {
+                let settled = self.worktree(command).await;
+                drop(gate);
+                settled
+            }
             // A worktree operation is a repository mutation, not operator
             // lifecycle intent; the gate is released before it runs so a long
-            // merge cannot monopolize command admission.
+            // merge, a `.wt/setup`, or a stop's reap cannot monopolize command
+            // admission. Session single flight is the registry's own lock.
             (None, gate) => {
                 drop(gate);
                 self.worktree(command).await

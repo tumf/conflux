@@ -169,6 +169,31 @@ impl RemoteControlAuth {
         Ok(())
     }
 
+    /// Refuse a TCP request whose `Host` names an authority that could be a
+    /// DNS-rebound attacker name.
+    ///
+    /// Accepted: any IP literal (a rebound page always carries a *name*),
+    /// exactly `localhost`, or the host of a configured allowed origin. The port
+    /// is never compared: a rebound request arrives on the listener's own port.
+    pub fn check_host(&self, headers: &HeaderMap, correlation_id: &str) -> Result<(), ApiError> {
+        let accepted = direct_origin(headers).is_some_and(|direct| {
+            direct.host.parse::<std::net::IpAddr>().is_ok()
+                || direct.host == "localhost"
+                || self
+                    .allowed_origins
+                    .iter()
+                    .any(|origin| origin.host == direct.host)
+        });
+        if accepted {
+            return Ok(());
+        }
+        Err(ApiError::new(
+            ErrorCode::Forbidden,
+            "host is not allowed for /api/v2; address the listener by IP address or localhost, or configure --web-allowed-origin",
+            correlation_id,
+        ))
+    }
+
     /// Decide whether a request's `Origin` may receive a cross-origin response.
     ///
     /// `Ok(None)` means the request carried no `Origin` (not a browser CORS

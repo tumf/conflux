@@ -11,8 +11,12 @@
 //! it. On expiry the child is signalled and then reaped here, before the caller
 //! is told the deadline passed.
 //!
-//! Every command routed through this module is read-only by construction of its
-//! caller; nothing here fetches, writes a ref, or touches a working tree.
+//! Most callers are read-only; the upstream port also routes its network
+//! `fetch` and `push` here so a stalled remote cannot hold the merge lane.
+//! Every child runs with `GIT_TERMINAL_PROMPT=0`, so a missing credential fails
+//! instead of waiting on a terminal nobody is watching, and with `LC_ALL=C`, so
+//! diagnostics that callers classify (for example an unreachable remote) read
+//! the same under every operator locale.
 
 use std::path::Path;
 use std::process::{Output, Stdio};
@@ -76,7 +80,7 @@ impl GitDeadline {
     }
 }
 
-/// Run one read-only `git` command under `deadline`.
+/// Run one `git` command under `deadline`.
 ///
 /// `Ok(GitOutcome::DeadlineExpired)` means the child was killed and waited for,
 /// so no `git` process outlives this call. `Err` is reserved for a `git` that
@@ -91,6 +95,8 @@ pub async fn run_git(
     command
         .args(args)
         .current_dir(repo_root)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("LC_ALL", "C")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -269,6 +275,48 @@ mod tests {
             .await
             .expect("git must have reached the stalled endpoint");
         accepting.abort();
+    }
+
+    #[tokio::test]
+    async fn wait_transient_git_children_use_c_locale() {
+        let tmp = tempfile::tempdir().unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        let bare = tmp.path().join("remote.git");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(
+            tmp.path(),
+            &["init", "-q", "--bare", bare.to_str().unwrap()],
+        );
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        let marker = tmp.path().join("locale.txt");
+        // Git appends `"$@"` itself when the configured command needs a shell.
+        let pack = format!(
+            "printf '%s' \"${{LC_ALL-unset}}\" > '{}'; exec git-upload-pack",
+            marker.display()
+        );
+        git(&repo, &["config", "remote.origin.uploadpack", &pack]);
+
+        let outcome = run_git(&repo, &["ls-remote", "origin"], GitDeadline::Unbounded)
+            .await
+            .unwrap();
+        let GitOutcome::Finished(output) = outcome else {
+            panic!("ls-remote must finish");
+        };
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "C");
     }
 
     #[test]

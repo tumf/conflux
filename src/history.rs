@@ -9,6 +9,27 @@ use std::time::Duration;
 /// Default number of tail lines to capture from stdout/stderr
 const DEFAULT_TAIL_LINES: usize = 50;
 
+/// Byte budget for apply history injected into a prompt (same as acceptance history).
+pub const APPLY_HISTORY_CONTEXT_MAX_BYTES: usize = 16_384;
+
+/// Join blocks with `"\n\n"`, keeping the newest blocks that fit in `max_bytes`.
+///
+/// The newest block is always kept (even if alone it exceeds the limit; the
+/// prompt builder hard-caps it), and kept blocks stay in chronological order.
+fn join_newest_within(blocks: Vec<String>, max_bytes: usize) -> String {
+    let mut total = 0;
+    let mut start = blocks.len();
+    for (i, block) in blocks.iter().enumerate().rev() {
+        let added = block.len() + if start == blocks.len() { 0 } else { 2 };
+        if start != blocks.len() && total + added > max_bytes {
+            break;
+        }
+        total += added;
+        start = i;
+    }
+    blocks[start..].join("\n\n")
+}
+
 /// Collects stdout/stderr output and captures the last N lines as a summary.
 #[derive(Debug, Clone)]
 pub struct OutputCollector {
@@ -273,6 +294,26 @@ impl ApplyHistory {
         self.attempts.remove(change_id);
     }
 
+    /// Format only orchestration feedback entries for a resumed Apply prompt.
+    ///
+    /// Prior attempts' output tails are omitted: the resumed session already
+    /// holds that output. Returns an empty string when there is no feedback.
+    pub fn format_orchestration_feedback_context(&self, change_id: &str) -> String {
+        let blocks = self
+            .attempts
+            .get(change_id)
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| match entry {
+                ApplyHistoryEntry::OrchestrationFeedback(feedback) => {
+                    Some(feedback.format_context())
+                }
+                ApplyHistoryEntry::Attempt(_) => None,
+            })
+            .collect::<Vec<_>>();
+        join_newest_within(blocks, APPLY_HISTORY_CONTEXT_MAX_BYTES)
+    }
+
     /// Format history as context string for prompt injection.
     /// Returns an empty string if there are no previous attempts.
     pub fn format_context(&self, change_id: &str) -> String {
@@ -284,7 +325,7 @@ impl ApplyHistory {
             return String::new();
         }
 
-        attempts
+        let blocks = attempts
             .iter()
             .map(|entry| {
                 let a = match entry {
@@ -323,8 +364,8 @@ impl ApplyHistory {
                     stderr_line
                 )
             })
-            .collect::<Vec<_>>()
-            .join("\n\n")
+            .collect::<Vec<_>>();
+        join_newest_within(blocks, APPLY_HISTORY_CONTEXT_MAX_BYTES)
     }
 }
 
@@ -2116,5 +2157,64 @@ mod tests {
             formatted.len()
         );
         assert!(formatted.contains("phase: unsafe_evidence"));
+    }
+
+    fn byte_bound_feedback(i: usize) -> ApplyOrchestrationFeedback {
+        ApplyOrchestrationFeedback {
+            kind: ApplyOrchestrationFeedback::INCOMPLETE_STAGE,
+            summary: format!("FEEDBACK_{}_ {}", i, "x".repeat(1024)),
+            command: None,
+            exit_code: None,
+            stdout_tail: None,
+            stderr_tail: None,
+            required_action: "stage files".to_string(),
+        }
+    }
+
+    #[test]
+    fn apply_history_byte_bound_keeps_newest_attempts() {
+        let mut history = ApplyHistory::new();
+        for i in 1..=60 {
+            let mut attempt = create_test_attempt(i, false, 1);
+            attempt.stderr_tail = Some("e".repeat(1024));
+            history.record("change-a", attempt);
+        }
+        let context = history.format_context("change-a");
+        assert!(context.len() <= APPLY_HISTORY_CONTEXT_MAX_BYTES);
+        assert!(context.contains("<last_apply attempt=\"60\">"));
+        assert!(!context.contains("<last_apply attempt=\"1\">"));
+        assert_eq!(history.count("change-a"), 60);
+    }
+
+    #[test]
+    fn apply_history_byte_bound_keeps_newest_feedback() {
+        let mut history = ApplyHistory::new();
+        for i in 1..=60 {
+            history.record_orchestration_feedback("change-a", byte_bound_feedback(i));
+        }
+        let context = history.format_orchestration_feedback_context("change-a");
+        assert!(context.len() <= APPLY_HISTORY_CONTEXT_MAX_BYTES);
+        assert!(context.contains("FEEDBACK_60_"));
+        assert!(!context.contains("FEEDBACK_1_"));
+    }
+
+    #[test]
+    fn apply_history_byte_bound_small_history_is_unchanged() {
+        let mut history = ApplyHistory::new();
+        history.record("change-a", create_test_attempt(1, false, 30));
+        history.record("change-a", create_test_attempt(2, true, 45));
+        let expected = "<last_apply attempt=\"1\">\nstatus: failed\nduration: 30s\nerror: Test error\nexit_code: 1\n</last_apply>\n\n<last_apply attempt=\"2\">\nstatus: success\nduration: 45s\nexit_code: 0\n</last_apply>";
+        assert_eq!(history.format_context("change-a"), expected);
+
+        let mut feedback_history = ApplyHistory::new();
+        let (a, b) = (byte_bound_feedback(1), byte_bound_feedback(2));
+        let expected = format!("{}\n\n{}", a.format_context(), b.format_context());
+        feedback_history.record_orchestration_feedback("change-b", a);
+        feedback_history.record_orchestration_feedback("change-b", b);
+        assert_eq!(
+            feedback_history.format_orchestration_feedback_context("change-b"),
+            expected
+        );
+        assert_eq!(feedback_history.format_context("change-b"), expected);
     }
 }

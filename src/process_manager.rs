@@ -51,6 +51,10 @@ impl Drop for JobObjectGuard {
 pub struct ManagedChild {
     pub child: Child,
     pub handle: ProcessHandle,
+    /// Run once, after [`Self::wait`] observes the direct child reaped.
+    ///
+    /// Behind a mutex only so the child stays `Sync`; it is taken exactly once.
+    on_reaped: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 /// Result of a termination attempt.
@@ -114,7 +118,22 @@ impl ManagedChild {
     /// Creates a new managed child from a tokio Child process
     pub fn new(mut child: Child) -> io::Result<Self> {
         let handle = Self::create_handle(&mut child)?;
-        Ok(Self { child, handle })
+        Ok(Self {
+            child,
+            handle,
+            on_reaped: std::sync::Mutex::new(None),
+        })
+    }
+
+    /// Run `hook` once the direct child has been reaped through [`Self::wait`].
+    ///
+    /// Dropping the child without that reap drops the hook unrun, which is how
+    /// a caller that never waited is told nothing was proven.
+    pub fn on_reaped(&mut self, hook: impl FnOnce() + Send + 'static) {
+        *self
+            .on_reaped
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Box::new(hook));
     }
 
     #[cfg(unix)]
@@ -173,13 +192,50 @@ impl ManagedChild {
 
     /// Waits for the child process to exit
     pub async fn wait(&mut self) -> io::Result<std::process::ExitStatus> {
-        self.child.wait().await
+        let status = self.child.wait().await?;
+        let hook = self
+            .on_reaped
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(hook) = hook {
+            hook();
+        }
+        Ok(status)
     }
 
     /// Attempts to kill the child process (fallback to standard kill)
     #[allow(dead_code)]
     pub async fn kill(&mut self) -> io::Result<()> {
         self.child.kill().await
+    }
+}
+
+/// Per-transport-attempt capture of the agent session id.
+///
+/// Each spawned attempt calls [`SessionIdSlot::begin_attempt`], so a late line
+/// from an earlier child (whose generation is stale) is never adopted.
+#[derive(Debug, Default)]
+pub(crate) struct SessionIdSlot {
+    generation: u64,
+    id: Option<String>,
+}
+
+impl SessionIdSlot {
+    pub(crate) fn begin_attempt(&mut self) -> u64 {
+        self.generation += 1;
+        self.id = None;
+        self.generation
+    }
+
+    pub(crate) fn record(&mut self, generation: u64, id: String) {
+        if generation == self.generation && self.id.is_none() {
+            self.id = Some(id);
+        }
+    }
+
+    pub(crate) fn id(&self) -> Option<String> {
+        self.id.clone()
     }
 }
 
@@ -205,6 +261,8 @@ pub struct StreamingChildHandle {
     termination_rx: tokio::sync::oneshot::Receiver<CommandTermination>,
     /// Cached termination reason so the outcome can be read more than once.
     termination: Option<CommandTermination>,
+    /// Session id observed on the final transport attempt's raw stdout.
+    session_id_slot: Arc<std::sync::Mutex<SessionIdSlot>>,
 }
 
 #[allow(dead_code)] // kill() and id() are part of the public lifecycle API; not all callers use both
@@ -226,7 +284,25 @@ impl StreamingChildHandle {
             cleanup_report: None,
             termination_rx,
             termination: None,
+            session_id_slot: Arc::new(std::sync::Mutex::new(SessionIdSlot::default())),
         }
+    }
+
+    /// Shares the runner's per-attempt session id capture with this handle.
+    pub(crate) fn with_session_id_slot(
+        mut self,
+        slot: Arc<std::sync::Mutex<SessionIdSlot>>,
+    ) -> Self {
+        self.session_id_slot = slot;
+        self
+    }
+
+    /// Session id the final transport attempt printed, if any. Read after `wait()`.
+    pub fn observed_session_id(&self) -> Option<String> {
+        self.session_id_slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .id()
     }
 
     /// Builds a handle whose evidence is already published.
@@ -1052,6 +1128,29 @@ impl ProcessGroupControl for UnixProcessGroup {
     }
 }
 
+/// Non-destructive membership check of one process group.
+///
+/// `Some(true)` is positive proof the group is empty, `Some(false)` that a
+/// member is alive, and `None` that membership could not be determined. Signal
+/// 0 performs error checking only, so nothing is disturbed.
+#[cfg(unix)]
+pub fn process_group_is_empty(pgid: u32) -> Option<bool> {
+    if pgid == 0 {
+        return None;
+    }
+    match (UnixProcessGroup { pgid }).probe() {
+        ProbeResult::Empty => Some(true),
+        ProbeResult::MembersRemain => Some(false),
+        ProbeResult::Unknown(_) => None,
+    }
+}
+
+/// Non-Unix stub: there is no process group to probe, so nothing is proven.
+#[cfg(not(unix))]
+pub fn process_group_is_empty(_pgid: u32) -> Option<bool> {
+    None
+}
+
 /// Performs bounded process-group cleanup and returns typed quiescence evidence.
 ///
 /// Unlike [`cleanup_process_group`], the caller receives proof (or an explicit
@@ -1439,6 +1538,45 @@ mod cleanup_driver_tests {
 mod tests {
     use super::*;
     use tokio::process::Command;
+
+    #[test]
+    fn session_id_capture_slot_later_attempt_replaces_earlier() {
+        let mut slot = SessionIdSlot::default();
+        let a = slot.begin_attempt();
+        slot.record(a, "a".into());
+        let b = slot.begin_attempt();
+        slot.record(b, "b".into());
+        assert_eq!(slot.id(), Some("b".into()));
+    }
+
+    #[test]
+    fn session_id_capture_slot_ignores_late_record_from_earlier_attempt() {
+        let mut slot = SessionIdSlot::default();
+        let a = slot.begin_attempt();
+        let b = slot.begin_attempt();
+        slot.record(a, "a".into());
+        assert_eq!(slot.id(), None);
+        slot.record(b, "b".into());
+        assert_eq!(slot.id(), Some("b".into()));
+    }
+
+    #[test]
+    fn session_id_capture_slot_new_attempt_without_id_clears() {
+        let mut slot = SessionIdSlot::default();
+        let a = slot.begin_attempt();
+        slot.record(a, "a".into());
+        slot.begin_attempt();
+        assert_eq!(slot.id(), None);
+    }
+
+    #[test]
+    fn session_id_capture_slot_keeps_first_id_in_attempt() {
+        let mut slot = SessionIdSlot::default();
+        let a = slot.begin_attempt();
+        slot.record(a, "first".into());
+        slot.record(a, "second".into());
+        assert_eq!(slot.id(), Some("first".into()));
+    }
 
     #[tokio::test]
     async fn terminate_with_timeout_exits_cleanly() {

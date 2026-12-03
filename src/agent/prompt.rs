@@ -156,10 +156,44 @@ pub fn build_apply_prompt_with_skill(
     }
 
     if !history_context.is_empty() {
-        parts.push(history_context.to_string());
+        parts.push(bounded_prompt_component(
+            history_context,
+            crate::history::APPLY_HISTORY_CONTEXT_MAX_BYTES,
+        ));
     }
 
     parts.join("\n\n")
+}
+
+/// Fixed notice that opens every resumed Apply prompt.
+pub const APPLY_RESUME_NOTICE: &str = "This Apply continues your previous session for this change. Files, tasks.md and Acceptance findings may have changed since your last turn: re-read tasks.md and every file before you edit it, and treat the context below as the current state.";
+
+/// Build the prompt for a resumed Apply session.
+///
+/// Same inputs as [`build_apply_prompt_with_skill`]; callers pass the
+/// feedback-only history context (`format_orchestration_feedback_context`).
+pub fn build_apply_resume_prompt_with_skill(
+    apply_skill: &str,
+    workspace_path: Option<&Path>,
+    change_id: &str,
+    user_prompt: &str,
+    history_context: &str,
+    acceptance_tail_context: &str,
+    task_format_context: &str,
+) -> String {
+    format!(
+        "{}\n\n{}",
+        APPLY_RESUME_NOTICE,
+        build_apply_prompt_with_skill(
+            apply_skill,
+            workspace_path,
+            change_id,
+            user_prompt,
+            history_context,
+            acceptance_tail_context,
+            task_format_context,
+        )
+    )
 }
 
 /// Maximum number of task-format diagnostics carried into the repair prompt.
@@ -1199,6 +1233,111 @@ pub(crate) mod tests {
         ARCHIVE_READINESS_CONTEXT
     }
 
+    fn apply_session_resume_history() -> crate::history::ApplyHistory {
+        let mut history = crate::history::ApplyHistory::new();
+        history.record(
+            "change-a",
+            crate::history::ApplyAttempt {
+                attempt: 1,
+                success: true,
+                duration: std::time::Duration::from_secs(3),
+                error: None,
+                exit_code: Some(0),
+                stdout_tail: Some("PRIOR_STDOUT_TAIL_MARKER".to_string()),
+                stderr_tail: None,
+            },
+        );
+        history.record_orchestration_feedback(
+            "change-a",
+            crate::history::ApplyOrchestrationFeedback {
+                kind: crate::history::ApplyOrchestrationFeedback::INCOMPLETE_STAGE,
+                summary: "FEEDBACK_SUMMARY_MARKER".to_string(),
+                command: None,
+                exit_code: None,
+                stdout_tail: None,
+                stderr_tail: None,
+                required_action: "stage the files".to_string(),
+            },
+        );
+        history
+    }
+
+    fn apply_session_resume_build(resume: bool) -> String {
+        let history = apply_session_resume_history();
+        let build = if resume {
+            build_apply_resume_prompt_with_skill
+        } else {
+            build_apply_prompt_with_skill
+        };
+        let history_context = if resume {
+            history.format_orchestration_feedback_context("change-a")
+        } else {
+            history.format_context("change-a")
+        };
+        build(
+            "cflx-apply",
+            Some(Path::new("/tmp/ws")),
+            "change-a",
+            "USER_APPLY_PROMPT_MARKER",
+            &history_context,
+            "ACCEPTANCE_FINDING_MARKER",
+            "TASK_FORMAT_CONTEXT_MARKER",
+        )
+    }
+
+    #[test]
+    fn apply_session_resume_prompt_starts_with_notice() {
+        let prompt = apply_session_resume_build(true);
+        assert!(prompt.starts_with(&format!("{APPLY_RESUME_NOTICE}\n\n")));
+    }
+
+    #[test]
+    fn apply_session_resume_prompt_keeps_canonical_inputs() {
+        let prompt = apply_session_resume_build(true);
+        let fresh_body = build_apply_prompt_with_skill(
+            "cflx-apply",
+            Some(Path::new("/tmp/ws")),
+            "change-a",
+            "USER_APPLY_PROMPT_MARKER",
+            &apply_session_resume_history().format_orchestration_feedback_context("change-a"),
+            "ACCEPTANCE_FINDING_MARKER",
+            "TASK_FORMAT_CONTEXT_MARKER",
+        );
+        assert!(prompt.ends_with(&fresh_body));
+        for part in [
+            skill_prelude("cflx-apply"),
+            change_paths_block(Some(Path::new("/tmp/ws")), "change-a"),
+            task_update_contract(Some(Path::new("/tmp/ws")), "change-a"),
+        ] {
+            assert!(prompt.contains(&part));
+        }
+        assert!(prompt.contains(APPLY_SYSTEM_PROMPT));
+        for marker in [
+            "USER_APPLY_PROMPT_MARKER",
+            "TASK_FORMAT_CONTEXT_MARKER",
+            "ACCEPTANCE_FINDING_MARKER",
+            "FEEDBACK_SUMMARY_MARKER",
+        ] {
+            assert!(prompt.contains(marker), "missing {marker}");
+        }
+    }
+
+    #[test]
+    fn apply_session_resume_prompt_omits_prior_attempt_tails() {
+        let prompt = apply_session_resume_build(true);
+        assert!(!prompt.contains("<last_apply"));
+        assert!(!prompt.contains("PRIOR_STDOUT_TAIL_MARKER"));
+    }
+
+    #[test]
+    fn apply_session_resume_prompt_fresh_prompt_keeps_tails() {
+        let prompt = apply_session_resume_build(false);
+        assert!(!prompt.contains(APPLY_RESUME_NOTICE));
+        assert!(prompt.contains("<last_apply attempt=\"1\">"));
+        assert!(prompt.contains("PRIOR_STDOUT_TAIL_MARKER"));
+        assert!(prompt.contains("FEEDBACK_SUMMARY_MARKER"));
+    }
+
     #[test]
     fn append_optional_prompt_noops_for_missing_empty_and_whitespace() {
         assert_eq!(append_optional_prompt("base".to_string(), None), "base");
@@ -2227,5 +2366,65 @@ pub(crate) mod tests {
             "context length was {}",
             context.len()
         );
+    }
+
+    #[test]
+    fn apply_history_byte_bound_prompt_stays_below_arg_limit() {
+        let mut history = crate::history::ApplyHistory::new();
+        history.record(
+            "change-a",
+            crate::history::ApplyAttempt {
+                attempt: 1,
+                success: false,
+                duration: std::time::Duration::from_secs(1),
+                error: None,
+                exit_code: Some(1),
+                stdout_tail: Some("y".repeat(200 * 1024)),
+                stderr_tail: None,
+            },
+        );
+        let history_context = history.format_context("change-a");
+        assert!(history_context.len() > crate::history::APPLY_HISTORY_CONTEXT_MAX_BYTES);
+        let prompt = build_apply_prompt_with_skill(
+            "cflx-apply",
+            None,
+            "change-a",
+            "",
+            &history_context,
+            "",
+            "",
+        );
+        assert!(prompt.len() < 131_072);
+        assert!(prompt.ends_with("...[truncated]"));
+    }
+
+    #[test]
+    fn apply_history_byte_bound_resume_prompt_keeps_newest_feedback() {
+        let mut history = crate::history::ApplyHistory::new();
+        for i in 1..=60 {
+            history.record_orchestration_feedback(
+                "change-a",
+                crate::history::ApplyOrchestrationFeedback {
+                    kind: crate::history::ApplyOrchestrationFeedback::INCOMPLETE_STAGE,
+                    summary: format!("FEEDBACK_{}_ {}", i, "x".repeat(1024)),
+                    command: None,
+                    exit_code: None,
+                    stdout_tail: None,
+                    stderr_tail: None,
+                    required_action: "stage files".to_string(),
+                },
+            );
+        }
+        let prompt = build_apply_resume_prompt_with_skill(
+            "cflx-apply",
+            None,
+            "change-a",
+            "",
+            &history.format_orchestration_feedback_context("change-a"),
+            "",
+            "",
+        );
+        assert!(prompt.contains("FEEDBACK_60_"));
+        assert!(!prompt.contains("FEEDBACK_1_"));
     }
 }

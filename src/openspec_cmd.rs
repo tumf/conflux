@@ -774,6 +774,47 @@ mod validation_tests {
         assert_eq!((completed, total), (1, 2));
     }
 
+    const UNCLOSED_FENCE_TASKS: &str = "- [x] 1. A\n````md\nexample\n```\n- [ ] 2. B\n";
+    const CLOSED_LONG_FENCE_TASKS: &str = "- [x] 1. A\n````\n```\n- [ ] fenced\n````\n- [ ] 2. B\n";
+
+    fn unclosed_fence_errors(content: &str, strict: bool) -> Vec<String> {
+        let (errors, _) = validate_tasks_content(content, "test", strict, "off", None, None);
+        errors
+            .into_iter()
+            .filter(|error| error.contains("Unclosed code fence"))
+            .collect()
+    }
+
+    #[test]
+    fn unclosed_fence_count_tasks_counts_tail() {
+        assert_eq!(count_tasks(UNCLOSED_FENCE_TASKS), (1, 2));
+        assert_eq!(
+            count_tasks("- [x] 1. A\n~~~~\nexample\n~~~\n- [ ] 2. B\n"),
+            (1, 2)
+        );
+        assert_eq!(count_tasks(CLOSED_LONG_FENCE_TASKS), (1, 2));
+        assert_eq!(count_tasks("```cargo test``` passes\n- [ ] next\n"), (0, 1));
+    }
+
+    #[test]
+    fn unclosed_fence_is_reported_by_validation() {
+        for strict in [false, true] {
+            let errors = unclosed_fence_errors(UNCLOSED_FENCE_TASKS, strict);
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert!(errors[0].contains("tasks.md:2"), "{errors:?}");
+            assert!(unclosed_fence_errors(CLOSED_LONG_FENCE_TASKS, strict).is_empty());
+            assert!(
+                unclosed_fence_errors("```cargo test``` passes\n- [ ] next\n", strict).is_empty()
+            );
+        }
+        let (errors, _) =
+            validate_tasks_content(CLOSED_LONG_FENCE_TASKS, "test", true, "off", None, None);
+        assert!(
+            !errors.iter().any(|error| error.contains("fenced")),
+            "{errors:?}"
+        );
+    }
+
     #[test]
     fn validate_tasks_ignores_recovered_notes_inside_fences() {
         for (strict, evidence_mode) in [(false, "off"), (true, "error")] {
@@ -2016,36 +2057,19 @@ mod openspec_list_show_tests {
     use chrono::Local;
     use std::collections::HashMap;
     use std::env;
-    use std::sync::MutexGuard;
     use tempfile::TempDir;
 
     struct CwdTestGuard {
-        _lock: MutexGuard<'static, ()>,
-        original_cwd: PathBuf,
+        _lock: crate::test_support::CwdGuard,
     }
 
     impl CwdTestGuard {
         fn enter(path: &Path) -> Self {
-            let lock = cwd_lock()
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let original_cwd = env::current_dir().unwrap();
+            // The shared guard restores the original cwd when dropped.
+            let lock = crate::test_support::cwd_lock().lock().unwrap();
             env::set_current_dir(path).unwrap();
-            Self {
-                _lock: lock,
-                original_cwd,
-            }
+            Self { _lock: lock }
         }
-    }
-
-    impl Drop for CwdTestGuard {
-        fn drop(&mut self) {
-            env::set_current_dir(&self.original_cwd).unwrap();
-        }
-    }
-
-    fn cwd_lock() -> &'static std::sync::Mutex<()> {
-        crate::test_support::cwd_lock()
     }
 
     fn create_change(dir: &Path, proposal_title: &str, tasks: &str) {
@@ -2828,9 +2852,10 @@ mod openspec_list_show_tests {
         fs::write(change_dir.join("proposal.md"), invalid).unwrap();
         let (valid, errors, _) = mgr.validate_change(Some("verification-contract"), true, "off");
         assert!(!valid);
-        assert!(errors
-            .iter()
-            .any(|error| error.contains("duplicate verification id")));
+        // Reported once per occurrence by the shared planner, on the trimmed ID.
+        assert!(errors.iter().any(|error| error
+            .contains("verification-contract: verification 'duplicate': id: ")
+            && error.contains("(declaration_duplicate_id)")));
         assert!(errors
             .iter()
             .any(|error| error.contains("post-integration requires owner")));
@@ -3612,8 +3637,8 @@ mod openspec_list_show_tests {
         assert!(!target_valid);
         assert!(
             target_errors.iter().any(|error| error
-                .contains("malformed-target: proposal.md verification metadata")
-                && error.contains("surprise_key")),
+                == "malformed-target: verification 'local-tests': surprise_key: unknown \
+                    verification field (declaration_metadata_invalid)"),
             "{target_errors:?}"
         );
         assert!(
@@ -3971,6 +3996,170 @@ mod openspec_list_show_tests {
         assert!(change_dir.exists());
     }
 
+    const ADDED_FIRST: &str = "## ADDED Requirements\n\n### Requirement: First Added\n\nThe system SHALL add first.\n\n#### Scenario: First\n- WHEN first runs\n- THEN it is added\n";
+    const ADDED_SECOND: &str = "## ADDED Requirements\n\n### Requirement: Second Added\n\nThe system SHALL add second.\n\n#### Scenario: Second\n- WHEN second runs\n- THEN it is added\n";
+
+    fn archive_entry_exists(root: &Path, change_id: &str) -> bool {
+        fs::read_dir(root.join("openspec/changes/archive"))
+            .map(|entries| {
+                entries.filter_map(|e| e.ok()).any(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .ends_with(&format!("-{change_id}"))
+                })
+            })
+            .unwrap_or(false)
+    }
+
+    fn add_delta(change_dir: &Path, spec_name: &str, delta: &[u8]) {
+        let spec_dir = change_dir.join("specs").join(spec_name);
+        fs::create_dir_all(&spec_dir).unwrap();
+        fs::write(spec_dir.join("spec.md"), delta).unwrap();
+    }
+
+    #[test]
+    fn test_archive_promotion_unreadable_canonical_fails_before_any_write() {
+        let temp = TempDir::new().unwrap();
+        let _guard = CwdTestGuard::enter(temp.path());
+
+        create_canonical_spec(
+            temp.path(),
+            "aaa-first",
+            "# First\n\n### Requirement: Existing\n\nStays.\n",
+        );
+        let second_dir = temp.path().join("openspec/specs/zzz-second");
+        fs::create_dir_all(&second_dir).unwrap();
+        fs::write(second_dir.join("spec.md"), b"# Second\n\xFF\xFE broken\n").unwrap();
+        let first_before = fs::read(temp.path().join("openspec/specs/aaa-first/spec.md")).unwrap();
+        let second_before = fs::read(second_dir.join("spec.md")).unwrap();
+
+        let change_id = "unreadable-canonical";
+        let change_dir = temp.path().join("openspec/changes").join(change_id);
+        create_strict_change_with_spec_delta(&change_dir, "aaa-first", ADDED_FIRST);
+        add_delta(&change_dir, "zzz-second", ADDED_SECOND.as_bytes());
+
+        let err = OpenSpecManager::new()
+            .archive_change(change_id, false)
+            .expect_err("unreadable canonical spec must fail the archive");
+
+        assert!(err.contains("zzz-second"), "{err}");
+        assert!(change_dir.exists());
+        assert!(!archive_entry_exists(temp.path(), change_id));
+        assert_eq!(
+            fs::read(temp.path().join("openspec/specs/aaa-first/spec.md")).unwrap(),
+            first_before
+        );
+        assert_eq!(fs::read(second_dir.join("spec.md")).unwrap(), second_before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_archive_promotion_write_failure_keeps_change_and_reports_written() {
+        let temp = TempDir::new().unwrap();
+        let _guard = CwdTestGuard::enter(temp.path());
+
+        create_canonical_spec(
+            temp.path(),
+            "aaa-first",
+            "# First\n\n### Requirement: Existing\n\nStays.\n",
+        );
+        // Dangling symlink: canonical read is NotFound, create_dir_all fails even for root.
+        std::os::unix::fs::symlink(
+            temp.path().join("missing-target"),
+            temp.path().join("openspec/specs/zzz-second"),
+        )
+        .unwrap();
+
+        let change_id = "write-failure";
+        let change_dir = temp.path().join("openspec/changes").join(change_id);
+        create_strict_change_with_spec_delta(&change_dir, "aaa-first", ADDED_FIRST);
+        add_delta(&change_dir, "zzz-second", ADDED_SECOND.as_bytes());
+
+        let err = OpenSpecManager::new()
+            .archive_change(change_id, false)
+            .expect_err("write failure must fail the archive");
+
+        assert!(err.contains("zzz-second"), "{err}");
+        assert!(err.contains("aaa-first"), "{err}");
+        assert!(err.contains("not archived"), "{err}");
+        assert!(change_dir.exists());
+        assert!(!archive_entry_exists(temp.path(), change_id));
+        assert!(!temp
+            .path()
+            .join("openspec/specs/zzz-second/spec.md")
+            .exists());
+        let first =
+            fs::read_to_string(temp.path().join("openspec/specs/aaa-first/spec.md")).unwrap();
+        assert!(first.contains("### Requirement: First Added"));
+    }
+
+    #[test]
+    fn test_archive_promotion_unreadable_delta_fails_closed() {
+        let temp = TempDir::new().unwrap();
+        let _guard = CwdTestGuard::enter(temp.path());
+
+        let change_id = "unreadable-delta";
+        let change_dir = temp.path().join("openspec/changes").join(change_id);
+        create_strict_change_with_spec_delta(&change_dir, "new-capability", ADDED_FIRST);
+        add_delta(
+            &change_dir,
+            "new-capability",
+            b"## ADDED Requirements\n\xFF\n",
+        );
+
+        let result = OpenSpecManager::new().archive_change(change_id, false);
+
+        assert!(result.is_err(), "{result:?}");
+        assert!(change_dir.exists());
+        assert!(!archive_entry_exists(temp.path(), change_id));
+        assert!(!temp.path().join("openspec/specs/new-capability").exists());
+    }
+
+    #[test]
+    fn test_archive_promotion_writes_specs_then_moves_change() {
+        let temp = TempDir::new().unwrap();
+        let _guard = CwdTestGuard::enter(temp.path());
+
+        create_canonical_spec(
+            temp.path(),
+            "existing-capability",
+            "# Existing\n\n### Requirement: Existing Feature\n\nOld behavior.\n",
+        );
+        let change_id = "happy-promotion";
+        let change_dir = temp.path().join("openspec/changes").join(change_id);
+        create_strict_change_with_spec_delta(
+            &change_dir,
+            "existing-capability",
+            "## MODIFIED Requirements\n\n### Requirement: Existing Feature\n\nThe system SHALL use new behavior.\n\n#### Scenario: New behavior\n- WHEN the feature runs\n- THEN new behavior applies\n",
+        );
+        add_delta(&change_dir, "new-capability", ADDED_FIRST.as_bytes());
+
+        let message = OpenSpecManager::new()
+            .archive_change(change_id, false)
+            .expect("archive should succeed");
+
+        assert!(message.starts_with("Archived to openspec/changes/archive/"));
+        assert!(message.contains("existing-capability"));
+        assert!(message.contains("new-capability"));
+        let existing = fs::read_to_string(
+            temp.path()
+                .join("openspec/specs/existing-capability/spec.md"),
+        )
+        .unwrap();
+        assert!(existing.contains("The system SHALL use new behavior."));
+        let added =
+            fs::read_to_string(temp.path().join("openspec/specs/new-capability/spec.md")).unwrap();
+        assert!(added.contains("### Requirement: First Added"));
+        assert!(!change_dir.exists());
+        assert!(temp
+            .path()
+            .join(format!(
+                "openspec/changes/archive/{}-{change_id}",
+                Local::now().format("%Y-%m-%d")
+            ))
+            .exists());
+    }
+
     #[test]
     fn test_validate_change_classifies_archived_dependency_as_warning() {
         let temp = TempDir::new().unwrap();
@@ -4020,6 +4209,156 @@ mod openspec_list_show_tests {
             .iter()
             .any(|e| e.contains("missing-dep") && e.contains("invalid")));
         assert!(warnings.is_empty());
+    }
+
+    // ─── Required verification declarations fail closed ────────────────────
+
+    /// One verification declaration with explicit role metadata.
+    fn fail_closed_declaration(
+        id: &str,
+        phase: &str,
+        owner: &str,
+        class: &str,
+        role: &str,
+        command: &str,
+    ) -> String {
+        format!(
+            "  - id: {id}\n    requirement: validator behavior\n    phase: {phase}\n    owner: {owner}\n    trigger: pull request\n    automation: Cargo.toml\n    evidence: \"{command}\"\n    rerun: \"{command}\"\n    prerequisites: []\n    execution_class: {class}\n    completion_role: {role}\n"
+        )
+    }
+
+    /// A strict-valid implementation change whose verification list is `entries`.
+    fn create_fail_closed_change(root: &Path, change_id: &str, entries: &[String]) {
+        let dir = root.join("openspec/changes").join(change_id);
+        fs::create_dir_all(dir.join("specs/fail-closed")).unwrap();
+        fs::write(
+            dir.join("proposal.md"),
+            format!(
+                "---\nverifications:\n{}---\n# Fail closed fixture\n\n**Change Type**: implementation\n\n## Problem\nvalidator fixture\n",
+                entries.concat()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("tasks.md"),
+            "## Implementation Tasks\n- [ ] 1. validator update (verification: unit - cargo test openspec_cmd --lib; verification-id: local-gate)\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("specs/fail-closed/spec.md"),
+            "## ADDED Requirements\n\n### Requirement: Fail closed\n\nThe validator SHALL fail closed.\n\n#### Scenario: Fail closed\n- **WHEN** validation runs\n- **THEN** it fails closed\n",
+        )
+        .unwrap();
+        fs::write(root.join("Cargo.toml"), "[package]\nname = \"fixture\"\n").unwrap();
+        track_file(root, "Cargo.toml");
+    }
+
+    fn required_declaration(id: &str, command: &str) -> String {
+        fail_closed_declaration(
+            id,
+            "pre-integration",
+            "conflux-acceptance",
+            "repository-local",
+            "change-blocking",
+            command,
+        )
+    }
+
+    #[test]
+    fn required_verification_fail_closed_strict_and_archive_gate_reject_shell_syntax() {
+        let temp = TempDir::new().unwrap();
+        let _guard = CwdTestGuard::enter(temp.path());
+        create_fail_closed_change(
+            temp.path(),
+            "shell-required",
+            &[required_declaration(
+                "piped-gate",
+                "cargo test | tee out.log",
+            )],
+        );
+
+        let mgr = OpenSpecManager::new();
+        // `--strict` is ("strict", evidence off); `--archive-gate` is strict with
+        // evidence "error", exactly as `main.rs` maps the flags.
+        for evidence in ["off", "error"] {
+            let (is_valid, errors, _warnings) =
+                mgr.validate_change(Some("shell-required"), true, evidence);
+            assert!(
+                !is_valid,
+                "{evidence}: a shell-syntax required gate must fail"
+            );
+            assert!(
+                errors.iter().any(|error| error
+                    .starts_with("shell-required: verification 'piped-gate': rerun: ")
+                    && error.ends_with("(declaration_shell_syntax)")),
+                "{evidence}: {errors:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn required_verification_fail_closed_non_required_shell_syntax_stays_valid() {
+        let temp = TempDir::new().unwrap();
+        let _guard = CwdTestGuard::enter(temp.path());
+        create_fail_closed_change(
+            temp.path(),
+            "shell-observation",
+            &[
+                required_declaration("local-gate", "cargo test --lib"),
+                fail_closed_declaration(
+                    "deployed-observation",
+                    "post-integration",
+                    "repository-automation",
+                    "deployed-service",
+                    "operational-observation",
+                    "curl -fsS https://example.invalid/health | jq .status",
+                ),
+            ],
+        );
+
+        let mgr = OpenSpecManager::new();
+        let (is_valid, errors, _warnings) =
+            mgr.validate_change(Some("shell-observation"), true, "error");
+
+        assert!(
+            is_valid,
+            "a non-required declaration is never rejected for its command: {errors:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn required_verification_fail_closed_verify_executes_nothing_for_an_invalid_set() {
+        let temp = TempDir::new().unwrap();
+        let marker = temp.path().join("gate-ran");
+        let workspace = temp.path().join("repo");
+        fs::create_dir_all(&workspace).unwrap();
+        create_fail_closed_change(
+            &workspace,
+            "invalid-set",
+            &[
+                required_declaration("valid-gate", &format!("touch {}", marker.display())),
+                required_declaration("piped-gate", &format!("touch {} && true", marker.display())),
+            ],
+        );
+
+        for (verification_id, plan_only) in [
+            (None, true),
+            (None, false),
+            // Selecting the valid declaration does not narrow defect evaluation.
+            (Some("valid-gate"), false),
+        ] {
+            let status = verify::verify_in_workspace(
+                &workspace,
+                "invalid-set",
+                verification_id,
+                plan_only,
+                true,
+            )
+            .await
+            .expect("an invalid set is a report, not an error");
+            assert_eq!(status, 1, "{verification_id:?} plan_only={plan_only}");
+        }
+        assert!(!marker.exists(), "no declared command may run");
     }
 }
 

@@ -153,6 +153,15 @@ async fn commit_archive_to_base(repo_root: &Path, archive_leaf: &str, change_id:
         .await
         .or_fail("unexpected error");
 }
+/// A readable proposal with no verification declarations: a legitimately
+/// empty Acceptance allowlist. A missing proposal is source-unavailable and
+/// settles as a manifest hold, which is not what these routing cases exercise.
+fn write_readable_proposal(repo_root: &std::path::Path, change_id: &str) {
+    let change_dir = repo_root.join("openspec/changes").join(change_id);
+    std::fs::create_dir_all(&change_dir).or_fail("unexpected error");
+    std::fs::write(change_dir.join("proposal.md"), "# Change\n").or_fail("unexpected error");
+}
+
 #[tokio::test]
 async fn resolving_dependency_blocks_its_dependent_but_not_unrelated_dispatch() {
     let temp = TempDir::new().or_fail("create temp repo");
@@ -437,15 +446,29 @@ async fn metadata_read_failure_blocks_dispatch_even_without_analyzer_dependencie
                 .is_empty(),
             "{change_id} must not dispatch"
         );
-        let mut saw_metadata_error = false;
+        let mut change_local_errors = 0;
         while let Ok(event) = event_rx.try_recv() {
-            if let ExecutionEvent::Error { message } = event {
-                saw_metadata_error |= message.contains("dependency metadata could not be read");
+            match event {
+                ExecutionEvent::ProcessingError { id, error } => {
+                    assert_eq!(id, change_id);
+                    assert!(
+                        error.contains(&format!("openspec/changes/{change_id}/proposal.md")),
+                        "{error}"
+                    );
+                    change_local_errors += 1;
+                }
+                ExecutionEvent::Error { message } => {
+                    panic!("{change_id} metadata failure must stay change-local: {message}")
+                }
+                ExecutionEvent::DependencyBlocked { .. } => {
+                    panic!("{change_id} metadata failure must not be a dependency wait")
+                }
+                _ => {}
             }
         }
-        assert!(
-            saw_metadata_error,
-            "{change_id} metadata failure must block dispatch visibly"
+        assert_eq!(
+            change_local_errors, 1,
+            "{change_id} metadata failure must block dispatch visibly as a change-local error"
         );
     }
 }
@@ -764,6 +787,7 @@ fn test_skip_reason_for_merge_deferred_dependency() {
         reject_wait_changes: HashSet::new(),
         merge_wait_changes: HashSet::new(),
         dependency_blocker_fingerprints: HashMap::new(),
+        proposal_metadata_error_epochs: HashMap::new(),
         force_recreate_worktree: HashSet::new(),
         hooks: None,
         cancel_token: None,
@@ -929,6 +953,7 @@ async fn test_merge_conflictless_path_skips_resolve_started_event() {
         reject_wait_changes: HashSet::new(),
         merge_wait_changes: HashSet::new(),
         dependency_blocker_fingerprints: HashMap::new(),
+        proposal_metadata_error_epochs: HashMap::new(),
         force_recreate_worktree: HashSet::new(),
         hooks: None,
         cancel_token: None,
@@ -1110,6 +1135,7 @@ async fn test_merge_conflict_path_emits_resolve_started_event() {
         reject_wait_changes: HashSet::new(),
         merge_wait_changes: HashSet::new(),
         dependency_blocker_fingerprints: HashMap::new(),
+        proposal_metadata_error_epochs: HashMap::new(),
         force_recreate_worktree: HashSet::new(),
         hooks: None,
         cancel_token: None,
@@ -1346,6 +1372,7 @@ async fn test_merge_retries_when_merge_commit_missing() {
         reject_wait_changes: HashSet::new(),
         merge_wait_changes: HashSet::new(),
         dependency_blocker_fingerprints: HashMap::new(),
+        proposal_metadata_error_epochs: HashMap::new(),
         force_recreate_worktree: HashSet::new(),
         hooks: None,
         cancel_token: None,
@@ -1574,6 +1601,7 @@ async fn test_merge_resolves_conflict_with_resolve_command() {
         reject_wait_changes: HashSet::new(),
         merge_wait_changes: HashSet::new(),
         dependency_blocker_fingerprints: HashMap::new(),
+        proposal_metadata_error_epochs: HashMap::new(),
         force_recreate_worktree: HashSet::new(),
         hooks: None,
         cancel_token: None,
@@ -1808,6 +1836,7 @@ async fn test_merge_retries_after_pre_commit_changes() {
         reject_wait_changes: HashSet::new(),
         merge_wait_changes: HashSet::new(),
         dependency_blocker_fingerprints: HashMap::new(),
+        proposal_metadata_error_epochs: HashMap::new(),
         force_recreate_worktree: HashSet::new(),
         hooks: None,
         cancel_token: None,
@@ -1872,6 +1901,7 @@ async fn test_merge_retries_after_pre_commit_changes() {
 async fn test_execute_acceptance_in_workspace_emits_gate_specific_failure_log_context() {
     let repo_root = TempDir::new().or_fail("unexpected error");
     init_git_repo(repo_root.path()).await;
+    write_readable_proposal(repo_root.path(), "change-a");
 
     // Create a workspace commit so acceptance diff context has a real delta target.
     std::fs::write(repo_root.path().join("feature.rs"), "fn gate() {}\n")
@@ -1996,6 +2026,7 @@ async fn test_execute_acceptance_in_workspace_emits_gate_specific_failure_log_co
 async fn test_acceptance_fail_records_follow_up_tasks() {
     let repo_root = TempDir::new().or_fail("unexpected error");
     init_git_repo(repo_root.path()).await;
+    write_readable_proposal(repo_root.path(), "change-a");
 
     std::fs::write(repo_root.path().join("feature.rs"), "fn gate() {}\n")
         .or_fail("unexpected error");
@@ -2333,6 +2364,7 @@ fn repeated_follow_up_recovery_produces_identical_files() {
 async fn test_acceptance_history_records_end_revision_when_head_changes() {
     let repo_root = TempDir::new().or_fail("unexpected error");
     init_git_repo(repo_root.path()).await;
+    write_readable_proposal(repo_root.path(), "change-a");
 
     std::fs::write(repo_root.path().join("feature.rs"), "fn gate() {}\n")
         .or_fail("unexpected error");
@@ -2424,6 +2456,7 @@ async fn test_acceptance_history_records_end_revision_when_head_changes() {
 async fn test_acceptance_diff_base_uses_last_acceptance_end_revision() {
     let repo_root = TempDir::new().or_fail("unexpected error");
     init_git_repo(repo_root.path()).await;
+    write_readable_proposal(repo_root.path(), "change-a");
 
     std::fs::write(repo_root.path().join("feature.rs"), "fn gate() {}\n")
         .or_fail("unexpected error");
@@ -2545,6 +2578,7 @@ async fn test_acceptance_diff_base_uses_last_acceptance_end_revision() {
 async fn test_archive_guard_allows_archive_after_acceptance_head_change_pass() {
     let repo_root = TempDir::new().or_fail("unexpected error");
     init_git_repo(repo_root.path()).await;
+    write_readable_proposal(repo_root.path(), "change-a");
 
     std::fs::write(repo_root.path().join("feature.rs"), "fn gate() {}\n")
         .or_fail("unexpected error");
@@ -9493,6 +9527,11 @@ async fn parallel_pass_to_archive_to_merge_never_creates_or_cleans_an_acceptance
     // resolve command in this fixture may still fail the later conflict phase;
     // what this regression asserts is that archive verification never produces
     // a manual deferral and that the change reaches the resolving stage.
+    //
+    // The direct attempt enters the process-global base lane, so it shares the
+    // fixture serialization lock with every other lane-entering test; the
+    // pipeline preparation above stays parallel.
+    let _merge_lock_test_guard = merge_lock_test_mutex().lock().await;
     let attempt = executor
         .attempt_merge(
             std::slice::from_ref(&workspace.workspace_name),
@@ -11190,6 +11229,9 @@ async fn test_dirty_to_clean_resolve_wait_wakes_retry_without_new_trigger() {
     executor.sync_resolve_wait_from_shared_state().await;
     executor.last_dispatched_resolve_wait_changes = executor.resolve_wait_changes.clone();
 
+    // Both inline retries can reach `attempt_merge` and the process-global base
+    // lane, so hold the shared fixture lock across them and their assertions.
+    let _merge_lock_test_guard = merge_lock_test_mutex().lock().await;
     executor.maybe_dispatch_resolve_wait_retry().await;
     assert!(
         !executor.should_dispatch_resolve_wait_retry(),
@@ -11924,6 +11966,7 @@ async fn test_acceptance_finalizes_on_standalone_verdict_without_inactivity_retr
     use std::time::{Duration, Instant};
     let repo_root = TempDir::new().or_fail("unexpected error");
     init_git_repo(repo_root.path()).await;
+    write_readable_proposal(repo_root.path(), "change-a");
 
     std::fs::write(repo_root.path().join("feature.rs"), "fn gate() {}\n")
         .or_fail("unexpected error");
@@ -12038,6 +12081,7 @@ async fn test_acceptance_finalizes_on_standalone_verdict_without_inactivity_retr
 async fn test_acceptance_command_failure_does_not_create_acceptance_report() {
     let repo_root = TempDir::new().or_fail("unexpected error");
     init_git_repo(repo_root.path()).await;
+    write_readable_proposal(repo_root.path(), "change-a");
 
     std::fs::write(repo_root.path().join("feature.rs"), "fn gate() {}\n")
         .or_fail("unexpected error");
@@ -12145,6 +12189,7 @@ async fn test_acceptance_cancels_while_waiting_for_silent_streaming_output() {
 
     let repo_root = TempDir::new().or_fail("unexpected error");
     init_git_repo(repo_root.path()).await;
+    write_readable_proposal(repo_root.path(), "change-a");
 
     let acceptance_config = create_test_config_with(OrchestratorConfig {
         acceptance_command: Some("sh -c 'sleep 30'".to_string()),
@@ -12293,6 +12338,7 @@ async fn test_archive_cancels_while_waiting_for_silent_streaming_output() {
 async fn test_acceptance_trailing_text_pass_is_not_canonical() {
     let repo_root = TempDir::new().or_fail("unexpected error");
     init_git_repo(repo_root.path()).await;
+    write_readable_proposal(repo_root.path(), "change-a");
 
     std::fs::write(repo_root.path().join("feature.rs"), "fn gate() {}\n")
         .or_fail("unexpected error");
@@ -12382,6 +12428,7 @@ async fn test_acceptance_trailing_text_pass_is_not_canonical() {
 async fn test_acceptance_status_only_exit_is_missing_verdict_not_continue() {
     let repo_root = TempDir::new().or_fail("unexpected error");
     init_git_repo(repo_root.path()).await;
+    write_readable_proposal(repo_root.path(), "change-a");
 
     std::fs::write(repo_root.path().join("feature.rs"), "fn gate() {}\n")
         .or_fail("unexpected error");
@@ -12509,6 +12556,7 @@ async fn test_acceptance_status_only_exit_is_missing_verdict_not_continue() {
 async fn test_acceptance_explicit_continue_verdict_retains_continue_routing() {
     let repo_root = TempDir::new().or_fail("unexpected error");
     init_git_repo(repo_root.path()).await;
+    write_readable_proposal(repo_root.path(), "change-a");
 
     std::fs::write(repo_root.path().join("feature.rs"), "fn gate() {}\n")
         .or_fail("unexpected error");
@@ -12590,6 +12638,7 @@ async fn test_acceptance_explicit_continue_verdict_retains_continue_routing() {
 async fn test_acceptance_json_verdict_pass_overrides_malformed_text() {
     let repo_root = TempDir::new().or_fail("unexpected error");
     init_git_repo(repo_root.path()).await;
+    write_readable_proposal(repo_root.path(), "change-a");
 
     std::fs::write(repo_root.path().join("feature.rs"), "fn gate() {}\n")
         .or_fail("unexpected error");
@@ -15780,4 +15829,801 @@ async fn preparing_is_not_announced_for_a_change_made_terminal_while_waiting_for
 
     assert_no_preparation_happened(&outcome, "failed-late");
     assert_eq!(reducer.read().await.display_status("failed-late"), "error");
+}
+
+// ============================================================================
+// Idle stop-and-dequeue requeue: admission gate marker settlement
+// ============================================================================
+//
+// The gate is called directly, with the label of either call site, on an
+// executor that is never asked to touch a repository. Real `DynamicQueue`,
+// in-memory reducer, no process or Git: deterministic, default suite.
+
+const IDLE_REQUEUE_GATE_STAGES: [&str; 2] =
+    ["before dispatch", "after acquiring an execution slot"];
+
+struct IdleRequeueGate {
+    executor: Arc<ParallelExecutor>,
+    queue: Arc<crate::tui::queue::DynamicQueue>,
+    shared: Option<Arc<RwLock<OrchestratorState>>>,
+    events: mpsc::Receiver<ParallelEvent>,
+}
+
+impl IdleRequeueGate {
+    fn new(with_reducer: bool) -> Self {
+        let queue = Arc::new(crate::tui::queue::DynamicQueue::new());
+        let (tx, events) = mpsc::channel(64);
+        let mut executor = ParallelExecutor::new(
+            PathBuf::from("/tmp/test-repo"),
+            create_test_config(),
+            Some(tx),
+        );
+        executor.set_dynamic_queue(queue.clone());
+        let shared = with_reducer.then(|| {
+            Arc::new(RwLock::new(OrchestratorState::new(
+                vec!["alpha".to_string()],
+                1,
+            )))
+        });
+        if let Some(shared) = &shared {
+            executor.set_shared_orchestrator_state(shared.clone());
+        }
+        Self {
+            executor: Arc::new(executor),
+            queue,
+            shared,
+            events,
+        }
+    }
+
+    fn shared(&self) -> &Arc<RwLock<OrchestratorState>> {
+        self.shared.as_ref().expect("reducer bound")
+    }
+
+    async fn command(&self, command: ReducerCommand) {
+        let outcome = self.shared().write().await.apply_command(command);
+        assert!(
+            matches!(
+                outcome,
+                crate::orchestration::state::ReduceOutcome::Changed(_)
+            ),
+            "fixture command must apply, got {outcome:?}"
+        );
+    }
+
+    /// One stop that settled exactly as the operator service settles it:
+    /// the reducer command and the acknowledgement in one write section.
+    async fn settled_stop(&self, command: ReducerCommand) {
+        let (request, _) = self.queue.request_stop("alpha").await;
+        let mut guard = self.shared().write().await;
+        assert!(matches!(
+            guard.apply_command(command),
+            crate::orchestration::state::ReduceOutcome::Changed(_)
+        ));
+        assert!(self.queue.acknowledge_stop(&request).await);
+        drop(guard);
+    }
+
+    fn dequeued_events(&mut self) -> usize {
+        let mut count = 0;
+        while let Ok(event) = self.events.try_recv() {
+            if matches!(&event, ParallelEvent::ChangeDequeued { change_id } if change_id == "alpha")
+            {
+                count += 1;
+            }
+        }
+        count
+    }
+}
+
+#[tokio::test]
+async fn idle_dequeue_requeue_gate_requested_stop_refuses_even_with_intent() {
+    for stage in IDLE_REQUEUE_GATE_STAGES {
+        let mut gate = IdleRequeueGate::new(true);
+        gate.command(ReducerCommand::AddToQueue("alpha".to_string()))
+            .await;
+        let (request, _) = gate.queue.request_stop("alpha").await;
+
+        assert!(gate.executor.admission_gates_reject("alpha", stage).await);
+        assert_eq!(gate.dequeued_events(), 1);
+        assert!(!gate.queue.is_stopped("alpha").await, "consumed");
+        drop(request);
+    }
+}
+
+#[tokio::test]
+async fn idle_dequeue_requeue_gate_acknowledged_without_restored_intent_is_refused() {
+    for stage in IDLE_REQUEUE_GATE_STAGES {
+        let mut gate = IdleRequeueGate::new(true);
+        gate.command(ReducerCommand::AddToQueue("alpha".to_string()))
+            .await;
+        gate.settled_stop(ReducerCommand::DequeueChange("alpha".to_string()))
+            .await;
+
+        assert!(gate.executor.admission_gates_reject("alpha", stage).await);
+        assert_eq!(gate.dequeued_events(), 1);
+        assert!(!gate.queue.is_stopped("alpha").await, "consumed");
+    }
+}
+
+#[tokio::test]
+async fn idle_dequeue_requeue_gate_acknowledged_with_restored_intent_is_released_silently() {
+    for stage in IDLE_REQUEUE_GATE_STAGES {
+        let mut gate = IdleRequeueGate::new(true);
+        gate.command(ReducerCommand::AddToQueue("alpha".to_string()))
+            .await;
+        gate.settled_stop(ReducerCommand::DequeueChange("alpha".to_string()))
+            .await;
+        gate.command(ReducerCommand::AddToQueue("alpha".to_string()))
+            .await;
+
+        assert!(!gate.executor.admission_gates_reject("alpha", stage).await);
+        assert_eq!(gate.dequeued_events(), 0, "no ChangeDequeued is published");
+        assert!(
+            !gate.queue.is_stopped("alpha").await,
+            "the marker is released"
+        );
+    }
+}
+
+#[tokio::test]
+async fn idle_dequeue_requeue_gate_acknowledged_force_stop_is_released_after_resume() {
+    for stage in IDLE_REQUEUE_GATE_STAGES {
+        let mut gate = IdleRequeueGate::new(true);
+        gate.command(ReducerCommand::AddToQueue("alpha".to_string()))
+            .await;
+        gate.settled_stop(ReducerCommand::StopChange("alpha".to_string()))
+            .await;
+        gate.command(ReducerCommand::ResumeStopped("alpha".to_string()))
+            .await;
+
+        assert!(!gate.executor.admission_gates_reject("alpha", stage).await);
+        assert_eq!(gate.dequeued_events(), 0);
+        assert!(!gate.queue.is_stopped("alpha").await);
+    }
+}
+
+#[tokio::test]
+async fn idle_dequeue_requeue_gate_acknowledged_without_a_reducer_is_refused() {
+    for stage in IDLE_REQUEUE_GATE_STAGES {
+        let mut gate = IdleRequeueGate::new(false);
+        let (request, _) = gate.queue.request_stop("alpha").await;
+        assert!(gate.queue.acknowledge_stop(&request).await);
+
+        assert!(gate.executor.admission_gates_reject("alpha", stage).await);
+        assert_eq!(gate.dequeued_events(), 1);
+        assert!(!gate.queue.is_stopped("alpha").await, "consumed");
+    }
+}
+
+/// The test holds the reducer write guard, spawns the gate, and yields once,
+/// so the gate runs to its first pending await — the reducer read. A request
+/// written while the gate waits there must be seen, not erased.
+#[tokio::test]
+async fn idle_dequeue_requeue_gate_request_during_gate_evaluation_is_not_erased() {
+    for stage in IDLE_REQUEUE_GATE_STAGES {
+        let mut gate = IdleRequeueGate::new(true);
+        gate.command(ReducerCommand::AddToQueue("alpha".to_string()))
+            .await;
+        gate.settled_stop(ReducerCommand::DequeueChange("alpha".to_string()))
+            .await;
+        gate.command(ReducerCommand::AddToQueue("alpha".to_string()))
+            .await;
+
+        let guard = gate.shared().write().await;
+        let executor = gate.executor.clone();
+        let call =
+            tokio::spawn(async move { executor.admission_gates_reject("alpha", stage).await });
+        tokio::task::yield_now().await;
+        assert!(!call.is_finished(), "the gate waits for the reducer read");
+        let (request, _) = gate.queue.request_stop("alpha").await;
+        drop(guard);
+
+        assert!(
+            call.await.expect("gate task"),
+            "the new request refuses admission"
+        );
+        assert_eq!(gate.dequeued_events(), 1);
+        drop(request);
+    }
+}
+
+/// A complete second stop — request, applied dequeue, acknowledgement — lands
+/// while the gate waits for the reducer read. The gate must decide on the
+/// eligibility it reads afterwards, which the second dequeue revoked.
+#[tokio::test]
+async fn idle_dequeue_requeue_gate_settled_stop_during_gate_evaluation_refuses_on_fresh_eligibility(
+) {
+    for stage in IDLE_REQUEUE_GATE_STAGES {
+        let mut gate = IdleRequeueGate::new(true);
+        gate.command(ReducerCommand::AddToQueue("alpha".to_string()))
+            .await;
+        gate.settled_stop(ReducerCommand::DequeueChange("alpha".to_string()))
+            .await;
+        gate.command(ReducerCommand::AddToQueue("alpha".to_string()))
+            .await;
+
+        let mut guard = gate.shared().write().await;
+        let executor = gate.executor.clone();
+        let call =
+            tokio::spawn(async move { executor.admission_gates_reject("alpha", stage).await });
+        tokio::task::yield_now().await;
+        assert!(!call.is_finished(), "the gate waits for the reducer read");
+        let (request, _) = gate.queue.request_stop("alpha").await;
+        assert!(matches!(
+            guard.apply_command(ReducerCommand::DequeueChange("alpha".to_string())),
+            crate::orchestration::state::ReduceOutcome::Changed(_)
+        ));
+        assert!(gate.queue.acknowledge_stop(&request).await);
+        drop(guard);
+
+        assert!(
+            call.await.expect("gate task"),
+            "the second dequeue revoked eligibility"
+        );
+        assert_eq!(gate.dequeued_events(), 1);
+        drop(request);
+    }
+}
+
+fn cancel_cleanup_unconfirmed_err(
+    report: crate::process_manager::ProcessGroupCleanupReport,
+    result: crate::error::Result<()>,
+) {
+    let err = result.expect_err("unconfirmed cleanup must be an error");
+    let message = err.to_string();
+    assert!(
+        message.contains("process-group cleanup could not be confirmed"),
+        "{message}"
+    );
+    assert!(message.contains(&report.diagnostics()), "{message}");
+    assert!(!message.contains("Cancelled"), "{message}");
+    assert!(!err.is_cancellation());
+}
+
+#[tokio::test]
+async fn cancel_cleanup_helper_waits_for_published_report() {
+    use crate::process_manager::{
+        ProcessGroupCleanupReport, ProcessGroupQuiescence, StreamingChildHandle,
+    };
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+    let (_status_tx, status_rx) = tokio::sync::oneshot::channel();
+    let (cleanup_tx, cleanup_rx) = tokio::sync::oneshot::channel();
+    let (_termination_tx, termination_rx) = tokio::sync::oneshot::channel();
+    let mut child = StreamingChildHandle::new(
+        cancel_tx,
+        Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        status_rx,
+        cleanup_rx,
+        termination_rx,
+    );
+    let task = tokio::spawn(async move {
+        crate::parallel::executor::terminate_and_confirm_cleanup(
+            &mut child,
+            "acceptance",
+            "change-a",
+            Path::new("/tmp/ws"),
+        )
+        .await
+    });
+
+    cancel_rx.await.or_fail("termination must be signalled");
+    tokio::task::yield_now().await;
+    assert!(
+        !task.is_finished(),
+        "helper returned before cleanup evidence"
+    );
+
+    cleanup_tx
+        .send(ProcessGroupCleanupReport::for_test(
+            ProcessGroupQuiescence::Confirmed,
+            Some(42),
+            "group gone",
+        ))
+        .map_err(|_| "receiver dropped")
+        .or_fail("send report");
+    task.await
+        .or_fail("join")
+        .or_fail("confirmed cleanup returns Ok");
+}
+
+#[tokio::test]
+async fn cancel_cleanup_helper_reports_unconfirmed_report() {
+    use crate::process_manager::{
+        CommandTermination, ProcessGroupCleanupReport, ProcessGroupQuiescence, StreamingChildHandle,
+    };
+    let report = ProcessGroupCleanupReport::for_test(
+        ProcessGroupQuiescence::MembersRemain,
+        Some(4242),
+        "members still present after SIGKILL",
+    );
+    let mut child = StreamingChildHandle::for_test(
+        report.clone(),
+        CommandTermination::Cancelled,
+        std::process::ExitStatus::default(),
+    );
+    let result = crate::parallel::executor::terminate_and_confirm_cleanup(
+        &mut child,
+        "archive",
+        "change-a",
+        Path::new("/tmp/ws"),
+    )
+    .await;
+    cancel_cleanup_unconfirmed_err(report, result);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancel_cleanup_helper_reports_unconfirmed_on_deadline() {
+    use crate::process_manager::{ProcessGroupCleanupReport, StreamingChildHandle};
+    let (cancel_tx, _cancel_rx) = tokio::sync::oneshot::channel::<()>();
+    let (_status_tx, status_rx) = tokio::sync::oneshot::channel();
+    // Kept alive and never used: no report is ever published.
+    let (_cleanup_tx, cleanup_rx) = tokio::sync::oneshot::channel::<ProcessGroupCleanupReport>();
+    let (_termination_tx, termination_rx) = tokio::sync::oneshot::channel();
+    let mut child = StreamingChildHandle::new(
+        cancel_tx,
+        Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        status_rx,
+        cleanup_rx,
+        termination_rx,
+    );
+    let result = crate::parallel::executor::terminate_and_confirm_cleanup(
+        &mut child,
+        "acceptance",
+        "change-a",
+        Path::new("/tmp/ws"),
+    )
+    .await;
+    cancel_cleanup_unconfirmed_err(
+        ProcessGroupCleanupReport::missing(
+            "no process-group cleanup evidence arrived within the run-command cleanup deadline after termination was requested",
+        ),
+        result,
+    );
+}
+
+/// Writes an agent script that records its pid and becomes a long sleep, and
+/// spawns a canceller that cancels once the pid is known and reports its pgid.
+#[cfg(unix)]
+fn cancel_cleanup_agent(
+    dir: &Path,
+    cancel: CancellationToken,
+) -> (String, tokio::sync::oneshot::Receiver<libc::pid_t>) {
+    let pid_file = dir.join("agent.pid");
+    let script = dir.join("agent.sh");
+    std::fs::write(
+        &script,
+        format!("echo $$ > '{}'\nexec sleep 30\n", pid_file.display()),
+    )
+    .or_fail("write agent script");
+    let (pgid_tx, pgid_rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        // Generous guard only; normally the pid file appears within milliseconds.
+        for _ in 0..1000 {
+            if let Ok(text) = std::fs::read_to_string(&pid_file) {
+                if let Ok(pid) = text.trim().parse::<libc::pid_t>() {
+                    let pgid = unsafe { libc::getpgid(pid) };
+                    let _ = pgid_tx.send(pgid);
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        cancel.cancel();
+    });
+    (format!("sh '{}'", script.display()), pgid_rx)
+}
+
+#[cfg(unix)]
+fn assert_process_group_gone(pgid: libc::pid_t) {
+    assert!(pgid > 0, "pgid must be recorded");
+    let rc = unsafe { libc::killpg(pgid, 0) };
+    let errno = std::io::Error::last_os_error().raw_os_error();
+    assert!(
+        rc == -1 && errno == Some(libc::ESRCH),
+        "agent process group {pgid} still has members when the phase returned"
+    );
+}
+
+#[cfg(unix)]
+fn cancel_cleanup_queue_config() -> CommandQueueConfig {
+    CommandQueueConfig {
+        acceptance_max_runtime_secs: crate::config::defaults::DEFAULT_ACCEPTANCE_MAX_RUNTIME_SECS,
+        stagger_delay_ms: DEFAULT_STAGGER_DELAY_MS,
+        max_retries: DEFAULT_MAX_RETRIES,
+        retry_delay_ms: DEFAULT_RETRY_DELAY_MS,
+        retry_error_patterns: default_retry_patterns(),
+        retry_if_duration_under_secs: DEFAULT_RETRY_IF_DURATION_UNDER_SECS,
+        inactivity_timeout_secs: 0,
+        inactivity_kill_grace_secs: 10,
+        inactivity_timeout_max_retries: 0,
+        strict_process_cleanup: true,
+        max_runtime_secs: 0,
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cancel_cleanup_acceptance_returns_after_process_group_gone() {
+    let repo_root = TempDir::new().or_fail("unexpected error");
+    init_git_repo(repo_root.path()).await;
+    write_readable_proposal(repo_root.path(), "change-a");
+    let scratch = TempDir::new().or_fail("unexpected error");
+    let cancel = CancellationToken::new();
+    let (command, pgid_rx) = cancel_cleanup_agent(scratch.path(), cancel.clone());
+
+    let acceptance_config = create_test_config_with(OrchestratorConfig {
+        acceptance_command: Some(command),
+        ..Default::default()
+    });
+    let ai_runner = AiCommandRunner::new(cancel_cleanup_queue_config(), Arc::new(Mutex::new(None)));
+    let mut agent = AgentRunner::new(acceptance_config.clone());
+    let acceptance_tail_injected = Arc::new(Mutex::new(std::collections::HashMap::new()));
+    let acceptance_history = Arc::new(Mutex::new(crate::history::AcceptanceHistory::new()));
+
+    // The invocation itself: the public wrapper settles provenance through git
+    // afterwards, which would give a late cleanup time to finish.
+    let mut trace = crate::parallel::executor::AcceptanceSettlementTrace::default();
+    let (result, _iteration) = crate::parallel::executor::run_acceptance_invocation(
+        "change-a",
+        repo_root.path(),
+        &mut agent,
+        None,
+        Some(&cancel),
+        &ai_runner,
+        &acceptance_config,
+        &acceptance_tail_injected,
+        &acceptance_history,
+        Some("main"),
+        None,
+        crate::orchestration::acceptance::AcceptanceCommandMode::Normal,
+        &mut trace,
+    )
+    .await
+    .or_fail("acceptance cancellation should return a result");
+    // Checked before awaiting anything else so the runner cannot finish cleanup late.
+    let pgid = pgid_rx.await.or_fail("agent pgid");
+    assert_process_group_gone(pgid);
+    assert!(
+        matches!(result, crate::orchestration::AcceptanceResult::Cancelled),
+        "got {result:?}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cancel_cleanup_archive_returns_after_process_group_gone() {
+    let repo_root = TempDir::new().or_fail("unexpected error");
+    init_git_repo(repo_root.path()).await;
+    let change_id = "change-a";
+    let change_dir = repo_root.path().join("openspec/changes").join(change_id);
+    std::fs::create_dir_all(&change_dir).or_fail("unexpected error");
+    std::fs::write(
+        change_dir.join("tasks.md"),
+        "## Implementation Tasks\n\n- [x] done\n",
+    )
+    .or_fail("unexpected error");
+    for args in [&["add", "-A"][..], &["commit", "-m", "Base"][..]] {
+        Command::new("git")
+            .args(args)
+            .current_dir(repo_root.path())
+            .output()
+            .await
+            .or_fail("unexpected error");
+    }
+    let scratch = TempDir::new().or_fail("unexpected error");
+    let cancel = CancellationToken::new();
+    let (command, pgid_rx) = cancel_cleanup_agent(scratch.path(), cancel.clone());
+
+    let config = create_test_config_with(OrchestratorConfig {
+        archive_command: Some(command),
+        ..Default::default()
+    });
+    let shared_stagger_state = Arc::new(Mutex::new(None));
+    let ai_runner =
+        AiCommandRunner::new(cancel_cleanup_queue_config(), shared_stagger_state.clone());
+    let archive_history = Arc::new(Mutex::new(crate::history::ArchiveHistory::new()));
+    let apply_history = Arc::new(Mutex::new(crate::history::ApplyHistory::new()));
+
+    let result = execute_archive_in_workspace(
+        change_id,
+        repo_root.path(),
+        config.get_archive_command().or_fail("unexpected error"),
+        &config,
+        None,
+        VcsBackend::Git,
+        None,
+        None,
+        Some(&cancel),
+        &ai_runner,
+        &archive_history,
+        &apply_history,
+        &shared_stagger_state,
+    )
+    .await;
+    let pgid = pgid_rx.await.or_fail("agent pgid");
+    assert_process_group_gone(pgid);
+    let err = result.expect_err("archive should be cancelled");
+    assert!(err.to_string().contains("Cancelled archive"), "got {err}");
+}
+
+/// Both scheduler-owned base-lane executors are built from the run owner, so
+/// the owner's run context must reach the built executor by identity.
+#[tokio::test]
+async fn base_lane_executor_inherits_parent_run_context() {
+    let repo = TempDir::new().or_fail("create repo tempdir");
+    let mut parent = ParallelExecutor::new(repo.path().to_path_buf(), create_test_config(), None);
+    parent.set_post_archive_action(PostArchiveAction::PushToRemote {
+        remote: "origin".to_string(),
+    });
+    parent.set_upstream_integration(crate::upstream::UpstreamRuntime {
+        config: crate::upstream::UpstreamIntegrationConfig::new("origin", "true"),
+        branch: "main".to_string(),
+    });
+    let scope = crate::ai_command_runner::RunCommandScope::new();
+    parent.set_run_command_scope(scope.clone());
+    let shared = Arc::new(RwLock::new(OrchestratorState::new(Vec::new(), 1)));
+    parent.set_shared_orchestrator_state(shared.clone());
+
+    let child = parent.base_lane_executor();
+
+    assert_eq!(
+        child.post_archive_action_for_test(),
+        parent.post_archive_action_for_test()
+    );
+    assert!(Arc::ptr_eq(
+        child.upstream.as_ref().or_fail("child upstream"),
+        parent.upstream.as_ref().or_fail("parent upstream"),
+    ));
+    assert!(child.run_command_scope().is_same(&scope));
+    assert!(child
+        .ai_runner_for_test()
+        .run_command_scope()
+        .or_fail("child runner scope")
+        .is_same(&scope));
+    assert!(Arc::ptr_eq(
+        child
+            .shared_orchestrator_state
+            .as_ref()
+            .or_fail("child shared state"),
+        &shared,
+    ));
+}
+
+#[tokio::test]
+async fn base_lane_executor_default_parent_stays_merge_to_base() {
+    let repo = TempDir::new().or_fail("create repo tempdir");
+    let parent = ParallelExecutor::new(repo.path().to_path_buf(), create_test_config(), None);
+
+    let child = parent.base_lane_executor();
+
+    assert_eq!(
+        child.post_archive_action_for_test(),
+        &PostArchiveAction::MergeToBase
+    );
+    assert!(child.upstream.is_none());
+    assert!(child
+        .run_command_scope()
+        .is_same(parent.run_command_scope()));
+}
+
+/// Build the `push_post_archive_*` fixture: a repo with a local bare `origin`
+/// and an `alpha` worktree carrying one archive commit.
+#[cfg(feature = "heavy-tests")]
+async fn spawn_merge_task_fixture(
+    push_main: bool,
+) -> (
+    [TempDir; 3],
+    OrchestratorConfig,
+    crate::vcs::Workspace,
+    String,
+) {
+    let repo = TempDir::new().or_fail("create repo tempdir");
+    let remote = TempDir::new().or_fail("create remote tempdir");
+    // Outside the repo so the base working tree stays clean for a real merge.
+    let worktrees = TempDir::new().or_fail("create worktree tempdir");
+    let workspace_base = worktrees.path().to_path_buf();
+    init_git_repo(repo.path()).await;
+    Command::new("git")
+        .args(["init", "--bare", "-b", "main"])
+        .current_dir(remote.path())
+        .output()
+        .await
+        .or_fail("init bare remote");
+    Command::new("git")
+        .args([
+            "remote",
+            "add",
+            "origin",
+            remote.path().to_str().or_fail("remote path utf8"),
+        ])
+        .current_dir(repo.path())
+        .output()
+        .await
+        .or_fail("add origin remote");
+    if push_main {
+        let pushed = Command::new("git")
+            .args(["push", "-u", "origin", "main"])
+            .current_dir(repo.path())
+            .output()
+            .await
+            .or_fail("push initial main");
+        assert!(pushed.status.success(), "initial push must succeed");
+    }
+
+    let config = create_test_config_with(OrchestratorConfig {
+        workspace_base_dir: Some(workspace_base.to_string_lossy().to_string()),
+        ..Default::default()
+    });
+    let mut manager = GitWorkspaceManager::new(
+        workspace_base.clone(),
+        repo.path().to_path_buf(),
+        1,
+        config.clone(),
+    );
+    let workspace = manager
+        .create_workspace("alpha", None)
+        .await
+        .or_fail("create alpha workspace");
+    std::fs::create_dir_all(workspace.path.join("openspec/changes/archive/alpha"))
+        .or_fail("create archive dir");
+    std::fs::write(
+        workspace
+            .path
+            .join("openspec/changes/archive/alpha/proposal.md"),
+        "# alpha\n",
+    )
+    .or_fail("write archive marker");
+    std::fs::write(
+        workspace
+            .path
+            .join("openspec/changes/archive/alpha/tasks.md"),
+        "## Implementation Tasks\n- [x] done\n",
+    )
+    .or_fail("write archived tasks");
+    Command::new("git")
+        .args(["add", "-A"])
+        .current_dir(&workspace.path)
+        .output()
+        .await
+        .or_fail("git add archive in workspace");
+    Command::new("git")
+        .args(["commit", "-m", "Archive: alpha"])
+        .current_dir(&workspace.path)
+        .output()
+        .await
+        .or_fail("git commit archive in workspace");
+    let workspace_head = get_current_commit(&workspace.path)
+        .await
+        .or_fail("read workspace head");
+    ([repo, remote, worktrees], config, workspace, workspace_head)
+}
+
+#[cfg(feature = "heavy-tests")]
+async fn dispatch_through_spawn_merge_task(
+    executor: &ParallelExecutor,
+    workspace: &crate::vcs::Workspace,
+    workspace_head: &str,
+) -> MergeResult {
+    let (merge_tx, mut merge_rx) = mpsc::channel(4);
+    executor.spawn_merge_task(
+        WorkspaceResult {
+            change_id: "alpha".to_string(),
+            workspace_name: workspace.name.clone(),
+            final_revision: Some(workspace_head.to_string()),
+            error: None,
+            rejected: None,
+        },
+        merge_tx,
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(120), merge_rx.recv())
+        .await
+        .or_fail("merge task hang guard")
+        .or_fail("merge result")
+}
+
+#[cfg(feature = "heavy-tests")]
+#[tokio::test]
+async fn push_post_archive_through_spawn_merge_task_pushes_instead_of_merging() {
+    let _merge_lock_test_guard = merge_lock_test_mutex().lock().await;
+    let ([repo, remote, _worktrees], config, workspace, workspace_head) =
+        spawn_merge_task_fixture(false).await;
+    let base_head = get_current_commit(repo.path())
+        .await
+        .or_fail("read base head before push");
+
+    let (tx, mut rx) = mpsc::channel(64);
+    let mut executor = ParallelExecutor::new(repo.path().to_path_buf(), config, Some(tx));
+    executor.set_post_archive_action(PostArchiveAction::PushToRemote {
+        remote: "origin".to_string(),
+    });
+
+    let result = dispatch_through_spawn_merge_task(&executor, &workspace, &workspace_head).await;
+    assert_eq!(result.outcome, MergeTaskOutcome::Merged);
+    assert_eq!(
+        get_current_commit(repo.path())
+            .await
+            .or_fail("read base head after push"),
+        base_head,
+        "push mode must not merge into base"
+    );
+    let remote_head =
+        crate::vcs::git::commands::run_git(&["rev-parse", "refs/heads/alpha"], remote.path())
+            .await
+            .or_fail("read pushed remote branch");
+    assert_eq!(remote_head, workspace_head);
+
+    let mut saw_push_completed = false;
+    let mut saw_merge_completed = false;
+    while let Ok(event) = rx.try_recv() {
+        match event {
+            ExecutionEvent::PushCompleted { change_id, .. } if change_id == "alpha" => {
+                saw_push_completed = true;
+            }
+            ExecutionEvent::MergeCompleted { change_id, .. } if change_id == "alpha" => {
+                saw_merge_completed = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_push_completed);
+    assert!(!saw_merge_completed);
+}
+
+#[cfg(feature = "heavy-tests")]
+#[tokio::test]
+async fn upstream_post_archive_through_spawn_merge_task_publishes_to_remote() {
+    let _merge_lock_test_guard = merge_lock_test_mutex().lock().await;
+    let ([repo, remote, _worktrees], config, workspace, workspace_head) =
+        spawn_merge_task_fixture(true).await;
+
+    let config = OrchestratorConfig {
+        // The sequential merge is delegated to the resolve command; a
+        // deterministic shell merge stands in for the agent.
+        resolve_command: Some(format!(
+            "git merge --no-ff -m 'Merge change: alpha' {workspace_head}"
+        )),
+        command_queue_stagger_delay_ms: Some(0),
+        command_queue_max_retries: Some(0),
+        command_queue_retry_delay_ms: Some(0),
+        command_queue_retry_if_duration_under_secs: Some(0),
+        ..config
+    };
+    let (tx, mut rx) = mpsc::channel(256);
+    let mut executor = ParallelExecutor::new(repo.path().to_path_buf(), config, Some(tx));
+    executor.set_upstream_integration(crate::upstream::UpstreamRuntime {
+        config: crate::upstream::UpstreamIntegrationConfig::new("origin", "true"),
+        branch: "main".to_string(),
+    });
+
+    let result = dispatch_through_spawn_merge_task(&executor, &workspace, &workspace_head).await;
+    assert_eq!(result.outcome, MergeTaskOutcome::Merged);
+
+    let merged = Command::new("git")
+        .args(["merge-base", "--is-ancestor", &workspace_head, "main"])
+        .current_dir(repo.path())
+        .output()
+        .await
+        .or_fail("check archived change merged into main");
+    assert!(merged.status.success(), "local main must contain alpha");
+    let local_head = get_current_commit(repo.path())
+        .await
+        .or_fail("read local head");
+    let remote_head =
+        crate::vcs::git::commands::run_git(&["rev-parse", "refs/heads/main"], remote.path())
+            .await
+            .or_fail("read remote main");
+    assert_eq!(
+        remote_head, local_head,
+        "-u must publish base to the remote"
+    );
+
+    let mut saw_push_completed = false;
+    while let Ok(event) = rx.try_recv() {
+        if matches!(&event, ExecutionEvent::PushCompleted { change_id, .. } if change_id == "alpha")
+        {
+            saw_push_completed = true;
+        }
+    }
+    assert!(saw_push_completed);
 }

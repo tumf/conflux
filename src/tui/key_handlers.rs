@@ -378,8 +378,9 @@ pub async fn handle_enter_key(ctx: &mut KeyEventContext<'_>) -> Result<()> {
     use crate::tui::types::ViewMode;
 
     if ctx.app.view_mode != ViewMode::Worktrees {
-        // Enter on an `error` row opens the Error Details popup. Every other
-        // Changes-view row keeps the pre-existing behavior below.
+        // Enter on an `error`, `stalled`, or externally `blocked` row opens the
+        // details popup. Every other Changes-view row keeps the pre-existing
+        // behavior below.
         if ctx.app.open_error_details_popup() {
             return Ok(());
         }
@@ -735,6 +736,17 @@ pub(crate) async fn handle_modal_key(key: KeyEvent, ctx: &mut KeyEventContext<'_
         ModalState::QrPopup => {
             ctx.app.hide_qr_popup();
         }
+        ModalState::ConfirmProposalRefresh { .. } => match (key.code, key.modifiers) {
+            (KeyCode::Enter, _) | (KeyCode::Char('y'), _) | (KeyCode::Char('Y'), _) => {
+                if let Some(cmd) = ctx.app.confirm_proposal_refresh() {
+                    let _ = ctx.cmd_tx.send(cmd).await;
+                }
+            }
+            (KeyCode::Esc, _) | (KeyCode::Char('n'), _) | (KeyCode::Char('N'), _) => {
+                ctx.app.cancel_proposal_refresh();
+            }
+            _ => {}
+        },
         ModalState::ConfirmForceKill { .. } => match (key.code, key.modifiers) {
             (KeyCode::Char('y'), _) | (KeyCode::Char('Y'), _) => {
                 if let Some(cmd) = ctx.app.confirm_force_kill() {
@@ -953,6 +965,13 @@ pub async fn handle_key_event(
         (KeyCode::Char('f'), _) => {
             handle_selected_proposal_log_filter_key(ctx.app);
         }
+        (KeyCode::Char('p'), _) => {
+            // Ask the shared service for a read-only refresh preview of the
+            // focused row; an ineligible row ignores the key entirely.
+            if let Some(cmd) = ctx.app.request_proposal_refresh() {
+                let _ = ctx.cmd_tx.send(cmd).await;
+            }
+        }
         (KeyCode::Char('K'), _) => {
             // Open the force-kill confirmation overlay for active changes in
             // Running mode. Only the modal axis moves; execution stays Running.
@@ -962,6 +981,46 @@ pub async fn handle_key_event(
     }
 
     Ok(cmd_to_start)
+}
+
+/// Feed one fully specified key event through the real `handle_key_event`
+/// routing entry point and return the commands it sent on the command channel.
+///
+/// Test-only seam shared by the key handler tests and the TUI deletion frame
+/// rows, so both drive exactly the production key router.
+#[cfg(test)]
+pub(crate) async fn route_key_event_for_test(
+    app: &mut AppState,
+    event: KeyEvent,
+) -> Vec<TuiCommand> {
+    use tests::{idle_supervisor, test_ai_runner, test_terminal};
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let mut terminal = test_terminal();
+    let config = OrchestratorConfig::default();
+    let (tx, _rx) = mpsc::channel(8);
+    let (cmd_tx, mut cmd_rx) = mpsc::channel(8);
+    let ai_runner = test_ai_runner();
+    let supervisor = idle_supervisor();
+    let worktree_base_dir = temp_dir.path().join("worktrees");
+    let mut ctx = KeyEventContext {
+        app,
+        terminal: &mut terminal,
+        repo_root: temp_dir.path(),
+        config: &config,
+        worktree_base_dir: &worktree_base_dir,
+        tx: &tx,
+        cmd_tx: &cmd_tx,
+        ai_runner: &ai_runner,
+        supervisor: &supervisor,
+    };
+
+    handle_key_event(event, &mut ctx).await.unwrap();
+
+    let mut commands = Vec::new();
+    while let Ok(command) = cmd_rx.try_recv() {
+        commands.push(command);
+    }
+    commands
 }
 
 #[cfg(test)]
@@ -992,7 +1051,7 @@ mod tests {
     ///
     /// Key handling only ever asks the supervisor for the live cancellation
     /// token, so an unstarted supervisor is the whole surface these tests need.
-    fn idle_supervisor() -> Arc<crate::tui::run_supervisor::TuiRunSupervisor> {
+    pub(super) fn idle_supervisor() -> Arc<crate::tui::run_supervisor::TuiRunSupervisor> {
         let (tx, _rx) = mpsc::channel(1);
         let state = Arc::new(tokio::sync::RwLock::new(
             crate::orchestration::state::OrchestratorState::new(Vec::new(), 1),
@@ -1426,9 +1485,20 @@ mod tests {
         setup_calls: std::sync::atomic::AtomicUsize,
         cleanup_calls: std::sync::atomic::AtomicUsize,
         execute_calls: std::sync::atomic::AtomicUsize,
+        /// Every seam call by name, in order, for the order-equivalence check
+        /// against the shared session provisioner.
+        steps: std::sync::Mutex<Vec<&'static str>>,
     }
 
     impl StubPlusRuntime {
+        fn step(&self, name: &'static str) {
+            self.steps.lock().unwrap().push(name);
+        }
+
+        fn steps(&self) -> Vec<&'static str> {
+            self.steps.lock().unwrap().clone()
+        }
+
         fn new() -> Self {
             Self {
                 is_git_repo: true,
@@ -1441,6 +1511,7 @@ mod tests {
                 setup_calls: std::sync::atomic::AtomicUsize::new(0),
                 cleanup_calls: std::sync::atomic::AtomicUsize::new(0),
                 execute_calls: std::sync::atomic::AtomicUsize::new(0),
+                steps: std::sync::Mutex::new(Vec::new()),
             }
         }
     }
@@ -1448,6 +1519,7 @@ mod tests {
     #[async_trait]
     impl WorktreePlusRuntime for StubPlusRuntime {
         async fn check_git_repo(&self, _repo_root: &Path) -> VcsResult<bool> {
+            self.step(crate::worktree_ops::session::step::CHECK_GIT_REPO);
             Ok(self.is_git_repo)
         }
 
@@ -1457,6 +1529,7 @@ mod tests {
             _prefix: &str,
             _max_attempts: u32,
         ) -> VcsResult<String> {
+            self.step(crate::worktree_ops::session::step::GENERATE_BRANCH);
             Ok(self.branch_name.clone())
         }
 
@@ -1467,6 +1540,7 @@ mod tests {
             _branch_name: &str,
             _base_commit: &str,
         ) -> VcsResult<()> {
+            self.step(crate::worktree_ops::session::step::WORKTREE_ADD);
             self.worktree_add_calls.fetch_add(1, Ordering::SeqCst);
             std::fs::create_dir_all(worktree_path).unwrap();
             Ok(())
@@ -1477,6 +1551,7 @@ mod tests {
             _repo_root: &Path,
             _worktree_path: &Path,
         ) -> VcsResult<()> {
+            self.step(crate::worktree_ops::session::step::VALIDATE_CWD);
             let call = self.validation_calls.fetch_add(1, Ordering::SeqCst) + 1;
             if self.fail_validation_at == Some(call) {
                 return Err(crate::vcs::VcsError::git_command(format!(
@@ -1491,6 +1566,7 @@ mod tests {
             _repo_root: &Path,
             _worktree_path: &Path,
         ) -> VcsResult<()> {
+            self.step(crate::worktree_ops::session::step::RUN_SETUP);
             self.setup_calls.fetch_add(1, Ordering::SeqCst);
             if let Some(message) = &self.setup_error {
                 return Err(crate::vcs::VcsError::git_command(message.clone()));
@@ -1503,6 +1579,7 @@ mod tests {
             _repo_root: &Path,
             _worktree_path: &str,
         ) -> VcsResult<()> {
+            self.step(crate::worktree_ops::session::step::CLEANUP);
             self.cleanup_calls.fetch_add(1, Ordering::SeqCst);
             if let Some(message) = &self.cleanup_error {
                 return Err(crate::vcs::VcsError::git_command(message.clone()));
@@ -1697,6 +1774,51 @@ mod tests {
         assert!(commit.status.success(), "git commit failed: {commit:?}");
     }
 
+    /// The TUI `+` handler and the `/api/v2` session provisioner are separate
+    /// code paths over the same VCS functions; this list is what keeps them
+    /// from drifting (the provisioner asserts the same list in
+    /// `worktree_ops::service::tests`).
+    #[tokio::test]
+    async fn remote_worktree_session_tui_plus_order_matches_the_shared_list() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let config = plus_config("true");
+
+        let mut app = worktrees_app();
+        let runtime = StubPlusRuntime::new();
+        let prepared = prepare_plus_worktree_command(
+            &mut app,
+            &config,
+            temp_dir.path(),
+            &temp_dir.path().join("worktrees"),
+            &runtime,
+        )
+        .await;
+        assert!(prepared.is_some());
+        assert_eq!(
+            runtime.steps(),
+            crate::worktree_ops::session::PLUS_STEP_ORDER.to_vec()
+        );
+
+        let mut app = worktrees_app();
+        let runtime = StubPlusRuntime {
+            setup_error: Some("setup exploded".to_string()),
+            ..StubPlusRuntime::new()
+        };
+        let prepared = prepare_plus_worktree_command(
+            &mut app,
+            &config,
+            temp_dir.path(),
+            &temp_dir.path().join("worktrees"),
+            &runtime,
+        )
+        .await;
+        assert!(prepared.is_none());
+        assert_eq!(
+            runtime.steps(),
+            crate::worktree_ops::session::PLUS_SETUP_FAILURE_STEP_ORDER.to_vec()
+        );
+    }
+
     #[tokio::test]
     async fn plus_prepare_returns_expanded_command_for_valid_worktree() {
         let temp_dir = tempfile::TempDir::new().unwrap();
@@ -1732,7 +1854,7 @@ mod tests {
             .any(|entry| entry.message.contains("Running worktree command in")));
     }
 
-    fn test_ai_runner() -> AiCommandRunner {
+    pub(super) fn test_ai_runner() -> AiCommandRunner {
         let queue_config = crate::command_queue::CommandQueueConfig {
             acceptance_max_runtime_secs:
                 crate::config::defaults::DEFAULT_ACCEPTANCE_MAX_RUNTIME_SECS,
@@ -2103,7 +2225,7 @@ mod tests {
         app
     }
 
-    fn test_terminal() -> DefaultTerminal {
+    pub(super) fn test_terminal() -> DefaultTerminal {
         ratatui::Terminal::with_options(
             ratatui::backend::CrosstermBackend::new(std::io::stdout()),
             ratatui::TerminalOptions {
@@ -2120,33 +2242,7 @@ mod tests {
 
     /// Feed one fully specified key event through the full routing entry point.
     async fn route_key_event(app: &mut AppState, event: KeyEvent) -> Vec<TuiCommand> {
-        let temp_dir = tempfile::TempDir::new().unwrap();
-        let mut terminal = test_terminal();
-        let config = OrchestratorConfig::default();
-        let (tx, _rx) = mpsc::channel(8);
-        let (cmd_tx, mut cmd_rx) = mpsc::channel(8);
-        let ai_runner = test_ai_runner();
-        let supervisor = idle_supervisor();
-        let worktree_base_dir = temp_dir.path().join("worktrees");
-        let mut ctx = KeyEventContext {
-            app,
-            terminal: &mut terminal,
-            repo_root: temp_dir.path(),
-            config: &config,
-            worktree_base_dir: &worktree_base_dir,
-            tx: &tx,
-            cmd_tx: &cmd_tx,
-            ai_runner: &ai_runner,
-            supervisor: &supervisor,
-        };
-
-        handle_key_event(event, &mut ctx).await.unwrap();
-
-        let mut commands = Vec::new();
-        while let Ok(command) = cmd_rx.try_recv() {
-            commands.push(command);
-        }
-        commands
+        super::route_key_event_for_test(app, event).await
     }
 
     #[tokio::test]
@@ -2819,6 +2915,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn acceptance_provenance_enter_opens_details_on_a_stalled_row() {
+        let mut app = routing_app();
+        app.changes[1].set_display_status_cache("stalled");
+        app.changes[1].blocker_detail_cache = Some("acceptance hold".to_string());
+        app.cursor_index = 1;
+
+        let commands = route_key(&mut app, KeyCode::Enter).await;
+
+        assert!(commands.is_empty(), "opening a popup emits no command");
+        let popup = app
+            .error_details_popup
+            .as_ref()
+            .expect("Enter opens the popup");
+        assert_eq!(popup.change_id, "change-b");
+        assert_eq!(popup.error, "acceptance hold");
+    }
+
+    #[tokio::test]
     async fn enter_on_a_non_error_row_keeps_its_existing_behavior() {
         let mut app = error_details_app();
         app.cursor_index = 0; // `applying`
@@ -3240,5 +3354,129 @@ mod tests {
             );
             assert!(app.dismissed_merged_ids().is_empty());
         }
+    }
+
+    // ── Candidate proposal refresh (`p`) ─────────────────────────────────
+
+    /// An `error` row with a managed worktree, under a captured base branch.
+    fn refreshable_app() -> AppState {
+        let mut app = routing_app();
+        app.execution_mode = AppExecutionMode::Select;
+        app.changes[1].set_display_status_cache("error");
+        app.changes[1].has_worktree = true;
+        app.cursor_index = 1;
+        app.set_base_branch(Some("develop"));
+        app
+    }
+
+    fn refresh_preview(eligible: bool) -> crate::orchestration::proposal_refresh::RefreshPreview {
+        use crate::orchestration::proposal_refresh::{RefreshPreview, RefreshReason};
+        let mut preview =
+            RefreshPreview::refused("change-b", "develop", RefreshReason::GitReadFailed);
+        preview.refusal = (!eligible).then_some(RefreshReason::CandidateDirty);
+        preview.eligible = eligible;
+        preview.source_commit = Some("a".repeat(40));
+        preview.candidate_head = Some("b".repeat(40));
+        preview.source_blob = Some("c".repeat(40));
+        preview.candidate_blob = Some("d".repeat(40));
+        preview.added_lines = 3;
+        preview.removed_lines = 1;
+        preview
+    }
+
+    #[tokio::test]
+    async fn candidate_proposal_refresh_p_requests_the_shared_preview_for_the_base_branch() {
+        let mut app = refreshable_app();
+
+        let commands = route_key(&mut app, KeyCode::Char('p')).await;
+
+        assert!(
+            matches!(
+                commands.as_slice(),
+                [TuiCommand::PreviewProposalRefresh { change_id, source_ref }]
+                    if change_id == "change-b" && source_ref == "develop"
+            ),
+            "{commands:?}"
+        );
+        assert!(
+            app.modal.is_none(),
+            "the popup opens from the preview, not the key"
+        );
+    }
+
+    #[tokio::test]
+    async fn candidate_proposal_refresh_p_is_ignored_on_every_ineligible_row() {
+        for status in ["applying", "queued", "merge wait", "archived"] {
+            let mut app = refreshable_app();
+            app.changes[1].set_display_status_cache(status);
+
+            let commands = route_key(&mut app, KeyCode::Char('p')).await;
+
+            assert!(commands.is_empty(), "{status}: {commands:?}");
+            assert!(app.modal.is_none(), "{status}");
+        }
+        // Eligible status, but no managed worktree to refresh.
+        let mut app = refreshable_app();
+        app.changes[1].has_worktree = false;
+        assert!(route_key(&mut app, KeyCode::Char('p')).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn candidate_proposal_refresh_enter_submits_the_previewed_expectations_once() {
+        for confirm in [KeyCode::Enter, KeyCode::Char('y')] {
+            let mut app = refreshable_app();
+            app.open_proposal_refresh_confirmation(refresh_preview(true));
+            assert!(matches!(
+                app.modal,
+                Some(ModalState::ConfirmProposalRefresh { .. })
+            ));
+
+            let commands = route_key(&mut app, confirm).await;
+
+            assert_eq!(commands.len(), 1, "{confirm:?}");
+            assert!(
+                matches!(
+                    &commands[0],
+                    TuiCommand::RefreshProposal { change_id, source_ref, expected_source, expected_head }
+                        if change_id == "change-b"
+                            && source_ref == "develop"
+                            && *expected_source == "a".repeat(40)
+                            && *expected_head == "b".repeat(40)
+                ),
+                "{commands:?}"
+            );
+            assert!(app.modal.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn candidate_proposal_refresh_esc_and_refused_previews_submit_nothing() {
+        let mut app = refreshable_app();
+        app.open_proposal_refresh_confirmation(refresh_preview(true));
+        assert!(route_key(&mut app, KeyCode::Esc).await.is_empty());
+        assert!(app.modal.is_none());
+        assert_eq!(app.changes[1].display_status_cache, "error");
+        assert!(!app.changes[1].selected);
+
+        // A preview the shared service refused only closes.
+        let mut app = refreshable_app();
+        app.open_proposal_refresh_confirmation(refresh_preview(false));
+        assert!(route_key(&mut app, KeyCode::Enter).await.is_empty());
+        assert!(app.modal.is_none());
+
+        // The popup swallows unrelated keys while it is open.
+        let mut app = refreshable_app();
+        app.open_proposal_refresh_confirmation(refresh_preview(true));
+        assert!(route_key(&mut app, KeyCode::Char(' ')).await.is_empty());
+        assert!(!app.changes[1].selected);
+        assert!(app.modal.is_some());
+    }
+
+    #[tokio::test]
+    async fn candidate_proposal_refresh_popup_does_not_open_for_a_row_that_became_ineligible() {
+        let mut app = refreshable_app();
+        app.changes[1].set_display_status_cache("applying");
+        app.open_proposal_refresh_confirmation(refresh_preview(true));
+        assert!(app.modal.is_none());
     }
 }

@@ -13,7 +13,8 @@ const MINIMAL_CONFIG: &str = r#"{
   "apply_command": "echo apply",
   "archive_command": "echo archive",
   "analyze_command": "echo analyze",
-  "acceptance_command": ""
+  "acceptance_command": "",
+  "resolve_command": "echo resolve"
 }
 "#;
 
@@ -996,47 +997,125 @@ fn local_run_web_binds_a_real_port_and_publishes_its_url() {
     );
 }
 
+/// A committed repository whose `run --all` owner stays busy in one managed
+/// apply process until the test kills it.
+///
+/// Both the commit and the isolated HOME/XDG roots are required: a repository
+/// without `HEAD` makes `Orchestrator::run` return `Err`, and a finite run now
+/// exits on that error instead of waiting, so only real managed work keeps an
+/// owner alive. HOME/XDG point at a disposable tree so the worktree the owner
+/// creates never lands in the developer's real data directory. The apply
+/// command records its process-group leader so the test reaps exactly that
+/// group — a `SIGKILL`ed owner cannot clean it up itself.
+struct BusyOwnerFixture {
+    repo: tempfile::TempDir,
+    home: tempfile::TempDir,
+    apply_pgid: std::path::PathBuf,
+}
+
+impl BusyOwnerFixture {
+    fn new() -> Self {
+        let repo = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let apply_pgid = home.path().join("apply-pgid");
+        setup_empty_project(repo.path());
+        init_git_repo(repo.path());
+        add_change(repo.path(), "slow");
+        fs::write(
+            repo.path().join(".cflx.jsonc"),
+            serde_json::json!({
+                "apply_command": format!(
+                    "echo $$ >> '{}'; exec sleep 120",
+                    apply_pgid.display()
+                ),
+                "archive_command": "echo archive",
+                "analyze_command": "echo analyze",
+                "resolve_command": "echo resolve",
+                "acceptance_command": "",
+                "use_llm_analysis": false,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        git(repo.path(), &["add", "-A"]);
+        git(repo.path(), &["commit", "--quiet", "-m", "initial"]);
+        Self {
+            repo,
+            home,
+            apply_pgid,
+        }
+    }
+
+    fn path(&self) -> &Path {
+        self.repo.path()
+    }
+
+    fn spawn_owner(&self) -> KillOnDrop {
+        let home = self.home.path();
+        KillOnDrop(
+            Command::new(env!("CARGO_BIN_EXE_cflx"))
+                .args(["run", "--all"])
+                .current_dir(self.path())
+                .env("HOME", home)
+                .env("XDG_CONFIG_HOME", home.join(".config"))
+                .env("XDG_DATA_HOME", home.join(".local/share"))
+                .env("XDG_STATE_HOME", home.join(".local/state"))
+                .env("XDG_CACHE_HOME", home.join(".cache"))
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("failed to spawn cflx run"),
+        )
+    }
+
+    /// Wait (bounded) until the managed apply process has started.
+    fn wait_for_apply(&self) {
+        let start = Instant::now();
+        while !fs::read_to_string(&self.apply_pgid).is_ok_and(|raw| raw.ends_with('\n')) {
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "the owner never started its managed apply process"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+impl Drop for BusyOwnerFixture {
+    fn drop(&mut self) {
+        // Reap only the process groups this fixture's apply command recorded.
+        #[cfg(unix)]
+        {
+            for pgid in fs::read_to_string(&self.apply_pgid)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| line.trim().parse::<libc::pid_t>().ok())
+                .filter(|pgid| *pgid > 1)
+            {
+                unsafe {
+                    libc::kill(-pgid, libc::SIGKILL);
+                }
+            }
+        }
+    }
+}
+
 /// Abnormal termination of the lock owner releases ownership.
 ///
 /// The owner is a real child process holding the OS advisory lock, so this
 /// proves file-descriptor release semantics rather than in-process cleanup.
 #[test]
 fn killing_the_lock_owner_releases_the_repository_lock() {
-    let tmp = tempfile::tempdir().unwrap();
-    setup_empty_project(tmp.path());
-    init_git_repo(tmp.path());
-
     // A long-running local orchestration process: `run` blocks on the apply
     // command, so it holds the repository lock until it is killed.
-    add_change(tmp.path(), "slow");
-    fs::write(
-        tmp.path().join(".cflx.jsonc"),
-        r#"{
-  "apply_command": "sleep 120",
-  "archive_command": "echo archive",
-  "analyze_command": "echo analyze",
-  "acceptance_command": "",
-  "use_llm_analysis": false
-}
-"#,
-    )
-    .unwrap();
-
-    let mut owner = KillOnDrop(
-        Command::new(env!("CARGO_BIN_EXE_cflx"))
-            .args(["run", "--all"])
-            .current_dir(tmp.path())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("failed to spawn cflx run"),
-    );
+    let fixture = BusyOwnerFixture::new();
+    let mut owner = fixture.spawn_owner();
 
     // Wait until the child actually owns the lock, proven by the owner metadata
     // naming its PID. Polling with a competing `run` instead would race the
     // child for the lock: a probe that wins it orchestrates indefinitely behind
     // an unbounded pipe read, hanging this test and the whole suite with it.
-    let owner_file = repo_lock::discover_common_dir(tmp.path())
+    let owner_file = repo_lock::discover_common_dir(fixture.path())
         .expect("git common dir")
         .join(repo_lock::OWNER_FILE_NAME);
     let owner_pid = owner.0.id();
@@ -1050,10 +1129,11 @@ fn killing_the_lock_owner_releases_the_repository_lock() {
         );
         std::thread::sleep(Duration::from_millis(100));
     }
+    fixture.wait_for_apply();
 
     // Ownership is exclusive while it lasts: with the child holding the lock, a
     // competing invocation is rejected with the conflict diagnostic.
-    let output = cflx_output(tmp.path(), &["run", "--all"]);
+    let output = cflx_output(fixture.path(), &["run", "--all"]);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         !output.status.success() && stderr.contains(CONFLICT_HEADLINE),
@@ -1063,7 +1143,7 @@ fn killing_the_lock_owner_releases_the_repository_lock() {
     owner.0.kill().unwrap();
     owner.0.wait().unwrap();
 
-    let reacquired = repo_lock::acquire(tmp.path(), InvocationMode::Run)
+    let reacquired = repo_lock::acquire(fixture.path(), InvocationMode::Run)
         .expect("lock must be acquirable after the owner is killed");
     assert!(reacquired.is_some());
 }
@@ -1110,6 +1190,7 @@ fn setup_observable_project(dir: &Path) -> (std::path::PathBuf, std::path::PathB
             "archive_command": "echo archive",
             "analyze_command": "echo analyze",
             "acceptance_command": "",
+            "resolve_command": "echo resolve",
             "use_llm_analysis": false,
             "lifecycle_integration": { "command": [adapter.display().to_string()] },
         })
@@ -1157,33 +1238,10 @@ fn default_run_serves_the_repository_socket_and_cleans_it_up() {
 #[test]
 #[cfg(all(unix, feature = "web-monitoring"))]
 fn a_running_process_answers_the_default_socket_and_publishes_it() {
-    let tmp = tempfile::tempdir().unwrap();
-    setup_empty_project(tmp.path());
-    init_git_repo(tmp.path());
-    add_change(tmp.path(), "slow");
-    fs::write(
-        tmp.path().join(".cflx.jsonc"),
-        r#"{
-  "apply_command": "sleep 120",
-  "archive_command": "echo archive",
-  "analyze_command": "echo analyze",
-  "acceptance_command": "",
-  "use_llm_analysis": false
-}
-"#,
-    )
-    .unwrap();
-    let socket = default_socket_path(tmp.path());
+    let fixture = BusyOwnerFixture::new();
+    let socket = default_socket_path(fixture.path());
 
-    let mut owner = KillOnDrop(
-        Command::new(env!("CARGO_BIN_EXE_cflx"))
-            .args(["run", "--all"])
-            .current_dir(tmp.path())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("failed to spawn cflx run"),
-    );
+    let mut owner = fixture.spawn_owner();
 
     let start = Instant::now();
     while !socket.exists() {
@@ -1194,6 +1252,7 @@ fn a_running_process_answers_the_default_socket_and_publishes_it() {
         );
         std::thread::sleep(Duration::from_millis(50));
     }
+    fixture.wait_for_apply();
 
     // Owner-only permissions, and a real HTTP answer over the socket.
     {
@@ -1208,7 +1267,7 @@ fn a_running_process_answers_the_default_socket_and_publishes_it() {
     );
 
     // The conflict diagnostic reports the endpoint the owner actually bound.
-    let competing = cflx_output(tmp.path(), &["run", "--all"]);
+    let competing = cflx_output(fixture.path(), &["run", "--all"]);
     let stderr = assert_rejected_as_lock_conflict(&competing, "competing run with a bound socket");
     assert!(
         stderr.contains(&format!("unix://{}", socket.display())),
@@ -2039,4 +2098,2262 @@ fn configurable_state_root_rejects_a_relative_root_at_the_tui_entrypoint() {
             "a rejected root must not silently fall back to the default root"
         );
     }
+}
+
+// ─── Required verification declarations fail closed (real binary) ──────────
+//
+// Every case runs the built `cflx` against a disposable Git repository with
+// HOME, XDG_CONFIG_HOME, and XDG_STATE_HOME pointed at a separate temporary
+// directory, so no evidence, log, or state lands inside the repository.
+
+/// A disposable repository plus the out-of-repository home its state goes to.
+struct FailClosedProject {
+    repo: tempfile::TempDir,
+    home: tempfile::TempDir,
+}
+
+impl FailClosedProject {
+    fn new() -> Self {
+        let project = Self {
+            repo: tempfile::tempdir().expect("repo dir"),
+            home: tempfile::tempdir().expect("home dir"),
+        };
+        init_git_repo(project.repo.path());
+        fs::create_dir_all(project.home.path().join("config")).unwrap();
+        fs::create_dir_all(project.home.path().join("state")).unwrap();
+        project
+    }
+
+    fn state_root(&self) -> std::path::PathBuf {
+        self.home.path().join("state")
+    }
+
+    /// Write `entries` as the change's verification list and commit everything.
+    fn write_change(&self, change: &str, entries: &[String]) {
+        let dir = self.repo.path().join("openspec/changes").join(change);
+        fs::create_dir_all(dir.join("specs/fail-closed")).unwrap();
+        fs::write(
+            dir.join("proposal.md"),
+            format!(
+                "---\nverifications:\n{}---\n# Fail closed fixture\n\n**Change Type**: implementation\n\n## Problem\nfixture\n",
+                entries.concat()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("tasks.md"),
+            "## Implementation Tasks\n- [ ] 1. fixture (verification: unit - cargo test --lib; verification-id: valid-gate)\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("specs/fail-closed/spec.md"),
+            "## ADDED Requirements\n\n### Requirement: Fail closed\n\nThe fixture SHALL fail closed.\n\n#### Scenario: Fail closed\n- **WHEN** it runs\n- **THEN** it fails closed\n",
+        )
+        .unwrap();
+        git(self.repo.path(), &["add", "-A"]);
+        git(self.repo.path(), &["commit", "--quiet", "-m", change]);
+    }
+
+    fn cflx(&self, args: &[&str]) -> std::process::Output {
+        cflx_output_bounded_with_env(
+            self.repo.path(),
+            args,
+            &[
+                ("HOME", self.home.path()),
+                ("XDG_CONFIG_HOME", &self.home.path().join("config")),
+                ("XDG_STATE_HOME", &self.state_root()),
+            ],
+            Duration::from_secs(60),
+        )
+    }
+
+    /// Every file under the state root, by path, with its bytes.
+    fn state_snapshot(&self) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+        let mut snapshot = std::collections::BTreeMap::new();
+        let mut stack = vec![self.state_root()];
+        while let Some(dir) = stack.pop() {
+            for entry in fs::read_dir(&dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else {
+                    snapshot.insert(path.clone(), fs::read(&path).unwrap());
+                }
+            }
+        }
+        snapshot
+    }
+}
+
+fn fail_closed_declaration(
+    change: &str,
+    id: &str,
+    phase: &str,
+    owner: &str,
+    class: &str,
+    role: &str,
+    command: &str,
+) -> String {
+    format!(
+        "  - id: {id}\n    requirement: fixture behavior\n    phase: {phase}\n    owner: {owner}\n    trigger: pull request\n    automation: openspec/changes/{change}/proposal.md\n    evidence: \"{command}\"\n    rerun: \"{command}\"\n    prerequisites: []\n    execution_class: {class}\n    completion_role: {role}\n"
+    )
+}
+
+fn required_gate(change: &str, id: &str, command: &str) -> String {
+    fail_closed_declaration(
+        change,
+        id,
+        "pre-integration",
+        "conflux-acceptance",
+        "repository-local",
+        "change-blocking",
+        command,
+    )
+}
+
+#[test]
+fn required_verification_fail_closed_validate_rejects_shell_syntax_required_gate() {
+    let project = FailClosedProject::new();
+    project.write_change(
+        "shell-required",
+        &[required_gate(
+            "shell-required",
+            "valid-gate",
+            "cargo test | tee out.log",
+        )],
+    );
+
+    for mode in ["--strict", "--archive-gate"] {
+        let output = project.cflx(&["openspec", "validate", "shell-required", mode]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{mode} must fail: {stderr}");
+        assert!(
+            stderr.contains("shell-required: verification 'valid-gate': rerun: ")
+                && stderr.contains("(declaration_shell_syntax)"),
+            "{mode} must name the ID, field, and code: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn required_verification_fail_closed_validate_accepts_non_required_shell_syntax() {
+    let project = FailClosedProject::new();
+    let change = "shell-observation";
+    project.write_change(
+        change,
+        &[
+            required_gate(change, "valid-gate", "git --version"),
+            fail_closed_declaration(
+                change,
+                "deployed-observation",
+                "post-integration",
+                "repository-automation",
+                "deployed-service",
+                "operational-observation",
+                "curl -fsS https://example.invalid/health | jq .status",
+            ),
+        ],
+    );
+
+    for mode in ["--strict", "--archive-gate"] {
+        let output = project.cflx(&["openspec", "validate", change, mode]);
+        assert!(
+            output.status.success(),
+            "{mode}: a non-required declaration is never rejected for its command: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+fn required_verification_fail_closed_verify_runs_nothing_and_keeps_evidence() {
+    let project = FailClosedProject::new();
+    let change = "invalid-set";
+    let markers = tempfile::tempdir().expect("marker dir");
+    let valid_marker = markers.path().join("valid-ran");
+    let invalid_marker = markers.path().join("invalid-ran");
+    let valid = required_gate(
+        change,
+        "valid-gate",
+        &format!("touch {}", valid_marker.display()),
+    );
+
+    // A valid required set first: real evidence recorded outside the repository.
+    project.write_change(change, std::slice::from_ref(&valid));
+    let first = project.cflx(&["openspec", "verify", change, "--json"]);
+    assert!(
+        first.status.success(),
+        "the valid set must capture evidence: {} {}",
+        String::from_utf8_lossy(&first.stdout),
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert!(valid_marker.exists(), "the valid gate really ran once");
+    fs::remove_file(&valid_marker).unwrap();
+    let before = project.state_snapshot();
+    assert!(
+        before
+            .keys()
+            .any(|path| path.ends_with("gates/valid-gate.json")),
+        "a pre-existing evidence record is required: {:?}",
+        before.keys().collect::<Vec<_>>()
+    );
+
+    // Then a defective required declaration beside it.
+    project.write_change(
+        change,
+        &[
+            valid,
+            required_gate(
+                change,
+                "piped-gate",
+                &format!("touch {} && true", invalid_marker.display()),
+            ),
+        ],
+    );
+    for args in [
+        vec!["openspec", "verify", change, "--plan", "--json"],
+        vec!["openspec", "verify", change, "--json"],
+    ] {
+        let output = project.cflx(&args);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        let report: serde_json::Value =
+            serde_json::from_slice(&output.stdout).unwrap_or_else(|e| {
+                panic!(
+                    "{args:?}: stdout must be JSON ({e}): {}",
+                    String::from_utf8_lossy(&output.stdout)
+                )
+            });
+        let defects = report["declaration_defects"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{args:?}: declaration_defects missing: {report}"));
+        assert_eq!(defects.len(), 1, "{report}");
+        assert_eq!(defects[0]["verification_id"], "piped-gate");
+        assert_eq!(defects[0]["field"], "rerun");
+        assert_eq!(defects[0]["code"], "declaration_shell_syntax");
+    }
+    assert!(!valid_marker.exists(), "not even the valid gate may run");
+    assert!(!invalid_marker.exists(), "the defective gate never runs");
+    assert_eq!(
+        project.state_snapshot(),
+        before,
+        "existing evidence must be byte-identical"
+    );
+    let status = Command::new("git")
+        .args(["status", "--porcelain", "--untracked-files=all"])
+        .current_dir(project.repo.path())
+        .output()
+        .unwrap();
+    assert!(
+        status.stdout.is_empty(),
+        "nothing may be written inside the repository: {}",
+        String::from_utf8_lossy(&status.stdout)
+    );
+}
+
+// ─── Leading environment assignments in declared commands (real binary) ────
+
+/// The POSIX prefix form runs for real: the child sees the value, the
+/// assignment-free twin fails, and the owner environment is untouched.
+#[test]
+#[cfg_attr(not(feature = "heavy-tests"), ignore)]
+fn rerun_leading_env_verify_runs_the_prefix_form_through_the_real_binary() {
+    let project = FailClosedProject::new();
+    let change = "leading-env";
+    assert!(std::env::var_os("DJANGO_SETTINGS_MODULE").is_none());
+    project.write_change(
+        change,
+        &[required_gate(
+            change,
+            "env-gate",
+            "DJANGO_SETTINGS_MODULE=config.test_settings printenv DJANGO_SETTINGS_MODULE",
+        )],
+    );
+
+    let plan = project.cflx(&["openspec", "verify", change, "--plan", "--json"]);
+    assert!(
+        plan.status.success(),
+        "--plan must succeed: {}",
+        String::from_utf8_lossy(&plan.stderr)
+    );
+    let plan: serde_json::Value = serde_json::from_slice(&plan.stdout).expect("plan JSON");
+    assert_eq!(plan["verifications"][0]["outcome"], "rerun", "{plan}");
+
+    let run = project.cflx(&["openspec", "verify", change, "--json"]);
+    let stdout = String::from_utf8_lossy(&run.stdout).to_string();
+    assert_eq!(
+        run.status.code(),
+        Some(0),
+        "the child must observe its binding: {stdout} {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_str(&stdout).expect("run JSON");
+    let captured = &report["verifications"][0];
+    assert_eq!(captured["outcome"], "captured", "{report}");
+    assert_eq!(
+        captured["evidence"]["argv"],
+        serde_json::json!(["printenv", "DJANGO_SETTINGS_MODULE"])
+    );
+    assert_eq!(
+        captured["evidence"]["env_names"],
+        serde_json::json!(["DJANGO_SETTINGS_MODULE"])
+    );
+    let artifact = captured["artifact_location"].as_str().expect("artifact");
+    assert!(
+        !Path::new(artifact).starts_with(project.repo.path()),
+        "the artifact lives outside the repository: {artifact}"
+    );
+    assert_eq!(
+        fs::read_to_string(artifact).unwrap().trim(),
+        "config.test_settings"
+    );
+
+    // The same command without the assignment exits non-zero.
+    project.write_change(
+        change,
+        &[required_gate(
+            change,
+            "env-gate",
+            "printenv DJANGO_SETTINGS_MODULE",
+        )],
+    );
+    let bare = project.cflx(&["openspec", "verify", change, "--json"]);
+    assert_eq!(bare.status.code(), Some(1), "unset without the binding");
+    let bare: serde_json::Value = serde_json::from_slice(&bare.stdout).expect("run JSON");
+    assert_eq!(bare["verifications"][0]["outcome"], "command_failed");
+
+    assert!(
+        std::env::var_os("DJANGO_SETTINGS_MODULE").is_none(),
+        "the test process environment is unchanged"
+    );
+    let status = Command::new("git")
+        .args(["status", "--porcelain", "--untracked-files=all"])
+        .current_dir(project.repo.path())
+        .output()
+        .unwrap();
+    assert!(status.stdout.is_empty(), "nothing written inside the repo");
+}
+
+/// A non-echoing child proves that no Conflux-generated metadata — `verify`
+/// text and JSON reports, plan reports, or anything under the state root —
+/// carries an assignment value. Raw child output is a separate artifact and
+/// this child prints nothing.
+#[test]
+#[cfg_attr(not(feature = "heavy-tests"), ignore)]
+fn rerun_leading_env_verify_metadata_never_carries_an_assignment_value() {
+    const SENTINEL: &str = "rerun-leading-env-sentinel-a4c2e9";
+    let project = FailClosedProject::new();
+    let change = "leading-env-secret";
+    project.write_change(
+        change,
+        &[required_gate(
+            change,
+            "secret-gate",
+            &format!("SECRET_TOKEN={SENTINEL} true"),
+        )],
+    );
+
+    let mut outputs = Vec::new();
+    for args in [
+        vec!["openspec", "verify", change, "--plan", "--json"],
+        vec!["openspec", "verify", change, "--plan"],
+        vec!["openspec", "verify", change, "--json"],
+        vec!["openspec", "verify", change],
+        vec!["openspec", "verify", change, "--plan", "--json"],
+    ] {
+        let output = project.cflx(&args);
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        outputs.push((args, output));
+    }
+    for (args, output) in &outputs {
+        for stream in [&output.stdout, &output.stderr] {
+            let text = String::from_utf8_lossy(stream);
+            assert!(!text.contains(SENTINEL), "{args:?} leaked: {text}");
+        }
+    }
+    let first_run: serde_json::Value =
+        serde_json::from_slice(&outputs[2].1.stdout).expect("run JSON");
+    assert_eq!(
+        first_run["verifications"][0]["evidence"]["env_names"],
+        serde_json::json!(["SECRET_TOKEN"])
+    );
+    let replan: serde_json::Value =
+        serde_json::from_slice(&outputs[4].1.stdout).expect("plan JSON");
+    assert_eq!(replan["verifications"][0]["verification_id"], "secret-gate");
+
+    let state = project.state_snapshot();
+    assert!(
+        state
+            .keys()
+            .any(|path| path.ends_with("gates/secret-gate.json")),
+        "an envelope was written: {:?}",
+        state.keys().collect::<Vec<_>>()
+    );
+    for (path, bytes) in &state {
+        assert!(
+            !String::from_utf8_lossy(bytes).contains(SENTINEL),
+            "{} carries the value",
+            path.display()
+        );
+    }
+
+    // An invalid assignment is a declaration defect: non-zero, typed, value-free.
+    project.write_change(
+        change,
+        &[required_gate(
+            change,
+            "secret-gate",
+            &format!("1BAD={SENTINEL} true"),
+        )],
+    );
+    let refused = project.cflx(&["openspec", "verify", change, "--json"]);
+    assert_eq!(refused.status.code(), Some(1));
+    let refused_text = String::from_utf8_lossy(&refused.stdout).to_string();
+    assert!(!refused_text.contains(SENTINEL), "{refused_text}");
+    let refused: serde_json::Value = serde_json::from_str(&refused_text).expect("JSON");
+    assert_eq!(
+        refused["declaration_defects"][0]["code"],
+        "declaration_invalid_assignment"
+    );
+    assert_eq!(refused["declaration_defects"][0]["field"], "rerun");
+    let strict = project.cflx(&["openspec", "validate", change, "--strict"]);
+    assert!(!strict.status.success(), "strict validation fails");
+    let stderr = String::from_utf8_lossy(&strict.stderr);
+    assert!(
+        stderr.contains("(declaration_invalid_assignment)"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains(SENTINEL), "{stderr}");
+}
+
+// ─── Verification declaration integrity (real binary) ──────────────────────
+
+impl FailClosedProject {
+    /// Replace the change's `proposal.md` with `content` verbatim and commit.
+    fn write_raw_proposal(&self, change: &str, content: &str) {
+        let path = self
+            .repo
+            .path()
+            .join("openspec/changes")
+            .join(change)
+            .join("proposal.md");
+        fs::write(path, content).unwrap();
+        git(self.repo.path(), &["add", "-A"]);
+        git(
+            self.repo.path(),
+            &["commit", "--quiet", "-m", "raw proposal"],
+        );
+    }
+}
+
+/// Strict and archive-gate validation collide `gate` and `" gate "` on the
+/// trimmed ID every other consumer uses, rather than treating them as distinct
+/// or suppressing the planner's duplicate defect as already reported.
+#[test]
+#[cfg_attr(not(feature = "heavy-tests"), ignore)]
+fn verification_declaration_integrity_validate_rejects_trimmed_duplicate_ids() {
+    let project = FailClosedProject::new();
+    let change = "trimmed-duplicate";
+    project.write_change(
+        change,
+        &[
+            required_gate(change, "gate", "git --version"),
+            required_gate(change, "\" gate \"", "git --version"),
+        ],
+    );
+
+    for mode in ["--strict", "--archive-gate"] {
+        let output = project.cflx(&["openspec", "validate", change, mode]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{mode} must fail: {stderr}");
+        assert!(
+            stderr.contains("trimmed-duplicate: verification 'gate': id: ")
+                && stderr.contains("(declaration_duplicate_id)")
+                && stderr.contains("positions 1, 2"),
+            "{mode} must report the planner's trimmed duplicate: {stderr}"
+        );
+    }
+}
+
+/// `verify --plan` and `verify` refuse a wrong-typed `rerun` and an unclosed
+/// frontmatter with exit 1 and typed JSON defects — regardless of
+/// `--verification-id` — leave pre-existing evidence byte-identical, and run
+/// nothing; the valid control proves the fixture really can run a gate.
+#[test]
+#[cfg_attr(not(feature = "heavy-tests"), ignore)]
+fn verification_declaration_integrity_verify_refuses_defective_sources() {
+    const SENTINEL: &str = "VDI-CLI-SENTINEL-5c0e2a";
+    let project = FailClosedProject::new();
+    let change = "declaration-source";
+    let markers = tempfile::tempdir().expect("marker dir");
+    let valid_marker = markers.path().join("valid-ran");
+    let invalid_marker = markers.path().join("invalid-ran");
+    let valid = required_gate(
+        change,
+        "valid-gate",
+        &format!("touch {}", valid_marker.display()),
+    );
+
+    // Valid control: real evidence recorded outside the repository.
+    project.write_change(change, std::slice::from_ref(&valid));
+    let first = project.cflx(&["openspec", "verify", change, "--json"]);
+    assert!(
+        first.status.success(),
+        "the valid control must capture evidence: {} {}",
+        String::from_utf8_lossy(&first.stdout),
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert!(valid_marker.exists(), "the valid gate really ran once");
+    fs::remove_file(&valid_marker).unwrap();
+    let before = project.state_snapshot();
+    assert!(before
+        .keys()
+        .any(|path| path.ends_with("gates/valid-gate.json")));
+
+    let wrong_typed = format!(
+        "---\nverifications:\n{valid}  - id: list-gate\n    requirement: fixture\n    phase: pre-integration\n    owner: conflux-acceptance\n    trigger: pull request\n    automation: openspec/changes/{change}/proposal.md\n    evidence: \"x\"\n    rerun: [touch, {}, {SENTINEL}]\n    prerequisites: []\n    execution_class: repository-local\n    completion_role: change-blocking\n---\n# Fixture\n",
+        invalid_marker.display()
+    );
+    let unclosed = format!(
+        "---\nverifications:\n{valid}  - id: {SENTINEL}\n# Fixture without a closing delimiter\n"
+    );
+    for (label, content, expected_key, field) in [
+        (
+            "wrong-typed",
+            wrong_typed,
+            serde_json::json!({"kind": "id", "value": "list-gate"}),
+            "rerun",
+        ),
+        (
+            "unclosed",
+            unclosed,
+            serde_json::json!({"kind": "proposal"}),
+            "frontmatter",
+        ),
+    ] {
+        project.write_raw_proposal(change, &content);
+        let before_runs = project.state_snapshot();
+        assert_eq!(before_runs, before, "{label}: state untouched so far");
+        for args in [
+            vec!["openspec", "verify", change, "--plan", "--json"],
+            vec!["openspec", "verify", change, "--json"],
+            vec![
+                "openspec",
+                "verify",
+                change,
+                "--verification-id",
+                "valid-gate",
+                "--json",
+            ],
+            vec![
+                "openspec",
+                "verify",
+                change,
+                "--plan",
+                "--verification-id",
+                "valid-gate",
+                "--json",
+            ],
+            vec!["openspec", "verify", change],
+        ] {
+            let output = project.cflx(&args);
+            assert_eq!(output.status.code(), Some(1), "{label} {args:?}");
+            let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+            assert!(
+                !stdout.is_empty(),
+                "{label} {args:?}: a diagnostic is printed"
+            );
+            assert!(
+                !stdout.contains(SENTINEL),
+                "{label} {args:?} echoed: {stdout}"
+            );
+            assert!(
+                !stdout.contains("touch"),
+                "{label} {args:?} echoed: {stdout}"
+            );
+            if !args.contains(&"--json") {
+                assert!(
+                    stdout.contains("(declaration_metadata_invalid)"),
+                    "{stdout}"
+                );
+                continue;
+            }
+            let report: serde_json::Value = serde_json::from_str(&stdout)
+                .unwrap_or_else(|e| panic!("{label} {args:?}: JSON ({e}): {stdout}"));
+            let defects = report["declaration_defects"].as_array().unwrap();
+            assert_eq!(defects.len(), 1, "{label}: {report}");
+            assert_eq!(defects[0]["code"], "declaration_metadata_invalid");
+            assert_eq!(defects[0]["field"], field);
+            assert_eq!(defects[0]["key"], expected_key);
+            assert_eq!(report["verifications"], serde_json::json!([]));
+        }
+        assert!(
+            !valid_marker.exists(),
+            "{label}: not even the valid gate runs"
+        );
+        assert!(
+            !invalid_marker.exists(),
+            "{label}: the defective gate never runs"
+        );
+        assert_eq!(
+            project.state_snapshot(),
+            before,
+            "{label}: existing evidence must be byte-identical"
+        );
+    }
+
+    // A legitimately empty source keeps zero-gate success.
+    project.write_raw_proposal(change, "---\nverifications: []\n---\n# Fixture\n");
+    let empty = project.cflx(&["openspec", "verify", change, "--plan", "--json"]);
+    assert_eq!(
+        empty.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&empty.stderr)
+    );
+    let empty: serde_json::Value = serde_json::from_slice(&empty.stdout).expect("JSON");
+    assert_eq!(empty["verifications"], serde_json::json!([]));
+
+    let status = Command::new("git")
+        .args(["status", "--porcelain", "--untracked-files=all"])
+        .current_dir(project.repo.path())
+        .output()
+        .unwrap();
+    assert!(
+        status.stdout.is_empty(),
+        "nothing may be written inside the repository: {}",
+        String::from_utf8_lossy(&status.stdout)
+    );
+}
+
+/// Strict validation reports source defects with a non-echoing diagnostic
+/// naming the change, the ID label, and the field.
+#[test]
+#[cfg_attr(not(feature = "heavy-tests"), ignore)]
+fn verification_declaration_integrity_validate_reports_source_defects() {
+    const SENTINEL: &str = "VDI-VALIDATE-SENTINEL-71d4";
+    let project = FailClosedProject::new();
+    let change = "source-validate";
+    project.write_change(change, &[required_gate(change, "gate", "git --version")]);
+    for (content, expected) in [
+        (
+            format!("---\nverifications:\n  - id: gate\n    rerun: [{SENTINEL}]\n---\n# Fixture\n"),
+            "source-validate: verification 'gate': rerun: rerun is a sequence, expected a string (declaration_metadata_invalid)",
+        ),
+        (
+            format!("---\nverifications:\n  - id: {SENTINEL}\n# no closing delimiter\n"),
+            "source-validate: verification '<proposal>': frontmatter: opened frontmatter block has no closing delimiter (declaration_metadata_invalid)",
+        ),
+    ] {
+        project.write_raw_proposal(change, &content);
+        for mode in ["--strict", "--archive-gate"] {
+            let output = project.cflx(&["openspec", "validate", change, mode]);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success(), "{mode}: {stderr}");
+            assert!(stderr.contains(expected), "{mode}: {stderr}");
+            assert!(!stderr.contains(SENTINEL), "{mode} echoed: {stderr}");
+            assert!(
+                !stderr.contains("Failed to decode proposal frontmatter fields"),
+                "{mode}: {stderr}"
+            );
+        }
+    }
+}
+
+// ─── Frontmatter line endings (real binary) ────────────────────────────────
+
+fn crlf_line_endings(content: &str) -> String {
+    content.replace('\n', "\r\n")
+}
+
+/// Every other line CRLF, the rest LF.
+fn mixed_line_endings(content: &str) -> String {
+    content
+        .split_inclusive('\n')
+        .enumerate()
+        .map(|(index, line)| {
+            if index % 2 == 0 {
+                line.replace('\n', "\r\n")
+            } else {
+                line.to_string()
+            }
+        })
+        .collect()
+}
+
+fn line_ending_variants(content: &str) -> [(&'static str, String); 3] {
+    [
+        ("lf", content.to_string()),
+        ("crlf", crlf_line_endings(content)),
+        ("mixed", mixed_line_endings(content)),
+    ]
+}
+
+/// A non-echoing gate outside the repository that records each run and exits
+/// with `code`.
+fn counting_cli_gate(dir: &Path, code: i32) -> (String, std::path::PathBuf) {
+    let counter = dir.join("gate-runs.txt");
+    let script = dir.join("gate.sh");
+    fs::write(
+        &script,
+        format!("echo run >> '{}'\nexit {code}\n", counter.display()),
+    )
+    .unwrap();
+    (format!("sh {}", script.display()), counter)
+}
+
+fn cli_gate_runs(counter: &Path) -> usize {
+    fs::read_to_string(counter)
+        .map(|content| content.lines().count())
+        .unwrap_or(0)
+}
+
+impl FailClosedProject {
+    fn proposal_bytes(&self, change: &str) -> String {
+        fs::read_to_string(
+            self.repo
+                .path()
+                .join("openspec/changes")
+                .join(change)
+                .join("proposal.md"),
+        )
+        .unwrap()
+    }
+}
+
+/// LF, CRLF and mixed proposals each select exactly the one declared gate:
+/// validators accept the declaration whatever its future exit, the plan selects
+/// it without running it, and the run executes it once and keeps its outcome.
+#[test]
+#[cfg_attr(not(feature = "heavy-tests"), ignore)]
+fn verification_frontmatter_line_endings_cli_selects_and_runs_the_gate() {
+    let project = FailClosedProject::new();
+    for (code, expected_outcome) in [(0, "captured"), (1, "command_failed")] {
+        for label in ["lf", "crlf", "mixed"] {
+            let change = format!("line-endings-{label}-{code}");
+            let gates = tempfile::tempdir().expect("gate dir");
+            let (command, counter) = counting_cli_gate(gates.path(), code);
+            project.write_change(&change, &[required_gate(&change, "valid-gate", &command)]);
+            let lf = project.proposal_bytes(&change);
+            let content = match label {
+                "lf" => lf,
+                "crlf" => crlf_line_endings(&lf),
+                _ => mixed_line_endings(&lf),
+            };
+            if label != "lf" {
+                project.write_raw_proposal(&change, &content);
+            }
+            let committed = project.proposal_bytes(&change);
+            assert_eq!(committed, content, "{label}: bytes kept as written");
+            assert_eq!(committed.contains("\r\n"), label != "lf", "{label}");
+
+            for mode in ["--strict", "--archive-gate"] {
+                let output = project.cflx(&["openspec", "validate", &change, mode]);
+                assert!(
+                    output.status.success(),
+                    "{label} {code} {mode}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            assert_eq!(cli_gate_runs(&counter), 0, "validation runs nothing");
+
+            let plan = project.cflx(&["openspec", "verify", &change, "--plan", "--json"]);
+            assert_eq!(
+                plan.status.code(),
+                Some(0),
+                "{label} {code}: {}",
+                String::from_utf8_lossy(&plan.stderr)
+            );
+            let plan: serde_json::Value = serde_json::from_slice(&plan.stdout).expect("plan JSON");
+            let selected = plan["verifications"].as_array().expect("verifications");
+            assert_eq!(selected.len(), 1, "{label} {code}: {plan}");
+            assert_eq!(selected[0]["verification_id"], "valid-gate");
+            assert_eq!(cli_gate_runs(&counter), 0, "the plan runs nothing");
+
+            let run = project.cflx(&["openspec", "verify", &change, "--json"]);
+            assert_eq!(
+                run.status.code(),
+                Some(code),
+                "{label} {code}: {} {}",
+                String::from_utf8_lossy(&run.stdout),
+                String::from_utf8_lossy(&run.stderr)
+            );
+            let report: serde_json::Value = serde_json::from_slice(&run.stdout).expect("run JSON");
+            let ran = report["verifications"].as_array().expect("verifications");
+            assert_eq!(ran.len(), 1, "{label} {code}: {report}");
+            assert_eq!(ran[0]["verification_id"], "valid-gate");
+            assert_eq!(ran[0]["outcome"], expected_outcome, "{label}: {report}");
+            assert_eq!(
+                cli_gate_runs(&counter),
+                1,
+                "{label} {code}: ran exactly once"
+            );
+        }
+    }
+}
+
+/// CRLF and mixed sources with a wrong-typed field or no closing delimiter are
+/// refused by both validators and by verify plan/run before any evidence is
+/// read or written; no-frontmatter and empty-list CRLF controls stay valid.
+#[test]
+#[cfg_attr(not(feature = "heavy-tests"), ignore)]
+fn verification_frontmatter_line_endings_cli_defective_sources_fail_before_evidence() {
+    let project = FailClosedProject::new();
+    let change = "line-endings-defects";
+    let gates = tempfile::tempdir().expect("gate dir");
+    let (command, counter) = counting_cli_gate(gates.path(), 0);
+    let valid = required_gate(change, "valid-gate", &command);
+
+    // Valid control: real evidence exists that a defective run could reuse.
+    project.write_change(change, std::slice::from_ref(&valid));
+    let first = project.cflx(&["openspec", "verify", change, "--json"]);
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert_eq!(cli_gate_runs(&counter), 1, "the valid control ran once");
+    let before = project.state_snapshot();
+    assert!(before
+        .keys()
+        .any(|path| path.ends_with("gates/valid-gate.json")));
+
+    let wrong_typed = format!(
+        "---\nverifications:\n{valid}  - id: list-gate\n    rerun: [sh, x]\n    completion_role: change-blocking\n---\n# Fixture\n\n**Change Type**: implementation\n"
+    );
+    let unclosed = format!(
+        "---\nverifications:\n{valid}# Fixture without a closing delimiter\n\n**Change Type**: implementation\n"
+    );
+    for (defect, lf, field) in [
+        ("wrong-typed", wrong_typed, "rerun"),
+        ("unclosed", unclosed, "frontmatter"),
+    ] {
+        for (label, content) in line_ending_variants(&lf).into_iter().skip(1) {
+            project.write_raw_proposal(change, &content);
+            for mode in ["--strict", "--archive-gate"] {
+                let output = project.cflx(&["openspec", "validate", change, mode]);
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(
+                    !output.status.success(),
+                    "{defect} {label} {mode}: {stderr}"
+                );
+                assert!(
+                    stderr.contains(&format!("{field}: "))
+                        && stderr.contains("(declaration_metadata_invalid)"),
+                    "{defect} {label} {mode}: {stderr}"
+                );
+            }
+            for args in [
+                vec!["openspec", "verify", change, "--plan", "--json"],
+                vec!["openspec", "verify", change, "--json"],
+            ] {
+                let output = project.cflx(&args);
+                assert_eq!(output.status.code(), Some(1), "{defect} {label} {args:?}");
+                let report: serde_json::Value =
+                    serde_json::from_slice(&output.stdout).expect("JSON");
+                let defects = report["declaration_defects"].as_array().unwrap();
+                assert_eq!(defects.len(), 1, "{defect} {label}: {report}");
+                assert_eq!(defects[0]["code"], "declaration_metadata_invalid");
+                assert_eq!(defects[0]["field"], field);
+                assert_eq!(report["verifications"], serde_json::json!([]));
+            }
+            assert_eq!(cli_gate_runs(&counter), 1, "{defect} {label}: nothing ran");
+            assert_eq!(
+                project.state_snapshot(),
+                before,
+                "{defect} {label}: evidence untouched"
+            );
+        }
+    }
+
+    for control in [
+        "# Fixture without frontmatter\r\n",
+        "---\r\nverifications: []\r\n---\r\n# Fixture\r\n",
+    ] {
+        project.write_raw_proposal(change, control);
+        for args in [
+            vec!["openspec", "verify", change, "--plan", "--json"],
+            vec!["openspec", "verify", change, "--json"],
+        ] {
+            let output = project.cflx(&args);
+            assert_eq!(
+                output.status.code(),
+                Some(0),
+                "{control:?} {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
+            assert_eq!(report["verifications"], serde_json::json!([]), "{report}");
+        }
+    }
+    assert_eq!(cli_gate_runs(&counter), 1, "empty controls run nothing");
+}
+
+// ── Finite-run fatal exit, success, and signal cleanup ─────────────────────
+//
+// These tests pin the finite `cflx run` contract: the orchestrator executes
+// exactly once, and every outcome — a returned `Err`, normal success, or
+// signal cancellation during managed work — goes through the same lifecycle
+// and endpoint cleanup before the process returns its original result. A
+// returned `Err` exits 1 on its own; there is no retry to wait for. The earlier
+// characterization of the historical wait-for-retry behavior is kept, labelled
+// historical, in `docs/development/run-error-characterization.md`.
+//
+// Every case drives the real compiled binary against a disposable committed Git
+// repository with an external configuration, an empty disposable HOME/XDG
+// tree, and a cleared environment, so no global configuration, credential, AI
+// command, or shared owner is reachable. The error stimulus is a real
+// target-classification `Err`: `--change absent-char-target --dry-run` passes
+// startup and is rejected inside `Orchestrator::run` before any agent. The
+// signal stimulus is a real managed apply process — an external shell script
+// that records its own PID and a background child's PID, then waits.
+//
+// Lifecycle events recorded by a local adapter and marker files written by the
+// fixture's own scripts are the state barriers; elapsed time is never used as
+// liveness evidence, and the generous deadlines below only turn a hang into a
+// failure.
+
+/// Safeguard deadline for every observable barrier; never a correctness bound.
+#[cfg(all(unix, feature = "web-monitoring"))]
+const CHAR_DEADLINE: Duration = Duration::from_secs(60);
+
+/// The explicit target that no fixture ever contains.
+#[cfg(all(unix, feature = "web-monitoring"))]
+const CHAR_ABSENT_TARGET: &str = "absent-char-target";
+
+/// The committed proposal the managed-work fixture dispatches.
+#[cfg(all(unix, feature = "web-monitoring"))]
+const CHAR_MANAGED_TARGET: &str = "char-managed-work";
+
+/// What the fixture's `apply_command` does.
+#[cfg(all(unix, feature = "web-monitoring"))]
+enum CharApply {
+    /// Leaves an `apply-ran` marker and fails: proof that no agent was spawned
+    /// whenever the marker is absent.
+    Marker,
+    /// A managed, long-lived workload: records its own PID, a background
+    /// child's PID, and a `started` barrier, then waits for both.
+    ManagedWorkload,
+    /// A finite non-AI workload that completes: marks every task done and
+    /// stages everything; acceptance passes, archive moves the change, and
+    /// resolve performs the delegated `--no-ff` merge.
+    Succeed,
+    /// A finite non-AI workload whose change fails: apply, acceptance, and
+    /// archive complete as in `Succeed`, then the delegated resolve leaves a
+    /// `resolve-ran` marker and exits 1 without merging, so the change ends
+    /// in a change-local base-lane failure.
+    Fail,
+}
+
+/// The optional recording `on_finish` hook of a fixture.
+#[cfg(all(unix, feature = "web-monitoring"))]
+#[derive(Clone, Copy)]
+enum CharFinishHook {
+    /// Appends `$OPENSPEC_STATUS $OPENSPEC_APPLY_COUNT` to `rec/on-finish.log`.
+    Record,
+    /// Records the same line, then exits 1 with `continue_on_failure: false`.
+    RecordThenFailStrict,
+}
+
+/// Additive fixture options; the default reproduces the original fixture.
+#[cfg(all(unix, feature = "web-monitoring"))]
+#[derive(Default)]
+struct CharOptions {
+    /// Committed changes as `(id, dependencies)`, in commit order.
+    changes: Vec<(&'static str, Vec<&'static str>)>,
+    on_finish: Option<CharFinishHook>,
+}
+
+/// One disposable fixture.
+///
+/// Layout under a private temporary parent:
+/// `repo/` (the only Git worktree), `home/` (empty HOME and XDG roots),
+/// `rec/` (adapter recording, EOF marker, apply markers, and captured cflx
+/// output), `adapter.sh`, `apply.sh`, and `config.jsonc`. Runtime and recording
+/// artifacts therefore live outside the fixture worktree.
+#[cfg(all(unix, feature = "web-monitoring"))]
+struct CharFixture {
+    _root: tempfile::TempDir,
+    repo: std::path::PathBuf,
+    home: std::path::PathBuf,
+    rec: std::path::PathBuf,
+    config: std::path::PathBuf,
+}
+
+#[cfg(all(unix, feature = "web-monitoring"))]
+fn write_executable(path: &Path, content: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::write(path, content).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(all(unix, feature = "web-monitoring"))]
+impl CharFixture {
+    fn new(apply: CharApply) -> Self {
+        Self::with_options(apply, CharOptions::default())
+    }
+
+    fn with_options(apply: CharApply, options: CharOptions) -> Self {
+        let root = tempfile::tempdir().expect("fixture root");
+        let repo = root.path().join("repo");
+        let home = root.path().join("home");
+        let rec = root.path().join("rec");
+        for dir in [&repo, &home, &rec] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::create_dir_all(repo.join("openspec/changes")).unwrap();
+        init_git_repo(&repo);
+        if matches!(apply, CharApply::ManagedWorkload) {
+            add_change(&repo, CHAR_MANAGED_TARGET);
+            git(&repo, &["add", "openspec"]);
+        }
+        for (id, dependencies) in &options.changes {
+            add_change(&repo, id);
+            if !dependencies.is_empty() {
+                let list: String = dependencies
+                    .iter()
+                    .map(|dependency| format!("  - {dependency}\n"))
+                    .collect();
+                fs::write(
+                    repo.join("openspec/changes").join(id).join("proposal.md"),
+                    format!("---\ndependencies:\n{list}---\n# {id}\n"),
+                )
+                .unwrap();
+            }
+            git(&repo, &["add", "openspec"]);
+        }
+        git(
+            &repo,
+            &["commit", "--quiet", "--allow-empty", "-m", "initial"],
+        );
+
+        // A recording lifecycle adapter: every line is appended (and flushed by
+        // the per-line redirect) to the external recording, and a separate EOF
+        // marker is written once stdin closes.
+        let adapter = root.path().join("adapter.sh");
+        write_executable(
+            &adapter,
+            &format!(
+                "#!/bin/sh\nwhile IFS= read -r line; do printf '%s\\n' \"$line\" >> '{events}'; done\necho eof >> '{eof}'\n",
+                events = rec.join("events.jsonl").display(),
+                eof = rec.join("adapter-eof").display(),
+            ),
+        );
+
+        let apply_script = root.path().join("apply.sh");
+        let apply_body = match apply {
+            CharApply::Marker => format!(
+                "#!/bin/sh\necho ran >> '{marker}'\nexit 1\n",
+                marker = rec.join("apply-ran").display(),
+            ),
+            CharApply::ManagedWorkload => format!(
+                "#!/bin/sh\necho $$ >> '{leader}'\nsleep 600 &\necho $! >> '{child}'\necho started >> '{started}'\nwait\n",
+                leader = rec.join("leader-pids").display(),
+                child = rec.join("child-pids").display(),
+                started = rec.join("started").display(),
+            ),
+            CharApply::Succeed | CharApply::Fail => format!(
+                "#!/bin/sh\nset -e\necho ran >> '{marker}'\nsed -i 's/^- \\[ \\]/- [x]/' \"openspec/changes/$1/tasks.md\"\ngit add -A\n",
+                marker = rec.join("apply-ran").display(),
+            ),
+        };
+        write_executable(&apply_script, &apply_body);
+
+        // Every other command that could reach an agent is `false`; acceptance
+        // is disabled, LLM analysis is off, and no hook is configured.
+        let config = root.path().join("config.jsonc");
+        fs::write(
+            &config,
+            serde_json::json!({
+                "apply_command": apply_script.display().to_string(),
+                "archive_command": "false",
+                "analyze_command": "false",
+                "resolve_command": "false",
+                "acceptance_command": "",
+                "use_llm_analysis": false,
+                "lifecycle_integration": { "command": [adapter.display().to_string()] },
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Additive overrides for the `run_terminal_report` rows. The original
+        // workloads with default options produce no override, so the file
+        // written above is what they run with.
+        let overrides = char_config_overrides(&apply, &options, root.path(), &rec);
+        if !overrides.is_empty() {
+            let mut value: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(&config).unwrap()).unwrap();
+            let object = value.as_object_mut().expect("config object");
+            for (key, entry) in overrides {
+                object.insert(key, entry);
+            }
+            fs::write(&config, value.to_string()).unwrap();
+        }
+
+        Self {
+            _root: root,
+            repo,
+            home,
+            rec,
+            config,
+        }
+    }
+
+    /// A `cflx` command with a cleared environment: only `PATH` (for `git` and
+    /// `sh`) survives, and HOME/XDG point at the empty disposable tree.
+    fn command(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_cflx"));
+        command.env_clear();
+        if let Some(path) = std::env::var_os("PATH") {
+            command.env("PATH", path);
+        }
+        command
+            .env("HOME", &self.home)
+            .env("XDG_CONFIG_HOME", self.home.join(".config"))
+            .env("XDG_DATA_HOME", self.home.join(".local/share"))
+            .env("XDG_STATE_HOME", self.home.join(".local/state"))
+            .env("XDG_CACHE_HOME", self.home.join(".cache"))
+            .current_dir(&self.repo)
+            .stdin(std::process::Stdio::null());
+        command
+    }
+
+    /// Spawn `cflx run <args> [--dry-run] --config <external>` with stdout and
+    /// stderr redirected to external files, so a long-lived child can never
+    /// stall on a full pipe.
+    fn spawn_run(&self, args: &[&str], web: bool, dry_run: bool) -> CharChild {
+        let mut command = self.command();
+        command.arg("run").args(args);
+        if dry_run {
+            command.arg("--dry-run");
+        }
+        command.arg("--config").arg(&self.config);
+        if web {
+            command.args(["--web", "--web-port", "0"]);
+        }
+        let child = command
+            .stdout(fs::File::create(self.rec.join("stdout")).unwrap())
+            .stderr(fs::File::create(self.rec.join("stderr")).unwrap())
+            .spawn()
+            .expect("failed to spawn cflx run");
+        CharChild {
+            child: Some(child),
+            eof_marker: self.rec.join("adapter-eof"),
+        }
+    }
+
+    fn socket(&self) -> std::path::PathBuf {
+        default_socket_path(&self.repo)
+    }
+
+    fn owner_metadata(&self) -> Option<repo_lock::OwnerMetadata> {
+        let owner_file = repo_lock::discover_common_dir(&self.repo)
+            .expect("git common dir")
+            .join(repo_lock::OWNER_FILE_NAME);
+        repo_lock::read_owner_metadata(&owner_file)
+    }
+
+    fn stdout(&self) -> String {
+        String::from_utf8_lossy(&fs::read(self.rec.join("stdout")).unwrap_or_default()).into()
+    }
+
+    fn stderr(&self) -> String {
+        String::from_utf8_lossy(&fs::read(self.rec.join("stderr")).unwrap_or_default()).into()
+    }
+
+    /// Non-empty lines of an external recording file.
+    fn record_lines(&self, name: &str) -> Vec<String> {
+        fs::read_to_string(self.rec.join(name))
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Complete recorded lifecycle lines; a trailing partial line is ignored.
+    fn events(&self) -> Vec<serde_json::Value> {
+        let raw = fs::read_to_string(self.rec.join("events.jsonl")).unwrap_or_default();
+        let complete = match raw.rfind('\n') {
+            Some(end) => &raw[..=end],
+            None => "",
+        };
+        complete
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("lifecycle line must be JSON"))
+            .collect()
+    }
+
+    /// Wait (bounded) until the managed workload has recorded its leader PID,
+    /// its child PID, and its `started` barrier, in that order.
+    fn wait_for_workload_started(&self) -> (libc::pid_t, libc::pid_t) {
+        let start = Instant::now();
+        while self.record_lines("started").is_empty() {
+            assert!(
+                start.elapsed() < CHAR_DEADLINE,
+                "the managed workload never started; stderr={}",
+                self.stderr()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let parse = |name: &str| -> libc::pid_t {
+            let lines = self.record_lines(name);
+            assert_eq!(lines.len(), 1, "{name} recorded once: {lines:?}");
+            lines[0].trim().parse().expect("recorded pid")
+        };
+        (parse("leader-pids"), parse("child-pids"))
+    }
+
+    /// Wait (bounded) for the adapter to acknowledge stdin EOF.
+    fn wait_for_adapter_eof(&self) {
+        let marker = self.rec.join("adapter-eof");
+        let start = Instant::now();
+        while !marker.exists() {
+            assert!(
+                start.elapsed() < CHAR_DEADLINE,
+                "the lifecycle adapter never observed stdin EOF"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+/// Cleanup guard for the `cflx run` child under test.
+///
+/// On every path that does not reach an explicit, successful reap — including
+/// assertion panics — it SIGKILLs and reaps the child, then gives the adapter a
+/// bounded chance to observe EOF. It never claims to reap the adapter, which is
+/// a grandchild of the test.
+#[cfg(all(unix, feature = "web-monitoring"))]
+struct CharChild {
+    child: Option<std::process::Child>,
+    eof_marker: std::path::PathBuf,
+}
+
+#[cfg(all(unix, feature = "web-monitoring"))]
+impl CharChild {
+    fn pid(&self) -> u32 {
+        self.child.as_ref().expect("child").id()
+    }
+
+    fn is_running(&mut self) -> bool {
+        self.child
+            .as_mut()
+            .expect("child")
+            .try_wait()
+            .expect("try_wait")
+            .is_none()
+    }
+
+    fn signal(&self, signal: libc::c_int) {
+        let rc = unsafe { libc::kill(self.pid() as libc::pid_t, signal) };
+        assert_eq!(rc, 0, "failed to deliver signal {signal} to the cflx child");
+    }
+
+    /// Reap the direct child with `Child::wait` semantics, bounded.
+    fn reap(&mut self) -> std::process::ExitStatus {
+        let start = Instant::now();
+        loop {
+            let child = self.child.as_mut().expect("child");
+            if let Some(status) = child.try_wait().expect("try_wait") {
+                self.child = None;
+                return status;
+            }
+            assert!(
+                start.elapsed() < CHAR_DEADLINE,
+                "cflx did not exit within the safeguard deadline"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+#[cfg(all(unix, feature = "web-monitoring"))]
+impl Drop for CharChild {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            // Emergency cleanup only; never the asserted route.
+            let _ = child.kill();
+            let _ = child.wait();
+            let start = Instant::now();
+            while !self.eof_marker.exists() && start.elapsed() < CHAR_DEADLINE {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+}
+
+/// Emergency guard for the fixture's own managed workload.
+///
+/// If an assertion fails before cflx has cleaned the workload up, this kills
+/// exactly the process group the fixture's apply script recorded, plus its
+/// recorded child. It never touches any other process and is never the
+/// asserted cleanup route.
+#[cfg(all(unix, feature = "web-monitoring"))]
+struct ManagedWorkloadGuard {
+    pgid: libc::pid_t,
+    pids: Vec<libc::pid_t>,
+}
+
+#[cfg(all(unix, feature = "web-monitoring"))]
+impl Drop for ManagedWorkloadGuard {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            unsafe {
+                libc::kill(-self.pgid, libc::SIGKILL);
+                for pid in &self.pids {
+                    libc::kill(*pid, libc::SIGKILL);
+                }
+            }
+        }
+    }
+}
+
+/// True while `pid` names a live (non-zombie) process.
+#[cfg(all(unix, feature = "web-monitoring"))]
+fn process_alive(pid: libc::pid_t) -> bool {
+    if unsafe { libc::kill(pid, 0) } != 0 {
+        return false;
+    }
+    // A zombie still answers kill(0) until its (new) parent reaps it; it no
+    // longer runs anything, so it does not count as a surviving process.
+    #[cfg(target_os = "linux")]
+    if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) {
+        if let Some(state) = stat
+            .rsplit(')')
+            .next()
+            .and_then(|rest| rest.split_whitespace().next())
+        {
+            return state != "Z" && state != "X";
+        }
+    }
+    true
+}
+
+/// True while any process remains in process group `pgid`.
+#[cfg(all(unix, feature = "web-monitoring"))]
+fn process_group_alive(pgid: libc::pid_t) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        // Scan /proc for a live, non-zombie member of the group.
+        let Ok(entries) = fs::read_dir("/proc") else {
+            return unsafe { libc::kill(-pgid, 0) } == 0;
+        };
+        for entry in entries.flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse::<libc::pid_t>().ok())
+            else {
+                continue;
+            };
+            let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                continue;
+            };
+            let Some(rest) = stat.rsplit(')').next() else {
+                continue;
+            };
+            let fields: Vec<&str> = rest.split_whitespace().collect();
+            // fields[0] = state, fields[2] = pgrp
+            if fields.len() > 2
+                && fields[2].parse::<libc::pid_t>().ok() == Some(pgid)
+                && fields[0] != "Z"
+                && fields[0] != "X"
+            {
+                return true;
+            }
+        }
+        false
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        unsafe { libc::kill(-pgid, 0) == 0 }
+    }
+}
+
+/// Wait (bounded) until `alive` turns false.
+#[cfg(all(unix, feature = "web-monitoring"))]
+fn wait_until_gone(what: &str, alive: impl Fn() -> bool) {
+    let start = Instant::now();
+    while alive() {
+        assert!(
+            start.elapsed() < CHAR_DEADLINE,
+            "{what} survived the run's cleanup"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Assert a lifecycle sequence: versioned, `run` mode, the child's PID, and
+/// gap-free sequence numbers starting at 1, with the given kinds/states.
+#[cfg(all(unix, feature = "web-monitoring"))]
+fn assert_lifecycle(events: &[serde_json::Value], pid: u32, expected: &[(&str, Option<&str>)]) {
+    let observed: Vec<(String, Option<String>)> = events
+        .iter()
+        .map(|event| {
+            (
+                event["kind"].as_str().unwrap_or_default().to_string(),
+                event["state"].as_str().map(str::to_string),
+            )
+        })
+        .collect();
+    let wanted: Vec<(String, Option<String>)> = expected
+        .iter()
+        .map(|(kind, state)| (kind.to_string(), state.map(str::to_string)))
+        .collect();
+    assert_eq!(observed, wanted, "lifecycle sequence; events={events:?}");
+    for (index, event) in events.iter().enumerate() {
+        assert_eq!(event["protocol_version"], 1, "{event}");
+        assert_eq!(event["mode"], "run", "{event}");
+        assert_eq!(event["pid"], pid, "{event}");
+        assert_eq!(event["sequence"], index as u64 + 1, "{event}");
+    }
+}
+
+#[cfg(all(unix, feature = "web-monitoring"))]
+fn working_count(events: &[serde_json::Value]) -> usize {
+    events
+        .iter()
+        .filter(|event| event["state"] == "working")
+        .count()
+}
+
+/// Linux only: the signal dispositions the child has actually installed.
+///
+/// The signal-handler tasks are spawned before `working`, but each registers
+/// inside its own task, so no lifecycle event is a registration barrier. The
+/// caught-signal mask is. Other Unix targets have no equivalent here and are
+/// left unverified rather than assumed.
+#[cfg(all(target_os = "linux", feature = "web-monitoring"))]
+fn wait_for_caught_signals(pid: u32, signals: &[libc::c_int]) {
+    let start = Instant::now();
+    loop {
+        let status = fs::read_to_string(format!("/proc/{pid}/status")).expect("proc status");
+        let mask = status
+            .lines()
+            .find_map(|line| line.strip_prefix("SigCgt:"))
+            .map(|hex| u64::from_str_radix(hex.trim(), 16).expect("SigCgt hex"))
+            .expect("SigCgt line");
+        if signals
+            .iter()
+            .all(|signal| mask & (1u64 << (*signal as u64 - 1)) != 0)
+        {
+            return;
+        }
+        assert!(
+            start.elapsed() < CHAR_DEADLINE,
+            "signals {signals:?} were never caught by pid {pid} (SigCgt={mask:#x})"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[cfg(all(unix, feature = "web-monitoring", not(target_os = "linux")))]
+fn wait_for_caught_signals(_pid: u32, _signals: &[libc::c_int]) {
+    // Handler registration is not observable here; this boundary is documented
+    // as unverified outside Linux.
+}
+
+/// The loopback port of an `http://localhost:<port>` endpoint.
+#[cfg(all(unix, feature = "web-monitoring"))]
+fn http_endpoint_port(endpoint: &str) -> u16 {
+    endpoint
+        .strip_prefix("http://localhost:")
+        .and_then(|port| port.parse().ok())
+        .unwrap_or_else(|| panic!("not a loopback http endpoint: {endpoint}"))
+}
+
+/// After the child is reaped: the adapter saw EOF, the advertised endpoints are
+/// closed, the socket entry is gone, and the repository lock is reacquirable.
+///
+/// Endpoints are taken from the run's own stdout advertisement; retained owner
+/// metadata is read only as identity, never as liveness.
+#[cfg(all(unix, feature = "web-monitoring"))]
+fn assert_owned_resources_released(fixture: &CharFixture, web: bool) {
+    fixture.wait_for_adapter_eof();
+
+    let socket = fixture.socket();
+    let stdout = fixture.stdout();
+    let unix_uri = format!("unix://{}", socket.display());
+    assert!(stdout.contains(&unix_uri), "stdout={stdout}");
+    let advertised_port = stdout
+        .split_whitespace()
+        .find(|token| token.starts_with("http://localhost:"))
+        .map(http_endpoint_port);
+    if let Some(metadata) = fixture.owner_metadata() {
+        let retained = metadata.available_endpoints();
+        assert_eq!(retained.first().copied(), Some(unix_uri.as_str()));
+        if let Some(port) = advertised_port {
+            assert_eq!(
+                retained.get(1).copied(),
+                Some(format!("http://localhost:{port}").as_str())
+            );
+        }
+    }
+    if web {
+        let port = advertised_port.unwrap_or_else(|| panic!("no TCP URL, stdout={stdout}"));
+        assert!(
+            std::net::TcpStream::connect(("127.0.0.1", port)).is_err(),
+            "the TCP listener must be closed after exit"
+        );
+    } else {
+        assert!(advertised_port.is_none(), "no TCP advertisement: {stdout}");
+    }
+
+    assert!(!socket.exists(), "the owned socket must be removed");
+    assert!(std::os::unix::net::UnixStream::connect(&socket).is_err());
+    let lock = repo_lock::acquire(&fixture.repo, InvocationMode::Run).expect("lock");
+    assert!(lock.is_some(), "the repository lock must be reacquirable");
+}
+
+/// Shared body of rows 1–2: a returned orchestrator `Err` exits 1 on its own.
+#[cfg(all(unix, feature = "web-monitoring"))]
+fn fatal_unknown_target(web: bool) {
+    let fixture = CharFixture::new(CharApply::Marker);
+    let mut child = fixture.spawn_run(&["--change", CHAR_ABSENT_TARGET], web, true);
+    let pid = child.pid();
+
+    // No signal is ever sent: the run must end by itself.
+    let status = child.reap();
+    let stderr = fixture.stderr();
+    assert_eq!(
+        status.code(),
+        Some(1),
+        "Err exit status: {status:?} stderr={stderr}"
+    );
+    assert!(
+        stderr.contains(&format!("unknown change IDs: {CHAR_ABSENT_TARGET}")),
+        "the unknown-target diagnostic is preserved: {stderr}"
+    );
+
+    assert_owned_resources_released(&fixture, web);
+    let events = fixture.events();
+    assert_lifecycle(
+        &events,
+        pid,
+        &[
+            ("process_started", None),
+            ("state_changed", Some("working")),
+            ("state_changed", Some("blocked")),
+            ("process_stopping", None),
+        ],
+    );
+    assert_eq!(working_count(&events), 1, "no retry: {events:?}");
+    assert!(
+        !fixture.rec.join("apply-ran").exists(),
+        "the pre-dispatch failure must spawn no agent"
+    );
+}
+
+/// Shared body of rows 3–4: normal success exits 0 without a signal.
+#[cfg(all(unix, feature = "web-monitoring"))]
+fn finite_success(web: bool) {
+    let fixture = CharFixture::new(CharApply::Marker);
+    let mut child = fixture.spawn_run(&["--all"], web, true);
+    let pid = child.pid();
+
+    let status = child.reap();
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "success exits 0 without a signal: stderr={}",
+        fixture.stderr()
+    );
+
+    assert_owned_resources_released(&fixture, web);
+    let events = fixture.events();
+    assert_lifecycle(
+        &events,
+        pid,
+        &[
+            ("process_started", None),
+            ("state_changed", Some("working")),
+            ("process_stopping", None),
+        ],
+    );
+    assert!(events.iter().all(|event| event["state"] != "blocked"));
+    assert!(!fixture.rec.join("apply-ran").exists(), "nothing to apply");
+}
+
+/// Shared body of rows 5–8: one signal during managed work cancels the run,
+/// which keeps the scheduler's existing `Ok` result and cleans up the managed
+/// leader and its child.
+#[cfg(all(unix, feature = "web-monitoring"))]
+fn signal_during_managed_work(web: bool, signal: libc::c_int) {
+    let fixture = CharFixture::new(CharApply::ManagedWorkload);
+    let mut child = fixture.spawn_run(&["--change", CHAR_MANAGED_TARGET], web, false);
+    let pid = child.pid();
+
+    // Readiness: the managed workload is running and the handlers are caught.
+    let (leader, workload_child) = fixture.wait_for_workload_started();
+    let pgid = unsafe { libc::getpgid(leader) };
+    assert!(
+        pgid > 0,
+        "the managed leader {leader} must be alive at start"
+    );
+    let _guard = ManagedWorkloadGuard {
+        pgid,
+        pids: vec![leader, workload_child],
+    };
+    assert_ne!(
+        pgid,
+        unsafe { libc::getpgid(pid as libc::pid_t) },
+        "the managed workload runs in its own process group"
+    );
+    assert!(process_alive(workload_child), "the workload child is live");
+    wait_for_caught_signals(pid, &[libc::SIGTERM, libc::SIGINT]);
+    assert!(child.is_running(), "cflx must be live during managed work");
+    let events = fixture.events();
+    assert!(
+        events.iter().all(|event| event["state"] != "blocked"),
+        "nothing failed before the signal: {events:?}"
+    );
+
+    // Exactly one signal, then a direct-child reap.
+    child.signal(signal);
+    let status = child.reap();
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "signal cancellation keeps the scheduler's Ok result: {status:?} stderr={}",
+        fixture.stderr()
+    );
+
+    // Reaping proof from externally recorded PIDs, not adapter EOF.
+    wait_until_gone("the managed leader", || process_alive(leader));
+    wait_until_gone("the managed child", || process_alive(workload_child));
+    wait_until_gone("the managed process group", || process_group_alive(pgid));
+
+    assert_owned_resources_released(&fixture, web);
+    let events = fixture.events();
+    assert_eq!(
+        events.first().map(|event| event["kind"].clone()),
+        Some(serde_json::json!("process_started")),
+        "{events:?}"
+    );
+    assert_eq!(
+        events.last().map(|event| event["kind"].clone()),
+        Some(serde_json::json!("process_stopping")),
+        "{events:?}"
+    );
+    for (index, event) in events.iter().enumerate() {
+        assert_eq!(event["mode"], "run", "{event}");
+        assert_eq!(event["pid"], pid, "{event}");
+        assert_eq!(event["sequence"], index as u64 + 1, "{event}");
+    }
+    assert!(
+        events.iter().all(|event| event["state"] != "blocked"),
+        "cancellation publishes no blocked: {events:?}"
+    );
+    assert_eq!(working_count(&events), 1, "no restart: {events:?}");
+    assert_eq!(
+        fixture.record_lines("started").len(),
+        1,
+        "the workload must not be started a second time"
+    );
+}
+
+/// Row 1: unknown target returns `Err` and exits 1, without `--web`.
+#[test]
+#[cfg(all(unix, feature = "web-monitoring"))]
+#[cfg_attr(not(feature = "heavy-tests"), ignore)]
+fn run_fatal_exit_unknown_target_non_web() {
+    fatal_unknown_target(false);
+}
+
+/// Row 2: unknown target returns `Err` and exits 1, with `--web`.
+#[test]
+#[cfg(all(unix, feature = "web-monitoring"))]
+#[cfg_attr(not(feature = "heavy-tests"), ignore)]
+fn run_fatal_exit_unknown_target_web() {
+    fatal_unknown_target(true);
+}
+
+/// Row 3: normal success exits without a signal, without `--web`.
+#[test]
+#[cfg(all(unix, feature = "web-monitoring"))]
+#[cfg_attr(not(feature = "heavy-tests"), ignore)]
+fn run_fatal_exit_success_non_web() {
+    finite_success(false);
+}
+
+/// Row 4: normal success exits without a signal, with `--web`.
+#[test]
+#[cfg(all(unix, feature = "web-monitoring"))]
+#[cfg_attr(not(feature = "heavy-tests"), ignore)]
+fn run_fatal_exit_success_web() {
+    finite_success(true);
+}
+
+/// Row 5: SIGTERM during managed work, without `--web`.
+#[test]
+#[cfg(all(unix, feature = "web-monitoring"))]
+#[cfg_attr(not(feature = "heavy-tests"), ignore)]
+fn run_fatal_exit_signal_sigterm_non_web() {
+    signal_during_managed_work(false, libc::SIGTERM);
+}
+
+/// Row 6: SIGTERM during managed work, with `--web`.
+#[test]
+#[cfg(all(unix, feature = "web-monitoring"))]
+#[cfg_attr(not(feature = "heavy-tests"), ignore)]
+fn run_fatal_exit_signal_sigterm_web() {
+    signal_during_managed_work(true, libc::SIGTERM);
+}
+
+/// Row 7: SIGINT during managed work, without `--web`.
+#[test]
+#[cfg(all(unix, feature = "web-monitoring"))]
+#[cfg_attr(not(feature = "heavy-tests"), ignore)]
+fn run_fatal_exit_signal_sigint_non_web() {
+    signal_during_managed_work(false, libc::SIGINT);
+}
+
+/// Row 8: SIGINT during managed work, with `--web`.
+#[test]
+#[cfg(all(unix, feature = "web-monitoring"))]
+#[cfg_attr(not(feature = "heavy-tests"), ignore)]
+fn run_fatal_exit_signal_sigint_web() {
+    signal_during_managed_work(true, libc::SIGINT);
+}
+
+// --- run_terminal_report: scheduler terminal report through `cflx run` ------
+//
+// Six process rows drive the compiled binary through each scheduler report
+// class with finite non-AI shell workloads. Every row proves its class from
+// the run's own output and repository state, asserts the release of owned
+// resources with the helpers of the `run_fatal_exit` rows, and pins the exit
+// status, the success log, the terminal line, and the complete `on_finish`
+// recording. The outcome values were first committed as the base column of
+// the change's design (what the unedited production source did); rows 3-6 now
+// assert its after column.
+
+/// The change the `succeed` workload completes.
+#[cfg(all(unix, feature = "web-monitoring"))]
+const CHAR_SUCCEED_TARGET: &str = "char-succeed-work";
+
+/// The change the `fail` workload fails.
+#[cfg(all(unix, feature = "web-monitoring"))]
+const CHAR_FAIL_TARGET: &str = "char-fail-first";
+
+/// A change that declares `CHAR_FAIL_TARGET` as its dependency.
+#[cfg(all(unix, feature = "web-monitoring"))]
+const CHAR_DEPENDENT_TARGET: &str = "char-fail-second";
+
+/// The success log `main.rs` writes for a run it treats as successful.
+#[cfg(all(unix, feature = "web-monitoring"))]
+const CHAR_SUCCESS_LOG: &str = "Orchestrator completed successfully";
+
+/// The prefix of the terminal line for a run that did not complete.
+#[cfg(all(unix, feature = "web-monitoring"))]
+const CHAR_TERMINAL_LINE: &str = "Run finished without completing";
+
+#[cfg(all(unix, feature = "web-monitoring"))]
+const CHAR_WARN_ERRORS: &str = "Processing completed with errors;";
+
+#[cfg(all(unix, feature = "web-monitoring"))]
+const CHAR_WARN_BLOCKED: &str = "Processing stopped with blocked work remaining;";
+
+/// Configuration entries a workload or an option adds to the base fixture.
+#[cfg(all(unix, feature = "web-monitoring"))]
+fn char_config_overrides(
+    apply: &CharApply,
+    options: &CharOptions,
+    root: &Path,
+    rec: &Path,
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut overrides = serde_json::Map::new();
+    match apply {
+        CharApply::Marker | CharApply::ManagedWorkload => {}
+        CharApply::Succeed | CharApply::Fail => {
+            let target = options
+                .changes
+                .first()
+                .map(|(id, _)| *id)
+                .expect("the workload needs a committed change");
+            let acceptance = root.join("acceptance.sh");
+            write_executable(
+                &acceptance,
+                "#!/bin/sh\necho '{\"acceptance\":\"pass\",\"findings\":[]}'\n",
+            );
+            let archive = root.join("archive.sh");
+            write_executable(
+                &archive,
+                "#!/bin/sh\nset -e\nmkdir -p openspec/changes/archive\ngit mv \"openspec/changes/$1\" \"openspec/changes/archive/$(date -u +%F)-$1\"\n",
+            );
+            let resolve = root.join("resolve.sh");
+            if matches!(apply, CharApply::Succeed) {
+                write_executable(
+                    &resolve,
+                    "#!/bin/sh\nif git rev-parse -q --verify \"refs/heads/$1\" >/dev/null && ! git merge-base --is-ancestor \"$1\" HEAD; then\n  git merge --no-ff --no-commit \"$1\" || { git merge --abort; exit 96; }\n  git commit -q -m \"Merge change: $1\"\nfi\n",
+                );
+                overrides.insert("max_iterations".into(), 50.into());
+            } else {
+                write_executable(
+                    &resolve,
+                    &format!(
+                        "#!/bin/sh\necho ran >> '{}'\nexit 1\n",
+                        rec.join("resolve-ran").display()
+                    ),
+                );
+                overrides.insert(
+                    "stall_detection".into(),
+                    serde_json::json!({ "enabled": true, "threshold": 1 }),
+                );
+                overrides.insert("max_iterations".into(), 50.into());
+            }
+            let apply_script = root.join("apply.sh");
+            overrides.insert(
+                "apply_command".into(),
+                format!("'{}' {{change_id}}", apply_script.display()).into(),
+            );
+            overrides.insert(
+                "acceptance_command".into(),
+                format!("'{}' {{change_id}}", acceptance.display()).into(),
+            );
+            overrides.insert(
+                "archive_command".into(),
+                format!("'{}' {{change_id}}", archive.display()).into(),
+            );
+            overrides.insert(
+                "resolve_command".into(),
+                format!("'{}' {target}", resolve.display()).into(),
+            );
+        }
+    }
+    if let Some(hook) = options.on_finish {
+        let log = rec.join("on-finish.log");
+        let (tail, continue_on_failure) = match hook {
+            CharFinishHook::Record => ("", true),
+            CharFinishHook::RecordThenFailStrict => ("; exit 1", false),
+        };
+        overrides.insert(
+            "hooks".into(),
+            serde_json::json!({
+                "on_finish": {
+                    "command": format!(
+                        "sh -c 'echo \"$OPENSPEC_STATUS $OPENSPEC_APPLY_COUNT\" >> {}{tail}'",
+                        log.display()
+                    ),
+                    "continue_on_failure": continue_on_failure,
+                }
+            }),
+        );
+    }
+    overrides
+}
+
+/// Copies a row's external recording to a persistent evidence directory.
+///
+/// Active only when `CFLX_CHAR_EVIDENCE_DIR` names a directory in the test
+/// process's own environment (it is never passed to `cflx`). The copy happens
+/// on drop, so a failing row leaves its stdout, stderr, hook log, lifecycle
+/// recording, and exit status behind as well.
+#[cfg(all(unix, feature = "web-monitoring"))]
+struct CharEvidence {
+    row: &'static str,
+    rec: std::path::PathBuf,
+    repo: std::path::PathBuf,
+}
+
+#[cfg(all(unix, feature = "web-monitoring"))]
+impl CharEvidence {
+    fn new(row: &'static str, fixture: &CharFixture) -> Self {
+        Self {
+            row,
+            rec: fixture.rec.clone(),
+            repo: fixture.repo.clone(),
+        }
+    }
+
+    fn note_exit(&self, status: &std::process::ExitStatus) {
+        let _ = fs::write(self.rec.join("exit-status"), format!("{status:?}\n"));
+    }
+}
+
+#[cfg(all(unix, feature = "web-monitoring"))]
+impl Drop for CharEvidence {
+    fn drop(&mut self) {
+        let Some(base) = std::env::var_os("CFLX_CHAR_EVIDENCE_DIR") else {
+            return;
+        };
+        let target = Path::new(&base).join(self.row);
+        if fs::create_dir_all(&target).is_err() {
+            return;
+        }
+        if let Ok(entries) = fs::read_dir(&self.rec) {
+            for entry in entries.flatten() {
+                if entry.path().is_file() {
+                    let _ = fs::copy(entry.path(), target.join(entry.file_name()));
+                }
+            }
+        }
+        let verdict = if std::thread::panicking() {
+            "failed"
+        } else {
+            "passed"
+        };
+        let _ = fs::write(target.join("row-result"), format!("{verdict}\n"));
+        if let Ok(output) = Command::new("git")
+            .args(["log", "--all", "--oneline", "--graph", "-n", "20"])
+            .current_dir(&self.repo)
+            .output()
+        {
+            let _ = fs::write(target.join("git-log"), output.stdout);
+        }
+    }
+}
+
+/// Stdout and stderr of the run, joined: "absent" means absent from both.
+#[cfg(all(unix, feature = "web-monitoring"))]
+fn char_output(fixture: &CharFixture) -> String {
+    format!("{}\n{}", fixture.stdout(), fixture.stderr())
+}
+
+/// Release assertions shared by every row, in both phases: owned endpoints
+/// released and the lock reacquirable, adapter EOF, and `process_stopping` as
+/// the last lifecycle event of this process.
+#[cfg(all(unix, feature = "web-monitoring"))]
+fn assert_terminal_report_release(fixture: &CharFixture, pid: u32) {
+    assert_owned_resources_released(fixture, false);
+    assert!(
+        fixture.rec.join("adapter-eof").exists(),
+        "the lifecycle adapter reached EOF"
+    );
+    let events = fixture.events();
+    assert_eq!(
+        events.first().map(|event| event["kind"].clone()),
+        Some(serde_json::json!("process_started")),
+        "{events:?}"
+    );
+    assert_eq!(
+        events.last().map(|event| event["kind"].clone()),
+        Some(serde_json::json!("process_stopping")),
+        "{events:?}"
+    );
+    for (index, event) in events.iter().enumerate() {
+        assert_eq!(event["mode"], "run", "{event}");
+        assert_eq!(event["pid"], pid, "{event}");
+        assert_eq!(event["sequence"], index as u64 + 1, "{event}");
+    }
+}
+
+/// Outcome assertions of one row: exit status, success log, terminal line,
+/// and the complete content of the `on_finish` recording.
+#[cfg(all(unix, feature = "web-monitoring"))]
+fn assert_terminal_report_outcome(
+    fixture: &CharFixture,
+    status: std::process::ExitStatus,
+    exit: i32,
+    success_log: bool,
+    terminal_line: Option<&str>,
+    hook: &[&str],
+) {
+    let output = char_output(fixture);
+    assert_eq!(status.code(), Some(exit), "exit status; output={output}");
+    assert_eq!(
+        output.contains(CHAR_SUCCESS_LOG),
+        success_log,
+        "success log presence; output={output}"
+    );
+    match terminal_line {
+        Some(line) => assert!(output.contains(line), "terminal line; output={output}"),
+        None => assert!(
+            !output.contains(CHAR_TERMINAL_LINE),
+            "no terminal line; output={output}"
+        ),
+    }
+    assert_eq!(
+        fixture.record_lines("on-finish.log"),
+        hook,
+        "complete on_finish recording; output={output}"
+    );
+}
+
+/// The line of the run's output that carries `marker`, which must name `id`.
+#[cfg(all(unix, feature = "web-monitoring"))]
+fn assert_warning_names(fixture: &CharFixture, marker: &str, id: &str) {
+    let output = char_output(fixture);
+    assert!(
+        output
+            .lines()
+            .any(|line| line.contains(marker) && line.contains(id)),
+        "expected `{marker}` naming `{id}`; output={output}"
+    );
+}
+
+/// The `fail` workload with one committed change, or two when `dependent`.
+#[cfg(all(unix, feature = "web-monitoring"))]
+fn char_fail_fixture(dependent: bool, on_finish: CharFinishHook) -> CharFixture {
+    let mut changes = vec![(CHAR_FAIL_TARGET, Vec::new())];
+    if dependent {
+        changes.push((CHAR_DEPENDENT_TARGET, vec![CHAR_FAIL_TARGET]));
+    }
+    CharFixture::with_options(
+        CharApply::Fail,
+        CharOptions {
+            changes,
+            on_finish: Some(on_finish),
+        },
+    )
+}
+
+/// Row 1: the no-target control. The run never reaches the scheduler or the
+/// hook, logs success, and exits 0.
+#[test]
+#[cfg(all(unix, feature = "web-monitoring"))]
+#[cfg_attr(not(feature = "heavy-tests"), ignore)]
+fn run_terminal_report_no_target_exit_zero() {
+    let fixture = CharFixture::with_options(
+        CharApply::Marker,
+        CharOptions {
+            changes: Vec::new(),
+            on_finish: Some(CharFinishHook::Record),
+        },
+    );
+    let evidence = CharEvidence::new("run_terminal_report_no_target_exit_zero", &fixture);
+    let mut child = fixture.spawn_run(&["--all"], false, false);
+    let pid = child.pid();
+    let status = child.reap();
+    evidence.note_exit(&status);
+
+    // Class proof: nothing was dispatched and the hook never ran.
+    assert!(!fixture.rec.join("apply-ran").exists(), "nothing to apply");
+    assert!(
+        !fixture.rec.join("on-finish.log").exists(),
+        "the hook must not run without a target"
+    );
+
+    assert_terminal_report_release(&fixture, pid);
+    assert_terminal_report_outcome(&fixture, status, 0, true, None, &[]);
+}
+
+/// Row 2: the real scheduler returns `Completed` for one change that applies,
+/// passes acceptance, archives, and merges.
+#[test]
+#[cfg(all(unix, feature = "web-monitoring"))]
+#[cfg_attr(not(feature = "heavy-tests"), ignore)]
+fn run_terminal_report_completed_exit_zero() {
+    let fixture = CharFixture::with_options(
+        CharApply::Succeed,
+        CharOptions {
+            changes: vec![(CHAR_SUCCEED_TARGET, Vec::new())],
+            on_finish: Some(CharFinishHook::Record),
+        },
+    );
+    let evidence = CharEvidence::new("run_terminal_report_completed_exit_zero", &fixture);
+    let mut child = fixture.spawn_run(&["--all"], false, false);
+    let pid = child.pid();
+    let status = child.reap();
+    evidence.note_exit(&status);
+    let output = char_output(&fixture);
+
+    // Class proof: archived, merged into the base branch, and no warning.
+    let changes = fixture.repo.join("openspec/changes");
+    assert!(
+        !changes.join(CHAR_SUCCEED_TARGET).exists(),
+        "the active change directory must be gone; output={output}"
+    );
+    let archived: Vec<String> = fs::read_dir(changes.join("archive"))
+        .unwrap_or_else(|error| panic!("no archive directory: {error}; output={output}"))
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(archived.len(), 1, "one archived change: {archived:?}");
+    assert!(
+        archived[0].ends_with(&format!("-{CHAR_SUCCEED_TARGET}")),
+        "archived under a dated name: {archived:?}"
+    );
+    let head = Command::new("git")
+        .args(["log", "-1", "--format=%s"])
+        .current_dir(&fixture.repo)
+        .output()
+        .expect("git log");
+    assert_eq!(
+        String::from_utf8_lossy(&head.stdout).trim(),
+        format!("Merge change: {CHAR_SUCCEED_TARGET}"),
+        "HEAD of the base branch is the merge; output={output}"
+    );
+    assert!(!output.contains(CHAR_WARN_ERRORS), "output={output}");
+    assert!(!output.contains(CHAR_WARN_BLOCKED), "output={output}");
+
+    assert_terminal_report_release(&fixture, pid);
+    assert_terminal_report_outcome(&fixture, status, 0, true, None, &["completed 0"]);
+}
+
+/// Row 3: one failed change and nothing queued: `CompletedWithErrors`.
+#[test]
+#[cfg(all(unix, feature = "web-monitoring"))]
+#[cfg_attr(not(feature = "heavy-tests"), ignore)]
+fn run_terminal_report_completed_with_errors_exit_one() {
+    let fixture = char_fail_fixture(false, CharFinishHook::Record);
+    let evidence = CharEvidence::new(
+        "run_terminal_report_completed_with_errors_exit_one",
+        &fixture,
+    );
+    let mut child = fixture.spawn_run(&["--all", "--max-iterations", "50"], false, false);
+    let pid = child.pid();
+    let status = child.reap();
+    evidence.note_exit(&status);
+
+    // Class proof: the scheduler's own completed-with-errors warning.
+    assert!(fixture.rec.join("apply-ran").exists(), "apply ran");
+    assert_warning_names(&fixture, CHAR_WARN_ERRORS, CHAR_FAIL_TARGET);
+
+    assert_terminal_report_release(&fixture, pid);
+    assert_terminal_report_outcome(
+        &fixture,
+        status,
+        1,
+        false,
+        Some("Run finished without completing: status=completed_with_errors"),
+        &["completed_with_errors 0"],
+    );
+    let output = char_output(&fixture);
+    assert!(
+        output.contains("Orchestrator finished: status=completed_with_errors"),
+        "output={output}"
+    );
+    let stderr = fixture.stderr();
+    assert!(
+        !stderr.lines().any(|line| line.starts_with("Error:")),
+        "an incomplete or stopped run is not an error; stderr={stderr}"
+    );
+}
+
+/// Row 4: a failed change with a dependent still queued: `BlockedOrStalled`.
+#[test]
+#[cfg(all(unix, feature = "web-monitoring"))]
+#[cfg_attr(not(feature = "heavy-tests"), ignore)]
+fn run_terminal_report_blocked_exit_one() {
+    let fixture = char_fail_fixture(true, CharFinishHook::Record);
+    let evidence = CharEvidence::new("run_terminal_report_blocked_exit_one", &fixture);
+    let mut child = fixture.spawn_run(&["--all", "--max-iterations", "50"], false, false);
+    let pid = child.pid();
+    let status = child.reap();
+    evidence.note_exit(&status);
+
+    // Class proof: the scheduler's own blocked-work warning names the
+    // dependent change.
+    assert!(fixture.rec.join("apply-ran").exists(), "apply ran");
+    assert_warning_names(&fixture, CHAR_WARN_BLOCKED, CHAR_DEPENDENT_TARGET);
+
+    assert_terminal_report_release(&fixture, pid);
+    assert_terminal_report_outcome(
+        &fixture,
+        status,
+        1,
+        false,
+        Some("Run finished without completing: status=blocked"),
+        &["blocked 0"],
+    );
+    let stderr = fixture.stderr();
+    assert!(
+        !stderr.lines().any(|line| line.starts_with("Error:")),
+        "an incomplete or stopped run is not an error; stderr={stderr}"
+    );
+}
+
+/// Row 5: SIGTERM during managed work: `Stopped`.
+#[test]
+#[cfg(all(unix, feature = "web-monitoring"))]
+#[cfg_attr(not(feature = "heavy-tests"), ignore)]
+fn run_terminal_report_stopped_exit_zero() {
+    let fixture = CharFixture::with_options(
+        CharApply::ManagedWorkload,
+        CharOptions {
+            changes: Vec::new(),
+            on_finish: Some(CharFinishHook::Record),
+        },
+    );
+    let evidence = CharEvidence::new("run_terminal_report_stopped_exit_zero", &fixture);
+    let mut child = fixture.spawn_run(&["--change", CHAR_MANAGED_TARGET], false, false);
+    let pid = child.pid();
+
+    let (leader, workload_child) = fixture.wait_for_workload_started();
+    let pgid = unsafe { libc::getpgid(leader) };
+    assert!(
+        pgid > 0,
+        "the managed leader {leader} must be alive at start"
+    );
+    let _guard = ManagedWorkloadGuard {
+        pgid,
+        pids: vec![leader, workload_child],
+    };
+    wait_for_caught_signals(pid, &[libc::SIGTERM, libc::SIGINT]);
+    assert!(child.is_running(), "cflx must be live during managed work");
+
+    child.signal(libc::SIGTERM);
+    let status = child.reap();
+    evidence.note_exit(&status);
+
+    // Class proof: the managed processes are gone and nothing was blocked.
+    wait_until_gone("the managed leader", || process_alive(leader));
+    wait_until_gone("the managed child", || process_alive(workload_child));
+    wait_until_gone("the managed process group", || process_group_alive(pgid));
+    let events = fixture.events();
+    assert!(
+        events.iter().all(|event| event["state"] != "blocked"),
+        "cancellation publishes no blocked: {events:?}"
+    );
+
+    assert_terminal_report_release(&fixture, pid);
+    assert_terminal_report_outcome(
+        &fixture,
+        status,
+        0,
+        false,
+        Some("Run finished without completing: status=cancelled"),
+        &["cancelled 0"],
+    );
+    let stderr = fixture.stderr();
+    assert!(
+        !stderr.lines().any(|line| line.starts_with("Error:")),
+        "an incomplete or stopped run is not an error; stderr={stderr}"
+    );
+}
+
+/// Row 6: as row 3, with a strict `on_finish` hook that fails after recording.
+#[test]
+#[cfg(all(unix, feature = "web-monitoring"))]
+#[cfg_attr(not(feature = "heavy-tests"), ignore)]
+fn run_terminal_report_strict_hook_failure_exit_one() {
+    let fixture = char_fail_fixture(false, CharFinishHook::RecordThenFailStrict);
+    let evidence = CharEvidence::new("run_terminal_report_strict_hook_failure_exit_one", &fixture);
+    let mut child = fixture.spawn_run(&["--all", "--max-iterations", "50"], false, false);
+    let pid = child.pid();
+    let status = child.reap();
+    evidence.note_exit(&status);
+
+    // Class proof: the scheduler's own completed-with-errors warning.
+    assert!(fixture.rec.join("apply-ran").exists(), "apply ran");
+    assert_warning_names(&fixture, CHAR_WARN_ERRORS, CHAR_FAIL_TARGET);
+
+    assert_terminal_report_release(&fixture, pid);
+    let terminal_line = "Run finished without completing: status=completed_with_errors";
+    assert_terminal_report_outcome(
+        &fixture,
+        status,
+        1,
+        false,
+        Some(terminal_line),
+        &["completed_with_errors 0"],
+    );
+    let stderr = fixture.stderr();
+    let terminal_at = stderr
+        .lines()
+        .position(|line| line.contains(terminal_line))
+        .unwrap_or_else(|| panic!("terminal line on stderr; stderr={stderr}"));
+    let error_at = stderr
+        .lines()
+        .position(|line| line.starts_with("Error:"))
+        .unwrap_or_else(|| panic!("a strict hook failure prints an Error: line; stderr={stderr}"));
+    assert!(
+        terminal_at < error_at,
+        "the terminal line precedes the Error: line; stderr={stderr}"
+    );
 }

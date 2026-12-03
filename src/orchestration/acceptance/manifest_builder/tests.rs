@@ -30,6 +30,8 @@ struct FakeFacts {
     tool: Option<ToolIdentity>,
     artifact_digest: Option<String>,
     resolve_calls: Arc<Mutex<Vec<String>>>,
+    /// Every program `resolve_tool` was asked for.
+    tool_programs: Arc<Mutex<Vec<String>>>,
 }
 
 impl FakeFacts {
@@ -46,6 +48,7 @@ impl FakeFacts {
             }),
             artifact_digest: None,
             resolve_calls: Arc::new(Mutex::new(Vec::new())),
+            tool_programs: Arc::new(Mutex::new(Vec::new())),
         }
     }
 }
@@ -82,11 +85,8 @@ impl RepositoryFacts for FakeFacts {
     async fn porcelain_status(&self, _workspace: &Path) -> Result<String, String> {
         Ok(String::new())
     }
-    async fn resolve_tool(
-        &self,
-        _workspace: &Path,
-        _program: &str,
-    ) -> Result<ToolIdentity, String> {
+    async fn resolve_tool(&self, _workspace: &Path, program: &str) -> Result<ToolIdentity, String> {
+        self.tool_programs.lock().unwrap().push(program.to_string());
         self.tool
             .clone()
             .ok_or_else(|| "executable is not on PATH".to_string())
@@ -344,16 +344,90 @@ async fn acceptance_execution_boundary_unresolvable_tool_is_recorded_not_guessed
     assert_eq!(manifest.gates[0].tool, ToolIdentity::default());
 }
 
-/// A change with no proposal at all produces an empty allowlist rather than an
-/// error: nothing declared means nothing blocking.
+/// A change with no proposal at all is source-unavailable: no manifest is
+/// derived, which is distinct from an empty allowlist.
 #[tokio::test]
-async fn acceptance_execution_boundary_missing_proposal_yields_an_empty_allowlist() {
+async fn verification_declaration_integrity_missing_proposal_refuses_a_manifest() {
     let workspace = tempfile::tempdir().unwrap();
     let facts = FakeFacts::new();
 
-    let manifest = build(&facts, &workspace, "alpha").await;
+    let error = build_manifest_for_workspace(
+        &facts,
+        workspace.path(),
+        &external_store(&workspace),
+        "alpha",
+        "cflx-accept",
+        Some("main"),
+        300,
+    )
+    .await
+    .expect_err("a missing proposal must not produce a manifest");
+
+    assert_eq!(
+        error,
+        ManifestBuildError::ProposalUnreadable {
+            path: "openspec/changes/alpha/proposal.md".to_string(),
+            kind: std::io::ErrorKind::NotFound,
+        }
+    );
+    assert!(error
+        .detail()
+        .contains("openspec/changes/alpha/proposal.md"));
+    assert!(error.detail().contains("NotFound"));
+    assert!(facts.tool_programs.lock().unwrap().is_empty());
+}
+
+/// Structural metadata defects in the candidate proposal are recorded on the
+/// manifest, bound to the candidate commit, with no gate and no tool lookup.
+#[tokio::test]
+async fn verification_declaration_integrity_defective_source_freezes_metadata_defects() {
+    for (proposal, field) in [
+        (
+            "---\nverifications:\n  - id: gate\n    rerun: [cargo, test]\n    completion_role: change-blocking\n---\n# Change\n",
+            "rerun",
+        ),
+        (
+            "---\nverifications:\n  - id: gate\n# Change without a closing delimiter\n",
+            "frontmatter",
+        ),
+    ] {
+        let workspace = workspace_with_change("alpha");
+        std::fs::write(
+            workspace.path().join("openspec/changes/alpha/proposal.md"),
+            proposal,
+        )
+        .unwrap();
+        let facts = FakeFacts::new();
+
+        let manifest = build(&facts, &workspace, "alpha").await;
+
+        assert!(!manifest.has_gates());
+        assert!(manifest.is_declaration_invalid());
+        assert_eq!(manifest.candidate_commit_oid, COMMIT);
+        assert_eq!(manifest.declaration_defects.len(), 1);
+        assert_eq!(
+            manifest.declaration_defects[0].code,
+            "declaration_metadata_invalid"
+        );
+        assert_eq!(manifest.declaration_defects[0].field, field);
+        assert!(facts.tool_programs.lock().unwrap().is_empty());
+    }
+}
+
+/// A readable proposal with no declarations is a legitimately empty allowlist.
+#[tokio::test]
+async fn verification_declaration_integrity_legitimately_empty_source_is_valid() {
+    let workspace = workspace_with_change("alpha");
+    std::fs::write(
+        workspace.path().join("openspec/changes/alpha/proposal.md"),
+        "# Legacy proposal\n",
+    )
+    .unwrap();
+
+    let manifest = build(&FakeFacts::new(), &workspace, "alpha").await;
 
     assert!(!manifest.has_gates());
+    assert!(!manifest.is_declaration_invalid());
 }
 
 /// An unobservable repository is a runtime defect, never a verdict.
@@ -427,4 +501,285 @@ fn acceptance_execution_boundary_workspace_resolution_stays_inside_the_base() {
 
     assert_eq!(resolve("alpha"), Some(base.path().join("alpha")));
     assert_eq!(resolve("missing"), None);
+}
+
+// ── Candidate proposal refresh: invalidation by content identity ───────────
+
+/// After a candidate proposal refresh, nothing new has to happen for stale
+/// Acceptance state to stop applying: the manifest's change inputs read the
+/// candidate `proposal.md`, evidence binds the candidate commit, and a live hold
+/// is keyed by the fingerprint those produce. Real Git, real refresh commit.
+#[tokio::test]
+#[cfg_attr(not(feature = "heavy-tests"), ignore)]
+async fn candidate_proposal_refresh_invalidates_stale_acceptance_state_by_content_identity() {
+    use crate::orchestration::acceptance::evidence_location::scoped_acceptance_root_for_test;
+    use crate::orchestration::acceptance::execution_manifest::{
+        AcceptanceAdmission, AcceptanceHoldCategory, LiveAcceptanceHold, LiveAcceptanceHolds,
+        WorkspaceAcceptanceAdmission,
+    };
+    use crate::orchestration::acceptance::verification_evidence::{
+        eligible_request, evaluate_reuse, CurrentBindings, GitRepositoryFacts, ReuseDecision,
+        ReusePolicy, ReviewBinding, VerificationEvidence, EVIDENCE_AUTHORITY, EVIDENCE_SCHEMA,
+    };
+    use crate::orchestration::operator_command::AcceptanceAdmissionPort;
+    use crate::orchestration::proposal_refresh::tests::{Fixture, CHANGE, CORRECTED_PROPOSAL};
+    use crate::orchestration::proposal_refresh::{apply, RefreshOutcome};
+
+    let fx = Fixture::new();
+    let store_dir = tempfile::tempdir().unwrap();
+    let store = EvidenceStore::new(store_dir.path().join("store"));
+    let manifest = |label: &'static str| {
+        let worktree = fx.worktree.clone();
+        let store = &store;
+        async move {
+            build_manifest_for_workspace(
+                &GitRepositoryFacts,
+                &worktree,
+                store,
+                CHANGE,
+                "cflx-accept",
+                Some("develop"),
+                300,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{label} manifest: {error:?}"))
+        }
+    };
+
+    let before = manifest("pre-refresh").await;
+
+    // A live hold for the pre-refresh input refuses an unchanged retry.
+    let holds = Arc::new(LiveAcceptanceHolds::new());
+    holds.record(
+        CHANGE,
+        LiveAcceptanceHold {
+            category: AcceptanceHoldCategory::ReviewDeadlineExhausted,
+            fingerprint: before.fingerprint(),
+            review_base_ref: Some("develop".to_string()),
+        },
+    );
+    let resolve = {
+        let worktree = fx.worktree.clone();
+        move |_: &str| Some(worktree.clone())
+    };
+    let admission =
+        WorkspaceAcceptanceAdmission::with_holds(resolve, "cflx-accept", None, holds.clone());
+    let acceptance_root = store_dir.path().join("acceptance-root");
+    assert!(
+        matches!(
+            scoped_acceptance_root_for_test(acceptance_root.clone(), admission.classify(CHANGE))
+                .await,
+            AcceptanceAdmission::Refuse { .. }
+        ),
+        "the unchanged pre-refresh input must be refused"
+    );
+
+    // A gate evidence record bound to the pre-refresh candidate.
+    let declaration = crate::openspec::VerificationDeclaration {
+        id: Some("refresh-gate".to_string()),
+        requirement: Some("gate".to_string()),
+        phase: Some("pre-integration".to_string()),
+        owner: Some("conflux-acceptance".to_string()),
+        trigger: Some("pull-request-validation".to_string()),
+        automation: Some("src/impl.rs".to_string()),
+        evidence: Some("cargo test --lib".to_string()),
+        rerun: Some("cargo test --lib".to_string()),
+        prerequisites: Some(Vec::new()),
+        execution_class: Some("repository-local".to_string()),
+        completion_role: Some("change-blocking".to_string()),
+    };
+    let request = eligible_request(&declaration).expect("the declaration is eligible");
+    let tool = crate::orchestration::acceptance::verification_evidence::ToolIdentity {
+        path: "/usr/bin/cargo".to_string(),
+        executable_digest: "d".repeat(64),
+        version: Some("cargo 1.80.0".to_string()),
+    };
+    let started_at = chrono::Utc::now() - chrono::Duration::seconds(600);
+    let record = VerificationEvidence {
+        schema: EVIDENCE_SCHEMA.to_string(),
+        authority: EVIDENCE_AUTHORITY.to_string(),
+        verification_id: "refresh-gate".to_string(),
+        commit_oid: before.candidate_commit_oid.clone(),
+        tree_oid: before.candidate_tree_oid.clone(),
+        review_base_commit: before.review_base_commit.clone(),
+        review_range: before.review_range.clone(),
+        argv: request.argv.clone(),
+        env_names: request.env.names(),
+        env_binding_digest: request.env.digest(),
+        cwd: request.cwd.clone(),
+        automation_path: request.automation_path.clone(),
+        automation_blob_oid: "b".repeat(40),
+        tool: tool.clone(),
+        started_at,
+        ended_at: started_at + chrono::Duration::seconds(300),
+        exit_code: 0,
+        artifact_path: EvidenceStore::artifact_relative_path("refresh-gate"),
+        artifact_digest: "a".repeat(64),
+        clean_before: true,
+        clean_after: true,
+    };
+    let bindings = |manifest: &AcceptanceExecutionManifest| CurrentBindings {
+        commit_oid: manifest.candidate_commit_oid.clone(),
+        tree_oid: manifest.candidate_tree_oid.clone(),
+        review: Some(ReviewBinding {
+            base_commit: record.review_base_commit.clone(),
+            range: record.review_range.clone(),
+        }),
+        automation_blob_oid: "b".repeat(40),
+        tool: tool.clone(),
+        clean: true,
+        artifact_digest: Some("a".repeat(64)),
+    };
+    assert!(
+        evaluate_reuse(
+            &request,
+            &record,
+            &bindings(&before),
+            ReusePolicy::default()
+        )
+        .is_reuse(),
+        "the record is reusable against the candidate it was bound to"
+    );
+
+    // The refresh commit.
+    let report = apply(&fx.root, &fx.worktree, &fx.request()).await;
+    assert_eq!(
+        report.outcome,
+        Some(RefreshOutcome::Refreshed),
+        "{report:?}"
+    );
+
+    let after = manifest("post-refresh").await;
+    assert_ne!(after.change_input_digest, before.change_input_digest);
+    assert_ne!(after.fingerprint(), before.fingerprint());
+    assert_ne!(after.candidate_commit_oid, before.candidate_commit_oid);
+
+    match evaluate_reuse(&request, &record, &bindings(&after), ReusePolicy::default()) {
+        ReuseDecision::Rerun { reason, .. } => {
+            assert_eq!(reason.code(), "binding_mismatch");
+            assert!(
+                reason.detail().starts_with("commit_oid changed"),
+                "{}",
+                reason.detail()
+            );
+        }
+        other => panic!("pre-refresh evidence must rerun, got {other:?}"),
+    }
+
+    // The same live registry no longer refuses: the hold names a fingerprint the
+    // candidate no longer produces.
+    assert_eq!(
+        scoped_acceptance_root_for_test(acceptance_root, admission.classify(CHANGE)).await,
+        AcceptanceAdmission::Admit
+    );
+
+    // What the next Apply/Acceptance prompt points at is the corrected file.
+    let prompt = crate::agent::prompt::build_apply_prompt_with_skill(
+        "cflx-apply",
+        Some(&fx.worktree),
+        CHANGE,
+        "",
+        "",
+        "",
+        "",
+    );
+    let proposal_line = prompt
+        .lines()
+        .find_map(|line| line.strip_prefix("proposal_path: "))
+        .expect("the prompt names the proposal path");
+    assert_eq!(
+        std::fs::read_to_string(fx.worktree.join(proposal_line)).unwrap(),
+        CORRECTED_PROPOSAL
+    );
+}
+
+// ============================================================================
+// Leading environment assignments (`rerun_leading_env`)
+// ============================================================================
+
+const ENV_SENTINEL: &str = "rerun-leading-env-sentinel-5b81d2";
+
+fn workspace_with_command(change_id: &str, command: &str) -> tempfile::TempDir {
+    let workspace = workspace_with_change(change_id);
+    let proposal = PROPOSAL.replace("cargo test focused --lib", command);
+    std::fs::write(
+        workspace
+            .path()
+            .join("openspec/changes")
+            .join(change_id)
+            .join("proposal.md"),
+        proposal,
+    )
+    .unwrap();
+    workspace
+}
+
+#[tokio::test]
+async fn rerun_leading_env_manifest_resolves_the_executable_and_persists_no_value() {
+    let command = format!("DJANGO_SETTINGS_MODULE={ENV_SENTINEL} cargo test focused --lib");
+    let workspace = workspace_with_command("alpha", &format!("'{command}'"));
+    let facts = FakeFacts::new();
+    let manifest = build(&facts, &workspace, "alpha").await;
+
+    assert_eq!(
+        facts.tool_programs.lock().unwrap().as_slice(),
+        ["cargo".to_string()],
+        "the tool is resolved from the executable, never from an assignment"
+    );
+    let gate = &manifest.gates[0];
+    assert_eq!(gate.argv, vec!["cargo", "test", "focused", "--lib"]);
+    assert_eq!(gate.env_names, vec!["DJANGO_SETTINGS_MODULE"]);
+    assert_eq!(
+        gate.env_binding_digest,
+        crate::orchestration::acceptance::verification_evidence::EnvBindings::from_assignments([(
+            "DJANGO_SETTINGS_MODULE",
+            ENV_SENTINEL
+        )])
+        .digest()
+    );
+    // The values stay in memory for the runtime that starts the child.
+    assert_eq!(
+        gate.request().env.pairs(),
+        [(
+            "DJANGO_SETTINGS_MODULE".to_string(),
+            ENV_SENTINEL.to_string()
+        )]
+    );
+
+    // Persisted and reviewer-facing projections carry names and digest only.
+    let stored = serde_json::to_string(&manifest).unwrap();
+    assert!(stored.contains("DJANGO_SETTINGS_MODULE"));
+    assert!(!stored.contains(ENV_SENTINEL), "{stored}");
+    let review = manifest.to_review_json();
+    assert!(!review.to_string().contains(ENV_SENTINEL), "{review}");
+    assert_eq!(
+        review["declared_blocking_verifications"][0]["command"],
+        "DJANGO_SETTINGS_MODULE=<redacted> cargo test focused --lib"
+    );
+    assert_eq!(
+        review["declared_blocking_verifications"][0]["env_names"],
+        serde_json::json!(["DJANGO_SETTINGS_MODULE"])
+    );
+    assert!(!format!("{manifest:?}").contains(ENV_SENTINEL));
+}
+
+#[tokio::test]
+async fn rerun_leading_env_invalid_assignment_freezes_a_declaration_defect() {
+    let workspace = workspace_with_command("alpha", &format!("'1BAD={ENV_SENTINEL} cargo test'"));
+    let facts = FakeFacts::new();
+    let manifest = build(&facts, &workspace, "alpha").await;
+
+    assert!(manifest.gates.is_empty());
+    assert_eq!(manifest.declaration_defects.len(), 1);
+    let defect = &manifest.declaration_defects[0];
+    assert_eq!(defect.code, "declaration_invalid_assignment");
+    assert_eq!(defect.field, "rerun");
+    assert_eq!(defect.verification_id, "focused-gate");
+    assert!(
+        facts.tool_programs.lock().unwrap().is_empty(),
+        "a defective declaration is never resolved against PATH"
+    );
+    assert!(!serde_json::to_string(&manifest)
+        .unwrap()
+        .contains(ENV_SENTINEL));
 }

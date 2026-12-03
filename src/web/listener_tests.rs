@@ -201,6 +201,50 @@ async fn both_transports_serve_the_same_instance_and_state() {
     handle.shutdown().await;
 }
 
+/// The Host allow-list is wired to the real TCP listener only: a DNS-rebound
+/// name is refused there, while the Unix socket serves the same request.
+#[tokio::test]
+async fn a_foreign_host_is_refused_on_tcp_and_served_on_unix() {
+    let tmp = tempfile::tempdir().unwrap();
+    let socket = tmp.path().join("cflx-api.sock");
+    let handle = start(
+        WebConfig::enabled(0, "127.0.0.1".to_string()),
+        Some(&socket),
+        true,
+    )
+    .await
+    .expect("dual startup");
+    let url = handle.tcp_url().expect("TCP URL").to_string();
+    let authority = url.trim_start_matches("http://").to_string();
+
+    let tcp = tokio::net::TcpStream::connect(&authority).await.unwrap();
+    let (status, body) = read_response(
+        tcp,
+        request_bytes("GET", "/api/v2/state", "evil.example", None),
+    )
+    .await;
+    assert_eq!(status, 403, "body={body}");
+    assert!(body.contains("\"forbidden\""), "body={body}");
+
+    let unix = tokio::net::UnixStream::connect(&socket).await.unwrap();
+    let (status, body) = read_response(
+        unix,
+        request_bytes("GET", "/api/v2/state", "evil.example", None),
+    )
+    .await;
+    assert_eq!(status, 200, "body={body}");
+
+    let tcp = tokio::net::TcpStream::connect(&authority).await.unwrap();
+    let (status, body) = read_response(
+        tcp,
+        request_bytes("GET", "/api/v2/state", "localhost", None),
+    )
+    .await;
+    assert_eq!(status, 200, "body={body}");
+
+    handle.shutdown().await;
+}
+
 /// One authentication policy covers every active listener: a token configured
 /// for the process protects UDS exactly as it protects TCP.
 #[tokio::test]
@@ -412,4 +456,234 @@ async fn an_opted_out_plan_requests_no_listener() {
         tcp: false
     }
     .is_empty());
+}
+
+// ── Graceful shutdown with connected SSE readers ─────────────────────────────
+
+/// What a raw SSE reader task reports while it reads.
+#[derive(Debug)]
+enum SseProgress {
+    /// The response head arrived, so the handler already subscribed.
+    Established,
+    /// Bytes read so far (cumulative), for observing a delivered event.
+    Read(String),
+}
+
+/// Read one `GET /api/v2/events` response over a raw HTTP/1.1 connection until
+/// the transport reaches EOF, reporting progress as it goes.
+///
+/// The reader never closes first: it only writes the request and then reads.
+/// The full raw response is returned so the caller can check the chunked body's
+/// own terminator rather than inferring a normal end from a closed transport.
+async fn sse_reader<S>(
+    mut stream: S,
+    host: String,
+    progress: tokio::sync::mpsc::UnboundedSender<SseProgress>,
+) -> String
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let request = format!("GET /api/v2/events HTTP/1.1\r\nHost: {host}\r\n\r\n");
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .expect("request write");
+    let mut raw = Vec::new();
+    let mut established = false;
+    let mut chunk = [0u8; 4096];
+    loop {
+        let read = stream.read(&mut chunk).await.expect("response read");
+        if read == 0 {
+            break;
+        }
+        raw.extend_from_slice(&chunk[..read]);
+        let text = String::from_utf8_lossy(&raw).to_string();
+        if !established && text.contains("\r\n\r\n") {
+            established = true;
+            let _ = progress.send(SseProgress::Established);
+        }
+        let _ = progress.send(SseProgress::Read(text));
+    }
+    String::from_utf8_lossy(&raw).to_string()
+}
+
+/// Wait until a reader reports `Established`.
+async fn established(rx: &mut tokio::sync::mpsc::UnboundedReceiver<SseProgress>) {
+    loop {
+        match rx
+            .recv()
+            .await
+            .expect("reader ended before its head arrived")
+        {
+            SseProgress::Established => return,
+            SseProgress::Read(_) => {}
+        }
+    }
+}
+
+/// Wait until a reader has read `marker`.
+async fn delivered(rx: &mut tokio::sync::mpsc::UnboundedReceiver<SseProgress>, marker: &str) {
+    loop {
+        match rx
+            .recv()
+            .await
+            .expect("reader ended before the event arrived")
+        {
+            SseProgress::Read(text) if text.contains(marker) => return,
+            _ => {}
+        }
+    }
+}
+
+/// A raw response is a normally ended `200 text/event-stream` chunked body.
+fn assert_normal_sse_end(transport: &str, raw: &str) {
+    let (head, body) = raw
+        .split_once("\r\n\r\n")
+        .unwrap_or_else(|| panic!("{transport}: no response head in {raw:?}"));
+    let head = head.to_ascii_lowercase();
+    assert!(
+        head.starts_with("http/1.1 200"),
+        "{transport}: status, head={head}"
+    );
+    assert!(
+        head.contains("content-type: text/event-stream"),
+        "{transport}: content type, head={head}"
+    );
+    assert!(
+        head.contains("transfer-encoding: chunked"),
+        "{transport}: the body must be chunked, head={head}"
+    );
+    assert!(
+        body == "0\r\n\r\n" || body.ends_with("\r\n0\r\n\r\n"),
+        "{transport}: the body must end with the terminating zero chunk, not a \
+         bare transport close; body={body:?}"
+    );
+}
+
+/// A `WebState` with a bound completion-sink registry held at a test barrier
+/// at the start of `owner_stopping`.
+async fn state_with_stopping_gate() -> (Arc<WebState>, Arc<crate::web::completion_sink::ReapGate>) {
+    let state = state();
+    state
+        .set_execution_facts(Arc::new(
+            crate::orchestration::execution_facts::ExecutionFactsStore::new(),
+        ))
+        .await;
+    let gate = crate::web::completion_sink::ReapGate::new();
+    state
+        .completion_sinks()
+        .expect("binding execution facts starts the registry")
+        .set_stopping_gate(gate.clone());
+    (state, gate)
+}
+
+/// A healthy SSE reader on each listener sees a normal end of body once the
+/// owner signals its listeners, without publishing another event, waiting for a
+/// keep-alive, or disconnecting first — and the shutdown that ends it joins both
+/// listeners and gives the socket path back.
+///
+/// The completion-sink barrier pins the ordering on both sides: while
+/// `owner_stopping` is pending, the listeners are not signalled yet and a
+/// published event still reaches both established readers; only after release
+/// does the body end.
+#[tokio::test]
+async fn shutdown_ends_connected_sse_readers_on_both_listeners() {
+    let tmp = tempfile::tempdir().unwrap();
+    let socket = tmp.path().join("cflx-api.sock");
+    let (state, gate) = state_with_stopping_gate().await;
+    let handle = super::start_listeners(
+        WebConfig::enabled(0, "127.0.0.1".to_string()),
+        ListenerPlan {
+            unix_socket: Some(socket.clone()),
+            tcp: true,
+        },
+        state.clone(),
+    )
+    .await
+    .expect("dual startup");
+    let url = handle.tcp_url().expect("TCP URL").to_string();
+    let authority = url.trim_start_matches("http://").to_string();
+
+    let (unix_tx, mut unix_rx) = tokio::sync::mpsc::unbounded_channel();
+    let unix_stream = tokio::net::UnixStream::connect(&socket).await.unwrap();
+    let unix_reader = tokio::spawn(sse_reader(unix_stream, "localhost".into(), unix_tx));
+    let (tcp_tx, mut tcp_rx) = tokio::sync::mpsc::unbounded_channel();
+    let tcp_stream = tokio::net::TcpStream::connect(&authority).await.unwrap();
+    let tcp_reader = tokio::spawn(sse_reader(tcp_stream, authority.clone(), tcp_tx));
+
+    // Five seconds bounds every read and the join together — well below the
+    // 15-second keep-alive, so a keep-alive tick can never be what ends a body.
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        established(&mut unix_rx).await;
+        established(&mut tcp_rx).await;
+
+        let shutdown = tokio::spawn(handle.shutdown());
+        gate.reached().await;
+
+        // Notification is pending, so the listeners have not been signalled:
+        // an ordinary event still reaches both established readers.
+        let marker = "still-served-while-owner-stopping-is-pending";
+        state
+            .remote_control()
+            .projection()
+            .apply_log(crate::events::LogEntry::info(marker));
+        delivered(&mut unix_rx, marker).await;
+        delivered(&mut tcp_rx, marker).await;
+
+        // Release; nothing further is published from here on.
+        gate.release();
+        let unix_raw = unix_reader.await.expect("UDS reader");
+        let tcp_raw = tcp_reader.await.expect("TCP reader");
+        shutdown.await.expect("shutdown task");
+        (unix_raw, tcp_raw)
+    })
+    .await;
+    let (unix_raw, tcp_raw) =
+        outcome.expect("both SSE bodies must end and shutdown must return within five seconds");
+
+    assert_normal_sse_end("UDS", &unix_raw);
+    assert_normal_sse_end("TCP", &tcp_raw);
+
+    assert!(!socket.exists(), "shutdown must remove the owned socket");
+    assert!(
+        tokio::net::UnixStream::connect(&socket).await.is_err(),
+        "the Unix listener must refuse fresh connections"
+    );
+    assert!(
+        tokio::net::TcpStream::connect(&authority).await.is_err(),
+        "the TCP listener must refuse fresh connections"
+    );
+}
+
+/// Control: an upgraded WebSocket left the HTTP body drain at upgrade, so it
+/// neither holds shutdown open nor is closed by this change — shutdown returns
+/// while the client still holds the session.
+#[tokio::test]
+async fn shutdown_returns_with_an_upgraded_websocket_still_held() {
+    let tmp = tempfile::tempdir().unwrap();
+    let socket = tmp.path().join("cflx-api.sock");
+    let handle = start(
+        WebConfig::enabled(0, "127.0.0.1".to_string()),
+        Some(&socket),
+        true,
+    )
+    .await
+    .expect("dual startup");
+    let authority = handle
+        .tcp_url()
+        .expect("TCP URL")
+        .trim_start_matches("http://")
+        .to_string();
+
+    let (websocket, response) =
+        tokio_tungstenite::connect_async(format!("ws://{authority}/api/v2/ws"))
+            .await
+            .expect("an unauthenticated loopback upgrade is accepted");
+    assert_eq!(response.status().as_u16(), 101);
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), handle.shutdown())
+        .await
+        .expect("shutdown must return while an upgraded WebSocket is held open");
+    assert!(!socket.exists(), "shutdown must remove the owned socket");
+    drop(websocket);
 }

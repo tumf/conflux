@@ -123,10 +123,10 @@ use crate::client::completion::{
     Verdict,
 };
 use crate::client::envelope::{Operation, Outcome, ResultEnvelope};
-use crate::client::session::{observe, Connection, Observation};
+use crate::client::session::{observe, Connection, Observation, ObserveError};
 use crate::client::transport::Wake;
 use crate::web::remote_control_api::dto::{
-    BlockerKind, ChangeBlocker, ChangeExecutionStatus, OwnerExecutionContract,
+    BlockerKind, ChangeBlocker, ChangeExecutionStatus, ChangeResource, OwnerExecutionContract,
 };
 
 /// Longest gap between authoritative rehydrations.
@@ -209,11 +209,15 @@ pub async fn run(
     // Bounded from the very first read: a socket that accepts a connection and
     // then stops talking must cost the caller its own timeout, not the
     // transport's much longer safety valve.
-    let initial = match within(deadline, observe(connection, Some(change_id))).await {
-        Some(Ok(initial)) => initial,
-        Some(Err(error)) => return error.into_envelope(Operation::Wait).with_change(change_id),
-        None => {
-            return diagnostics.expire(change_id, None, TimeoutStage::InitialObservation, None);
+    // An incoherent first read is retried exactly like a later one: the
+    // owner's revision moving during the reads says nothing about the change.
+    let initial = match observe_coherent(|| observe(connection, Some(change_id)), deadline).await {
+        Ok(initial) => initial,
+        Err(ObserveEnd::Failed(error)) => {
+            return error.into_envelope(Operation::Wait).with_change(change_id)
+        }
+        Err(ObserveEnd::Expired(detail)) => {
+            return diagnostics.expire(change_id, None, TimeoutStage::InitialObservation, detail);
         }
     };
     diagnostics.record(&initial, change_id);
@@ -249,6 +253,7 @@ pub async fn run(
     // change. Every later one is looking at a change it has already seen.
     let mut first_observation = true;
     loop {
+        let mut inconclusive = false;
         match evaluate(
             &observation,
             &instance_id,
@@ -288,6 +293,15 @@ pub async fn run(
                     );
                 }
             }
+            // This attempt proved nothing, so it neither spends nor refills the
+            // settled-claim allowance, and an untracked-target check that it
+            // interrupted is asked again on the next observation.
+            Step::Inconclusive { stage, detail } => {
+                if reached(deadline) {
+                    return diagnostics.expire(change_id, Some(&instance_id), stage, Some(detail));
+                }
+                inconclusive = true;
+            }
             Step::KeepObserving { detail } => {
                 // A row that moved back into live work starts the allowance
                 // over: the next settled claim is a new claim, not the tail of
@@ -303,7 +317,7 @@ pub async fn run(
                 }
             }
         }
-        first_observation = false;
+        first_observation = first_observation && inconclusive;
 
         // Wake on published activity, and fall back to the poll cadence. The
         // budget never outlives the caller's deadline, so a quiet owner cannot
@@ -332,37 +346,20 @@ pub async fn run(
         // indistinguishable once the snapshot is re-read in full.
         debug_assert!(matches!(wake, Wake::Activity | Wake::Gap | Wake::Idle));
 
-        observation = loop {
-            let Some(result) = within(deadline, observe(connection, Some(change_id))).await else {
-                return diagnostics.expire(
-                    change_id,
-                    Some(&instance_id),
-                    TimeoutStage::ObservingOwner,
-                    None,
-                );
-            };
-            match result {
-                Ok(next) => break next,
-                Err(error) if error.is_transient() => {
-                    if reached(deadline) {
-                        return diagnostics.expire(
-                            change_id,
-                            Some(&instance_id),
-                            TimeoutStage::ObservingOwner,
-                            Some(error.message().to_string()),
-                        );
-                    }
-                    let backoff = match deadline {
-                        Some(deadline) => {
-                            RETRY_INTERVAL.min(deadline.saturating_duration_since(Instant::now()))
-                        }
-                        None => RETRY_INTERVAL,
-                    };
-                    tokio::time::sleep(backoff).await;
+        observation =
+            match observe_coherent(|| observe(connection, Some(change_id)), deadline).await {
+                Ok(next) => next,
+                Err(ObserveEnd::Expired(detail)) => {
+                    return diagnostics.expire(
+                        change_id,
+                        Some(&instance_id),
+                        TimeoutStage::ObservingOwner,
+                        detail,
+                    );
                 }
                 // A socket that stopped answering mid-wait is an owner that is
                 // gone. It is never completion: the repository has to say so.
-                Err(error) => {
+                Err(ObserveEnd::Failed(error)) => {
                     match certify(change_id, &repo_root, &contract, git_deadline(deadline)).await {
                         Verdict::Completed { evidence } => {
                             return completed_envelope(change_id, &instance_id, &contract, evidence)
@@ -383,12 +380,52 @@ pub async fn run(
                     }
                     return error.into_envelope(Operation::Wait).with_change(change_id);
                 }
-            }
-        };
+            };
         // Recorded before the next evaluation, so a deadline that expires inside
         // certification still reports the observation that certification began
         // from rather than a stale one.
         diagnostics.record(&observation, change_id);
+    }
+}
+
+/// Why [`observe_coherent`] returned without an observation.
+enum ObserveEnd {
+    /// The operation deadline passed; carries the last transient reason, if any.
+    Expired(Option<String>),
+    /// A failure rereading cannot fix.
+    Failed(ObserveError),
+}
+
+/// Observe until the reads join coherently, the deadline passes, or a
+/// non-transient error occurs.
+///
+/// Generic over the observe call so the retry rule is testable without a socket.
+async fn observe_coherent<F, Fut>(
+    mut observe: F,
+    deadline: Option<Instant>,
+) -> Result<Observation, ObserveEnd>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<Observation, ObserveError>>,
+{
+    loop {
+        match within(deadline, observe()).await {
+            None => return Err(ObserveEnd::Expired(None)),
+            Some(Ok(observation)) => return Ok(observation),
+            Some(Err(error)) if error.is_transient() => {
+                if reached(deadline) {
+                    return Err(ObserveEnd::Expired(Some(error.message().to_string())));
+                }
+                let backoff = match deadline {
+                    Some(deadline) => {
+                        RETRY_INTERVAL.min(deadline.saturating_duration_since(Instant::now()))
+                    }
+                    None => RETRY_INTERVAL,
+                };
+                tokio::time::sleep(backoff).await;
+            }
+            Some(Err(error)) => return Err(ObserveEnd::Failed(error)),
+        }
     }
 }
 
@@ -413,6 +450,9 @@ enum Step {
         stage: TimeoutStage,
         detail: Option<String>,
     },
+    /// Certification established nothing this time (a per-child Git budget
+    /// expired or the remote was unreachable) and should simply be retried.
+    Inconclusive { stage: TimeoutStage, detail: String },
 }
 
 impl Step {
@@ -501,6 +541,12 @@ async fn evaluate(
                 stage: stage.into(),
                 detail: None,
             },
+            // A lookup that proved nothing cannot turn a target into an unknown
+            // one; the next observation asks again.
+            Verdict::Inconclusive { stage, detail } => Step::Inconclusive {
+                stage: stage.into(),
+                detail,
+            },
             // Missing, broken, and unverifiable evidence all fail to rescue an
             // untracked target; the oracle's own reason travels with the
             // refusal so a broken proof is still readable behind it.
@@ -524,13 +570,15 @@ async fn evaluate(
     // observation can, and only where the display would otherwise keep the
     // caller waiting for an owner that will never move this episode again.
     if let Some(stopped) = settled_stop(observation, change_id, disposition) {
-        return Step::settled(stopped_execution_envelope(
+        let mut envelope = stopped_execution_envelope(
             change_id,
             instance_id,
             status.unwrap_or_default(),
             error_detail,
             stopped,
-        ));
+        );
+        attach_acceptance_provenance(&mut envelope, change);
+        return Step::settled(envelope);
     }
 
     match disposition {
@@ -563,7 +611,7 @@ async fn evaluate(
                      a new operator action"
                 ),
             };
-            return Step::settled(requires_action_envelope(
+            let mut envelope = requires_action_envelope(
                 change_id,
                 instance_id,
                 status,
@@ -573,7 +621,9 @@ async fn evaluate(
                 error_detail.or_else(|| external.and_then(|blocker| blocker.detail.clone())),
                 external,
                 message,
-            ));
+            );
+            attach_acceptance_provenance(&mut envelope, change);
+            return Step::settled(envelope);
         }
         Disposition::KeepObserving => {
             return Step::KeepObserving {
@@ -629,6 +679,10 @@ async fn evaluate(
         Verdict::DeadlineExpired { stage } => Step::Expired {
             stage: stage.into(),
             detail: None,
+        },
+        Verdict::Inconclusive { stage, detail } => Step::Inconclusive {
+            stage: stage.into(),
+            detail,
         },
     }
 }
@@ -746,6 +800,22 @@ fn unknown_change_envelope(
             "commands_submitted": 0,
             "evidence_detail": evidence_detail,
         }))
+}
+
+/// Copy the row's published Acceptance provenance onto a release, verbatim.
+///
+/// Only when the owner published one: the field is the owner's own projection,
+/// and an absent record says nothing a `null` would add.
+fn attach_acceptance_provenance(envelope: &mut ResultEnvelope, change: Option<&ChangeResource>) {
+    let Some(provenance) = change.and_then(|change| change.acceptance_provenance.as_ref()) else {
+        return;
+    };
+    if let (Some(object), Ok(value)) = (
+        envelope.detail.as_object_mut(),
+        serde_json::to_value(provenance),
+    ) {
+        object.insert("acceptance_provenance".to_string(), value);
+    }
 }
 
 /// The release that says "an operator has to look at this".
@@ -1001,6 +1071,9 @@ mod tests {
             timing: ChangeTiming::default(),
             latest_activity: None,
             worktree: None,
+            acceptance_provenance: None,
+            archive_complete: None,
+            net_active: None,
         }
     }
 
@@ -1551,6 +1624,7 @@ mod tests {
                 panic!("unexpected uncertified claim {status}")
             }
             Step::Expired { stage, .. } => panic!("unexpected expiry at {stage:?}"),
+            Step::Inconclusive { detail, .. } => panic!("unexpected inconclusive step: {detail}"),
         }
     }
 
@@ -1828,5 +1902,139 @@ mod tests {
         let mut replaced = observation(vec![change("alpha", "not queued")], vec![stopped], 1);
         replaced.execution.instance_id = "i-replacement".to_string();
         assert!(settled_stop(&replaced, "alpha", Disposition::KeepObserving).is_none());
+    }
+
+    // ────────────────────────────────────────────────────────────────────────
+    // Queued proposal metadata error: released through the owner's projection
+    // ────────────────────────────────────────────────────────────────────────
+
+    /// The real `/api/v2` projection of `state`, through the owner's WebState.
+    async fn projected_rows(state: &OrchestratorState, ids: &[&str]) -> Vec<ChangeResource> {
+        let changes: Vec<crate::openspec::Change> = ids
+            .iter()
+            .map(|id| crate::openspec::Change {
+                id: id.to_string(),
+                completed_tasks: 0,
+                total_tasks: 1,
+                last_modified: String::new(),
+                dependencies: Vec::new(),
+                metadata: crate::openspec::ProposalMetadata::default(),
+            })
+            .collect();
+        let web = crate::web::state::WebState::new(&changes);
+        web.set_shared_state(std::sync::Arc::new(tokio::sync::RwLock::new(state.clone())))
+            .await;
+        web.sync_remote_control_projection().await;
+        web.remote_control().projection().snapshot().0.changes
+    }
+
+    /// A wait on a proposal the scheduler refused is released as the existing
+    /// `change_requires_action`, carrying the bounded diagnostic and no
+    /// invented Acceptance provenance — instead of observing `queued` forever.
+    #[tokio::test]
+    async fn queued_proposal_diagnostic_releases_wait_as_change_requires_action() {
+        use crate::parallel::queue_state::ProposalMetadataFailure;
+
+        let diagnostic = ProposalMetadataFailure::InvalidMetadata.diagnostic("alpha");
+        let mut state = OrchestratorState::new(vec!["alpha".to_string(), "beta".to_string()], 0);
+        state.apply_command(ReducerCommand::AddToQueue("alpha".to_string()));
+        state.apply_command(ReducerCommand::AddToQueue("beta".to_string()));
+
+        // Before the scheduler publishes, `queued` is work the owner advances.
+        let before = observation(
+            projected_rows(&state, &["alpha", "beta"]).await,
+            Vec::new(),
+            1,
+        );
+        assert_keeps_observing(
+            evaluate_stop_wait(&before, "alpha", true).await,
+            "plain queued keeps observing",
+        );
+
+        state.apply_execution_event(&ExecutionEvent::ProcessingError {
+            id: "alpha".to_string(),
+            error: diagnostic.clone(),
+        });
+        let rows = projected_rows(&state, &["alpha", "beta"]).await;
+        let alpha = rows
+            .iter()
+            .find(|row| row.id == "alpha")
+            .expect("alpha row");
+        assert_eq!(alpha.display_status, "error");
+        assert_eq!(alpha.error_detail.as_deref(), Some(diagnostic.as_str()));
+        assert!(
+            alpha.blocker.is_none(),
+            "no self-dependency or external hold"
+        );
+        assert!(alpha.acceptance_provenance.is_none());
+
+        let after = observation(rows, Vec::new(), 2);
+        for first in [true, false] {
+            let envelope = settled(evaluate_stop_wait(&after, "alpha", first).await);
+            assert_eq!(envelope.outcome, Outcome::ChangeRequiresAction);
+            assert_eq!(envelope.exit_code(), 27);
+            assert_eq!(envelope.detail["observed_status"], "error");
+            assert_eq!(envelope.detail["commands_submitted"], 0);
+            let detail = envelope.detail["error_detail"]
+                .as_str()
+                .expect("error_detail");
+            assert!(
+                detail.contains("openspec/changes/alpha/proposal.md")
+                    && detail.contains("explicitly Retry"),
+                "{detail}"
+            );
+            let object = envelope.detail.as_object().expect("detail object");
+            assert!(!object.contains_key("acceptance_provenance"));
+            assert!(!object.contains_key("blocker"));
+        }
+
+        // The unrelated queued row is still ordinary work.
+        assert_keeps_observing(
+            evaluate_stop_wait(&after, "beta", false).await,
+            "an unrelated queued row keeps observing",
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_transient_observe_coherent_retries_incoherence() {
+        let mut calls = 0;
+        let result = observe_coherent(
+            || {
+                calls += 1;
+                let attempt = calls;
+                async move {
+                    if attempt == 1 {
+                        Err(ObserveError::Incoherent("revision moved".to_string()))
+                    } else {
+                        Ok(observation(Vec::new(), Vec::new(), 7))
+                    }
+                }
+            },
+            None,
+        )
+        .await;
+        let Ok(observed) = result else {
+            panic!("an incoherent read must be retried");
+        };
+        assert_eq!(observed.state_revision, 7);
+        assert_eq!(calls, 2);
+    }
+
+    #[tokio::test]
+    async fn wait_transient_observe_coherent_stops_on_non_transient() {
+        let mut calls = 0;
+        let result = observe_coherent(
+            || {
+                calls += 1;
+                async { Err(ObserveError::NotRunning("no socket".to_string())) }
+            },
+            None,
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(ObserveEnd::Failed(ObserveError::NotRunning(_)))
+        ));
+        assert_eq!(calls, 1);
     }
 }

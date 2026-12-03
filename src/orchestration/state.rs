@@ -335,6 +335,15 @@ pub struct ChangeRuntimeState {
     /// generic base-dirty preflight. A restart drops it, and the next action is
     /// re-derived from the workspace exactly as before.
     pub manual_resolve_retry: bool,
+    /// Provenance of the latest Acceptance settlement this owner incarnation
+    /// observed for the change.
+    ///
+    /// Observability only, and process-local by construction: it is `None`
+    /// after a restart, is never persisted, and is never read by retry
+    /// eligibility, admission, acceptance, archive, merge, or any other
+    /// next-action decision.
+    pub acceptance_provenance:
+        Option<Box<crate::orchestration::acceptance::provenance::AcceptanceProvenance>>,
 }
 
 impl ChangeRuntimeState {
@@ -1686,6 +1695,20 @@ impl OrchestratorState {
             .collect()
     }
 
+    /// Latest Acceptance provenance per change, for presentation only.
+    pub fn all_acceptance_provenance(
+        &self,
+    ) -> HashMap<String, crate::orchestration::acceptance::provenance::AcceptanceProvenance> {
+        self.change_runtime
+            .iter()
+            .filter_map(|(id, rt)| {
+                rt.acceptance_provenance
+                    .as_deref()
+                    .map(|provenance| (id.clone(), provenance.clone()))
+            })
+            .collect()
+    }
+
     /// Reducer-retained final diagnostics for every change in
     /// [`TerminalState::Error`].
     ///
@@ -2662,6 +2685,13 @@ impl OrchestratorState {
             }
             ExecutionEvent::AcceptanceCompleted { change_id } => {
                 self.on_acceptance_completed(change_id);
+            }
+            ExecutionEvent::AcceptanceSettled {
+                change_id,
+                provenance,
+            } => {
+                // Recorded on the row only; no lifecycle field moves with it.
+                self.runtime_entry(change_id).acceptance_provenance = Some(provenance.clone());
             }
             ExecutionEvent::AcceptanceFailed { change_id, error } => {
                 self.transition_change_to_error(change_id, error.clone());
@@ -8220,5 +8250,846 @@ mod tests {
         assert!(!state.reconcile_dependency_blocker("running", &["alpha".to_string()]));
         assert_eq!(state.display_status("done"), "merged");
         assert_eq!(state.display_status("running"), "applying");
+    }
+
+    fn acceptance_provenance_record(
+    ) -> crate::orchestration::acceptance::provenance::AcceptanceProvenance {
+        use crate::orchestration::acceptance::provenance::{
+            AcceptanceProvenance, CandidateDivergence, DecisionSource, DivergenceUnknownReason,
+            ReasonCode, Remediation,
+        };
+        AcceptanceProvenance {
+            decision_source: DecisionSource::Reviewer,
+            reviewer_started: true,
+            reason_code: ReasonCode::ReviewerFail,
+            defect_code: None,
+            verification_id: None,
+            declaration_path: None,
+            candidate_commit: None,
+            proposal_content_id: None,
+            change_input_digest: None,
+            program: None,
+            argument_count: None,
+            env_names: Vec::new(),
+            remediation: Remediation::RepairCandidate,
+            candidate_divergence: CandidateDivergence::unknown(DivergenceUnknownReason::NoManifest),
+        }
+    }
+
+    /// The settlement record lands on the row, moves no lifecycle field, and is
+    /// gone in a fresh owner incarnation. Retry of a terminal error behaves the
+    /// same whether or not the record exists.
+    #[test]
+    fn acceptance_provenance_is_process_local_and_not_routing_state() {
+        use crate::events::ExecutionEvent;
+
+        let fail = |state: &mut OrchestratorState| {
+            state.apply_execution_event(&ExecutionEvent::AcceptanceFailed {
+                change_id: "c".to_string(),
+                error: "acceptance failed".to_string(),
+            });
+        };
+        let mut with = OrchestratorState::new(vec!["c".to_string()], 0);
+        let mut without = OrchestratorState::new(vec!["c".to_string()], 0);
+        fail(&mut with);
+        fail(&mut without);
+        with.apply_execution_event(&ExecutionEvent::AcceptanceSettled {
+            change_id: "c".to_string(),
+            provenance: Box::new(acceptance_provenance_record()),
+        });
+
+        assert_eq!(
+            with.all_acceptance_provenance().get("c"),
+            Some(&acceptance_provenance_record())
+        );
+        assert!(without.all_acceptance_provenance().is_empty());
+        assert_eq!(with.display_status("c"), "error");
+        assert_eq!(with.display_status("c"), without.display_status("c"));
+        assert_eq!(with.all_error_details(), without.all_error_details());
+        assert_eq!(with.all_blocker_views(), without.all_blocker_views());
+
+        assert_eq!(
+            format!("{:?}", with.retry_terminal_error("c")),
+            format!("{:?}", without.retry_terminal_error("c"))
+        );
+        assert_eq!(with.display_status("c"), without.display_status("c"));
+        assert_eq!(
+            with.change_runtime("c").map(|rt| rt.queue_intent.clone()),
+            without
+                .change_runtime("c")
+                .map(|rt| rt.queue_intent.clone())
+        );
+
+        // A restarted owner is a fresh reducer: nothing to publish.
+        let restarted = OrchestratorState::new(vec!["c".to_string()], 0);
+        assert!(restarted.all_acceptance_provenance().is_empty());
+    }
+
+    // =======================================================================
+    // Requeue / retry / settled-stop characterization
+    //
+    // CURRENT BEHAVIOR UNDER CHARACTERIZATION. Each test drives the production
+    // reducer through its existing commands and events and pins what it does
+    // today on the matrix recorded in
+    // `docs/development/requeue-retry-characterization.md`. Nothing here is an
+    // approved recovery policy: where an assertion pins a side effect that
+    // canonical prose describes differently, the note records the tension and
+    // the test keeps the observed behavior until a separate change decides it.
+    //
+    // Scope of the evidence: reducer state only. Scheduler-local failure and
+    // budget stores are not owned by this reducer, so nothing here proves their
+    // reset, and no test spawns a process.
+    // =======================================================================
+
+    const RRC_ALPHA: &str = "alpha";
+    const RRC_SIBLING: &str = "sibling";
+    const RRC_APPLY_ERROR: &str = "apply failed";
+
+    /// Every reducer-owned axis the matrix distinguishes, read at one instant.
+    ///
+    /// Comparing whole records with struct-update expectations makes "exactly
+    /// these axes moved" checkable instead of asserting one field at a time.
+    #[derive(Debug, Clone, PartialEq)]
+    struct RrcAxes {
+        display_status: &'static str,
+        terminal: TerminalState,
+        activity: ActivityState,
+        wait_state: WaitState,
+        queue_intent: QueueIntent,
+        dequeued: bool,
+        observation: WorkspaceObservation,
+        commit_phase_attempt: Option<u32>,
+        dependency_ids: Vec<String>,
+        ordinary_eligible: bool,
+        /// Reducer `apply_counts`: not the scheduler-local Apply budget.
+        apply_count: u32,
+        /// Retained `ApplyIterationLimit` diagnostic as (attempts, max).
+        iteration_limit: Option<(u32, u32)>,
+        /// Circuit-breaker error history (latest normalized error).
+        last_error: Option<String>,
+        stalled: bool,
+        skipped: bool,
+        in_resolve_wait_queue: bool,
+        in_reject_wait_queue: bool,
+    }
+
+    fn rrc_axes(state: &OrchestratorState, change_id: &str) -> RrcAxes {
+        let rt = state.change_runtime(change_id).cloned().unwrap_or_default();
+        RrcAxes {
+            display_status: state.display_status(change_id),
+            terminal: rt.terminal.clone(),
+            activity: rt.activity.clone(),
+            wait_state: rt.wait_state.clone(),
+            queue_intent: rt.queue_intent.clone(),
+            dequeued: rt.dequeued,
+            observation: rt.observation.clone(),
+            commit_phase_attempt: rt.commit_phase_attempt,
+            dependency_ids: rt.blocked_metadata.dependency_ids.clone(),
+            ordinary_eligible: state.is_ordinary_queue_eligible(change_id),
+            apply_count: state.apply_count(change_id),
+            iteration_limit: state
+                .apply_iteration_limit(change_id)
+                .map(|record| (record.attempts, record.max)),
+            last_error: state.last_error(change_id).map(str::to_string),
+            stalled: state.stalled_change_ids().contains(change_id),
+            skipped: state.skipped_change_ids().contains(change_id),
+            in_resolve_wait_queue: state.resolve_wait_queue.iter().any(|id| id == change_id),
+            in_reject_wait_queue: state.reject_wait_queue.iter().any(|id| id == change_id),
+        }
+    }
+
+    fn rrc_state(ids: &[&str]) -> OrchestratorState {
+        OrchestratorState::new(ids.iter().map(|id| id.to_string()).collect(), 0)
+    }
+
+    /// Seed nonzero reducer Apply count, a retained iteration-limit diagnostic,
+    /// circuit-breaker history, and stall/skip membership through existing
+    /// public APIs.
+    ///
+    /// Stall/skip membership on a terminal row is a synthetic auxiliary seed:
+    /// the scheduler bookkeeping API accepts it for any row, which is what lets
+    /// the matrix observe which transitions consume it.
+    fn rrc_seed_history(state: &mut OrchestratorState, change_id: &str) {
+        state.increment_apply_count(change_id);
+        state.increment_apply_count(change_id);
+        state.record_apply_iteration_limit(change_id, 2, 2);
+        state.record_error_and_check_circuit_breaker(
+            change_id,
+            &format!("{change_id} failed"),
+            CircuitBreakerConfig {
+                enabled: true,
+                threshold: 3,
+            },
+        );
+        state.mark_stalled(change_id.to_string());
+        state.mark_skipped(change_id.to_string());
+    }
+
+    /// Reach terminal Error through production event reduction.
+    ///
+    /// `ProcessingStarted` records Queued intent and `ApplyFailed` leaves it in
+    /// place, so the seeded row is Error *and* Queued.
+    fn rrc_seed_event_error(state: &mut OrchestratorState, change_id: &str) {
+        use crate::events::ExecutionEvent;
+        state.apply_execution_event(&ExecutionEvent::ProcessingStarted(change_id.to_string()));
+        state.apply_execution_event(&ExecutionEvent::ApplyFailed {
+            change_id: change_id.to_string(),
+            error: RRC_APPLY_ERROR.to_string(),
+        });
+    }
+
+    /// Synthetic auxiliary seed: base-mutating wait membership on an Error row.
+    ///
+    /// No event can produce it (`ApplyFailed` clears both queues), so it is
+    /// written directly to observe which transitions remove it.
+    fn rrc_seed_base_waits_synthetic(state: &mut OrchestratorState, change_id: &str) {
+        state.enqueue_unique_resolve_wait(change_id);
+        state.enqueue_unique_reject_wait(change_id);
+    }
+
+    /// An untouched sibling carrying its own queue intent, base-lane wait, and
+    /// retained evidence, all produced by existing commands/events.
+    fn rrc_seed_sibling(state: &mut OrchestratorState) {
+        use crate::events::ExecutionEvent;
+        state.apply_command(ReducerCommand::AddToQueue(RRC_SIBLING.to_string()));
+        state.apply_execution_event(&ExecutionEvent::MergeDeferred {
+            change_id: RRC_SIBLING.to_string(),
+            reason: "earlier merge in progress".to_string(),
+            auto_resumable: true,
+        });
+        rrc_seed_history(state, RRC_SIBLING);
+        let sibling = rrc_axes(state, RRC_SIBLING);
+        assert_eq!(sibling.wait_state, WaitState::ResolveWait);
+        assert!(sibling.in_resolve_wait_queue && sibling.stalled && sibling.apply_count == 2);
+    }
+
+    /// Alpha in event-seeded Error with every retained axis populated.
+    fn rrc_error_fixture() -> OrchestratorState {
+        let mut state = rrc_state(&[RRC_ALPHA, RRC_SIBLING]);
+        rrc_seed_sibling(&mut state);
+        rrc_seed_event_error(&mut state, RRC_ALPHA);
+        rrc_seed_history(&mut state, RRC_ALPHA);
+        rrc_seed_base_waits_synthetic(&mut state, RRC_ALPHA);
+
+        let alpha = rrc_axes(&state, RRC_ALPHA);
+        assert_eq!(alpha.display_status, "error");
+        assert_eq!(
+            alpha.terminal,
+            TerminalState::Error(RRC_APPLY_ERROR.to_string())
+        );
+        assert_eq!(alpha.queue_intent, QueueIntent::Queued);
+        assert!(!alpha.ordinary_eligible, "terminal Error is never eligible");
+        assert_eq!(alpha.apply_count, 2);
+        assert_eq!(alpha.iteration_limit, Some((2, 2)));
+        assert!(alpha.last_error.is_some());
+        assert!(alpha.stalled && alpha.skipped);
+        assert!(alpha.in_resolve_wait_queue && alpha.in_reject_wait_queue);
+        state
+    }
+
+    /// Alpha settled in terminal Stopped via the existing StopChange transition.
+    fn rrc_stopped_fixture() -> OrchestratorState {
+        let mut state = rrc_state(&[RRC_ALPHA, RRC_SIBLING]);
+        rrc_seed_sibling(&mut state);
+        state.apply_command(ReducerCommand::AddToQueue(RRC_ALPHA.to_string()));
+        rrc_seed_history(&mut state, RRC_ALPHA);
+        let outcome = state.apply_command(ReducerCommand::StopChange(RRC_ALPHA.to_string()));
+        assert!(matches!(
+            outcome,
+            ReduceOutcome::Changed(ReducerEffect::TerminalStateSet {
+                terminal: TerminalState::Stopped,
+                ..
+            })
+        ));
+        let alpha = rrc_axes(&state, RRC_ALPHA);
+        assert_eq!(alpha.display_status, "stopped");
+        assert_eq!(alpha.queue_intent, QueueIntent::NotQueued);
+        assert!(!alpha.dequeued && !alpha.ordinary_eligible);
+        state
+    }
+
+    /// Row 1: ordinary AddToQueue on terminal Error is a NoOp that still runs
+    /// the early `clear_stalled_change` cleanup.
+    #[test]
+    fn requeue_retry_characterization_row1_error_add_to_queue_is_noop_with_early_cleanup() {
+        let mut state = rrc_error_fixture();
+        let before = rrc_axes(&state, RRC_ALPHA);
+        let sibling_before = rrc_axes(&state, RRC_SIBLING);
+
+        let outcome = state.apply_command(ReducerCommand::AddToQueue(RRC_ALPHA.to_string()));
+
+        assert!(matches!(outcome, ReduceOutcome::NoOp));
+        // NoOp is not "bytewise unchanged": stall/skip membership and the
+        // reducer Apply count are consumed before the terminal guard returns.
+        // Terminal Error, its text, the seeded Queued intent, the retained
+        // iteration-limit diagnostic, circuit-breaker history, and base-wait
+        // membership all survive.
+        assert_eq!(
+            rrc_axes(&state, RRC_ALPHA),
+            RrcAxes {
+                stalled: false,
+                skipped: false,
+                apply_count: 0,
+                ..before
+            }
+        );
+        assert_eq!(rrc_axes(&state, RRC_SIBLING), sibling_before);
+    }
+
+    /// Row 2: RetryError consumes the terminal error and every retained axis.
+    #[test]
+    fn requeue_retry_characterization_row2_error_retry_error_consumes_retained_evidence() {
+        let mut state = rrc_error_fixture();
+        let before = rrc_axes(&state, RRC_ALPHA);
+        let sibling_before = rrc_axes(&state, RRC_SIBLING);
+
+        let outcome = state.apply_command(ReducerCommand::RetryError(RRC_ALPHA.to_string()));
+
+        assert!(matches!(
+            outcome,
+            ReduceOutcome::Changed(ReducerEffect::QueueIntentSet {
+                intent: QueueIntent::Queued,
+                ..
+            })
+        ));
+        let retried = rrc_axes(&state, RRC_ALPHA);
+        assert_eq!(
+            retried,
+            RrcAxes {
+                display_status: "queued",
+                terminal: TerminalState::None,
+                activity: ActivityState::Idle,
+                wait_state: WaitState::None,
+                queue_intent: QueueIntent::Queued,
+                dequeued: false,
+                observation: WorkspaceObservation::None,
+                ordinary_eligible: true,
+                apply_count: 0,
+                iteration_limit: None,
+                last_error: None,
+                stalled: false,
+                skipped: false,
+                in_resolve_wait_queue: false,
+                in_reject_wait_queue: false,
+                ..before
+            }
+        );
+
+        let repeated = state.apply_command(ReducerCommand::RetryError(RRC_ALPHA.to_string()));
+        assert!(matches!(repeated, ReduceOutcome::NoOp));
+        assert_eq!(rrc_axes(&state, RRC_ALPHA), retried);
+        assert_eq!(rrc_axes(&state, RRC_SIBLING), sibling_before);
+    }
+
+    /// Row 3: direct DequeueChange removes recoverable Error while retaining
+    /// diagnostics; a later AddToQueue then consumes only scheduler bookkeeping.
+    #[test]
+    fn requeue_retry_characterization_row3_error_dequeue_then_add_to_queue() {
+        let mut state = rrc_error_fixture();
+        // Synthetic auxiliary seed: a commit presentation left on the row, to
+        // observe that dequeue clears it.
+        state.runtime_entry(RRC_ALPHA).commit_phase_attempt = Some(1);
+        let before = rrc_axes(&state, RRC_ALPHA);
+        let sibling_before = rrc_axes(&state, RRC_SIBLING);
+
+        let dequeue = state.apply_command(ReducerCommand::DequeueChange(RRC_ALPHA.to_string()));
+
+        assert!(matches!(
+            dequeue,
+            ReduceOutcome::Changed(ReducerEffect::QueueIntentSet {
+                intent: QueueIntent::NotQueued,
+                ..
+            })
+        ));
+        let dequeued = rrc_axes(&state, RRC_ALPHA);
+        assert_eq!(
+            dequeued,
+            RrcAxes {
+                display_status: "not queued",
+                terminal: TerminalState::None,
+                activity: ActivityState::Idle,
+                wait_state: WaitState::None,
+                queue_intent: QueueIntent::NotQueued,
+                dequeued: true,
+                commit_phase_attempt: None,
+                ordinary_eligible: false,
+                in_resolve_wait_queue: false,
+                in_reject_wait_queue: false,
+                // Retained: apply_count 2, iteration limit, history, stall/skip.
+                ..before
+            }
+        );
+        assert_eq!(dequeued.apply_count, 2);
+        assert!(dequeued.iteration_limit.is_some() && dequeued.last_error.is_some());
+        assert!(dequeued.stalled && dequeued.skipped);
+
+        let requeue = state.apply_command(ReducerCommand::AddToQueue(RRC_ALPHA.to_string()));
+
+        assert!(matches!(
+            requeue,
+            ReduceOutcome::Changed(ReducerEffect::QueueIntentSet {
+                intent: QueueIntent::Queued,
+                ..
+            })
+        ));
+        // CURRENT BEHAVIOR UNDER CHARACTERIZATION: not an approved recovery
+        // mechanism, and no claim that a scheduler dispatch follows.
+        assert_eq!(
+            rrc_axes(&state, RRC_ALPHA),
+            RrcAxes {
+                display_status: "queued",
+                queue_intent: QueueIntent::Queued,
+                dequeued: false,
+                ordinary_eligible: true,
+                stalled: false,
+                skipped: false,
+                apply_count: 0,
+                // Retained: iteration-limit diagnostic and circuit-breaker history.
+                ..dequeued
+            }
+        );
+        assert_eq!(rrc_axes(&state, RRC_SIBLING), sibling_before);
+    }
+
+    /// Row 4 (command): direct DequeueChange clears recoverable Stopped.
+    #[test]
+    fn requeue_retry_characterization_row4_stopped_direct_dequeue_clears_stop() {
+        let mut state = rrc_stopped_fixture();
+        let before = rrc_axes(&state, RRC_ALPHA);
+        let sibling_before = rrc_axes(&state, RRC_SIBLING);
+
+        let outcome = state.apply_command(ReducerCommand::DequeueChange(RRC_ALPHA.to_string()));
+
+        assert!(matches!(outcome, ReduceOutcome::Changed(_)));
+        assert_eq!(
+            rrc_axes(&state, RRC_ALPHA),
+            RrcAxes {
+                display_status: "not queued",
+                terminal: TerminalState::None,
+                dequeued: true,
+                // Retained: apply count, diagnostic, history, stall/skip.
+                ..before
+            }
+        );
+        assert_eq!(rrc_axes(&state, RRC_SIBLING), sibling_before);
+    }
+
+    /// Row 4 (events and other commands): settled Stopped survives late dequeue
+    /// and stop events and RetryError; AddToQueue is a NoOp with early cleanup.
+    #[test]
+    fn requeue_retry_characterization_row4_settled_stopped_survives_events_and_retry() {
+        use crate::events::ExecutionEvent;
+
+        let late_events = [
+            ExecutionEvent::ChangeDequeued {
+                change_id: RRC_ALPHA.to_string(),
+            },
+            ExecutionEvent::ChangeStopped {
+                change_id: RRC_ALPHA.to_string(),
+            },
+        ];
+        for event in &late_events {
+            let mut state = rrc_stopped_fixture();
+            let before = rrc_axes(&state, RRC_ALPHA);
+            let sibling_before = rrc_axes(&state, RRC_SIBLING);
+            state.apply_execution_event(event);
+            assert_eq!(
+                rrc_axes(&state, RRC_ALPHA),
+                before,
+                "{event:?} must preserve settled Stopped"
+            );
+            assert_eq!(rrc_axes(&state, RRC_SIBLING), sibling_before);
+        }
+
+        let mut state = rrc_stopped_fixture();
+        let before = rrc_axes(&state, RRC_ALPHA);
+        let retry = state.apply_command(ReducerCommand::RetryError(RRC_ALPHA.to_string()));
+        assert!(matches!(retry, ReduceOutcome::NoOp));
+        assert_eq!(
+            rrc_axes(&state, RRC_ALPHA),
+            before,
+            "RetryError is not a stop alias"
+        );
+
+        let add = state.apply_command(ReducerCommand::AddToQueue(RRC_ALPHA.to_string()));
+        assert!(matches!(add, ReduceOutcome::NoOp));
+        assert_eq!(
+            rrc_axes(&state, RRC_ALPHA),
+            RrcAxes {
+                stalled: false,
+                skipped: false,
+                apply_count: 0,
+                ..before
+            },
+            "AddToQueue on Stopped is terminal NoOp with the row-1 early cleanup"
+        );
+    }
+
+    /// Row 5: Merged, Pushed and Rejected are immune to direct dequeue, retry,
+    /// stop, and late dequeue/stop events.
+    #[test]
+    fn requeue_retry_characterization_row5_final_outcomes_are_protected() {
+        use crate::events::ExecutionEvent;
+
+        let finals: [(&str, ExecutionEvent, TerminalState); 3] = [
+            (
+                "merged",
+                ExecutionEvent::MergeCompleted {
+                    change_id: RRC_ALPHA.to_string(),
+                    revision: "rev".to_string(),
+                },
+                TerminalState::Merged,
+            ),
+            (
+                "pushed",
+                ExecutionEvent::PushCompleted {
+                    change_id: RRC_ALPHA.to_string(),
+                    remote: "origin".to_string(),
+                    branch: "alpha".to_string(),
+                },
+                TerminalState::Pushed,
+            ),
+            (
+                "rejected",
+                ExecutionEvent::ChangeRejected {
+                    change_id: RRC_ALPHA.to_string(),
+                    reason: "blocked".to_string(),
+                },
+                TerminalState::Rejected("blocked".to_string()),
+            ),
+        ];
+
+        for (status, seed, terminal) in finals {
+            let mut state = rrc_state(&[RRC_ALPHA, RRC_SIBLING]);
+            rrc_seed_sibling(&mut state);
+            state.apply_command(ReducerCommand::AddToQueue(RRC_ALPHA.to_string()));
+            state.apply_execution_event(&seed);
+            let before = rrc_axes(&state, RRC_ALPHA);
+            let sibling_before = rrc_axes(&state, RRC_SIBLING);
+            assert_eq!(before.display_status, status);
+            assert_eq!(before.terminal, terminal);
+            assert!(!before.ordinary_eligible);
+
+            for command in [
+                ReducerCommand::DequeueChange(RRC_ALPHA.to_string()),
+                ReducerCommand::RetryError(RRC_ALPHA.to_string()),
+                ReducerCommand::StopChange(RRC_ALPHA.to_string()),
+            ] {
+                let label = format!("{status}/{command:?}");
+                let outcome = state.apply_command(command);
+                assert!(matches!(outcome, ReduceOutcome::NoOp), "{label}");
+                assert_eq!(rrc_axes(&state, RRC_ALPHA), before, "{label}");
+            }
+            for event in [
+                ExecutionEvent::ChangeDequeued {
+                    change_id: RRC_ALPHA.to_string(),
+                },
+                ExecutionEvent::ChangeStopped {
+                    change_id: RRC_ALPHA.to_string(),
+                },
+            ] {
+                state.apply_execution_event(&event);
+                assert_eq!(rrc_axes(&state, RRC_ALPHA), before, "{status}/{event:?}");
+            }
+            // AddToQueue is also a terminal NoOp. Only the terminal outcome and
+            // runtime axes are asserted: its early cleanup is real, so no claim
+            // is made that every auxiliary cache is immutable.
+            let add = state.apply_command(ReducerCommand::AddToQueue(RRC_ALPHA.to_string()));
+            assert!(matches!(add, ReduceOutcome::NoOp), "{status}/AddToQueue");
+            let after = rrc_axes(&state, RRC_ALPHA);
+            assert_eq!(after.terminal, before.terminal);
+            assert_eq!(after.queue_intent, before.queue_intent);
+            assert_eq!(after.activity, before.activity);
+            assert_eq!(after.dequeued, before.dequeued);
+            assert_eq!(rrc_axes(&state, RRC_SIBLING), sibling_before, "{status}");
+        }
+    }
+
+    /// Row 6: dequeued work is not resurrected by late events or workspace
+    /// observations, only by explicit AddToQueue.
+    #[test]
+    fn requeue_retry_characterization_row6_no_automatic_resurrection_after_dequeue() {
+        use crate::events::ExecutionEvent;
+        use crate::openspec::{Change, ProposalMetadata};
+
+        for active in [true, false] {
+            let label = if active { "active" } else { "queued" };
+            let mut state = rrc_state(&[RRC_ALPHA, RRC_SIBLING]);
+            rrc_seed_sibling(&mut state);
+            state.apply_command(ReducerCommand::AddToQueue(RRC_ALPHA.to_string()));
+            state.increment_apply_count(RRC_ALPHA);
+            state.increment_apply_count(RRC_ALPHA);
+            if active {
+                state.apply_execution_event(&ExecutionEvent::ProcessingStarted(
+                    RRC_ALPHA.to_string(),
+                ));
+                state.apply_execution_event(&ExecutionEvent::ApplyStarted {
+                    change_id: RRC_ALPHA.to_string(),
+                    command: "apply".to_string(),
+                });
+                assert_eq!(state.display_status(RRC_ALPHA), "applying");
+            } else {
+                assert_eq!(state.display_status(RRC_ALPHA), "queued");
+            }
+            let sibling_before = rrc_axes(&state, RRC_SIBLING);
+
+            let outcome = state.apply_command(ReducerCommand::DequeueChange(RRC_ALPHA.to_string()));
+            assert!(matches!(outcome, ReduceOutcome::Changed(_)), "{label}");
+            let dequeued = rrc_axes(&state, RRC_ALPHA);
+            assert_eq!(dequeued.display_status, "not queued", "{label}");
+            assert_eq!(dequeued.activity, ActivityState::Idle, "{label}");
+            assert_eq!(dequeued.terminal, TerminalState::None, "{label}");
+            assert!(dequeued.dequeued && !dequeued.ordinary_eligible, "{label}");
+            assert_eq!(dequeued.apply_count, 2, "{label}");
+
+            // Late lifecycle events and workspace observation/refresh.
+            for event in [
+                ExecutionEvent::ProcessingStarted(RRC_ALPHA.to_string()),
+                ExecutionEvent::ApplyStarted {
+                    change_id: RRC_ALPHA.to_string(),
+                    command: "apply".to_string(),
+                },
+                ExecutionEvent::WorkspaceStatusUpdated {
+                    change_id: RRC_ALPHA.to_string(),
+                    workspace_name: "alpha".to_string(),
+                    status: crate::vcs::WorkspaceStatus::Applying,
+                },
+                ExecutionEvent::ApplyCompleted {
+                    change_id: RRC_ALPHA.to_string(),
+                    revision: "rev".to_string(),
+                },
+            ] {
+                state.apply_execution_event(&event);
+            }
+            state.apply_observation(RRC_ALPHA, WorkspaceObservation::WorkspaceArchived);
+            state.apply_execution_event(&ExecutionEvent::ChangesRefreshed {
+                changes: vec![Change {
+                    id: RRC_ALPHA.to_string(),
+                    completed_tasks: 0,
+                    total_tasks: 1,
+                    last_modified: "now".to_string(),
+                    dependencies: Vec::new(),
+                    metadata: ProposalMetadata::default(),
+                }],
+                rejected_changes: Vec::new(),
+                committed_change_ids: HashSet::new(),
+                uncommitted_file_change_ids: HashSet::new(),
+                worktree_change_ids: HashSet::new(),
+                worktree_paths: HashMap::new(),
+                worktree_not_ahead_ids: HashSet::new(),
+                merge_wait_ids: [RRC_ALPHA.to_string()].into_iter().collect(),
+            });
+
+            // The late ApplyCompleted increments the reducer Apply count
+            // unconditionally even though it reactivates nothing.
+            let late = rrc_axes(&state, RRC_ALPHA);
+            assert_eq!(
+                late,
+                RrcAxes {
+                    apply_count: 3,
+                    ..dequeued.clone()
+                },
+                "{label}: late events must not resurrect dequeued work"
+            );
+
+            let requeue = state.apply_command(ReducerCommand::AddToQueue(RRC_ALPHA.to_string()));
+            assert!(matches!(requeue, ReduceOutcome::Changed(_)), "{label}");
+            assert_eq!(
+                rrc_axes(&state, RRC_ALPHA),
+                RrcAxes {
+                    display_status: "queued",
+                    queue_intent: QueueIntent::Queued,
+                    dequeued: false,
+                    ordinary_eligible: true,
+                    apply_count: 0,
+                    ..late
+                },
+                "{label}: explicit AddToQueue restores eligibility and clears the count"
+            );
+            assert_eq!(rrc_axes(&state, RRC_SIBLING), sibling_before, "{label}");
+        }
+    }
+
+    /// Row 6 (memberships): dequeue clears only the target's own dependency and
+    /// base-lane wait memberships; a sibling's blocker naming the target is its
+    /// own fact until the existing dependency-resolution path runs.
+    #[test]
+    fn requeue_retry_characterization_row6_dequeue_clears_only_target_memberships() {
+        use crate::events::ExecutionEvent;
+
+        // Dependency waits.
+        let mut state = rrc_state(&[RRC_ALPHA, RRC_SIBLING]);
+        state.apply_execution_event(&ExecutionEvent::DependencyBlocked {
+            change_id: RRC_ALPHA.to_string(),
+            dependency_ids: vec!["dep".to_string()],
+        });
+        state.apply_execution_event(&ExecutionEvent::DependencyBlocked {
+            change_id: RRC_SIBLING.to_string(),
+            dependency_ids: vec![RRC_ALPHA.to_string()],
+        });
+        let alpha_before = rrc_axes(&state, RRC_ALPHA);
+        assert_eq!(alpha_before.wait_state, WaitState::DependencyBlocked);
+        assert_eq!(alpha_before.dependency_ids, vec!["dep".to_string()]);
+        let sibling_before = rrc_axes(&state, RRC_SIBLING);
+        assert_eq!(sibling_before.wait_state, WaitState::DependencyBlocked);
+        assert_eq!(sibling_before.dependency_ids, vec![RRC_ALPHA.to_string()]);
+
+        state.apply_command(ReducerCommand::DequeueChange(RRC_ALPHA.to_string()));
+
+        let alpha = rrc_axes(&state, RRC_ALPHA);
+        assert_eq!(alpha.wait_state, WaitState::None);
+        assert!(alpha.dependency_ids.is_empty());
+        assert!(alpha.dequeued && !alpha.ordinary_eligible);
+        assert_eq!(
+            rrc_axes(&state, RRC_SIBLING),
+            sibling_before,
+            "dequeue is not a dependency success event for the sibling"
+        );
+        state.apply_execution_event(&ExecutionEvent::DependencyResolved {
+            change_id: RRC_SIBLING.to_string(),
+        });
+        assert_eq!(
+            rrc_axes(&state, RRC_SIBLING).wait_state,
+            WaitState::None,
+            "only the existing dependency-resolution path clears the sibling's blocker"
+        );
+
+        // Base-mutating lane waits, in both orientations.
+        for alpha_in_resolve in [true, false] {
+            let mut state = rrc_state(&[RRC_ALPHA, RRC_SIBLING, "lane"]);
+            state.apply_execution_event(&ExecutionEvent::ResolveStarted {
+                change_id: "lane".to_string(),
+                command: "resolve".to_string(),
+            });
+            let (resolve_id, reject_id) = if alpha_in_resolve {
+                (RRC_ALPHA, RRC_SIBLING)
+            } else {
+                (RRC_SIBLING, RRC_ALPHA)
+            };
+            state.apply_execution_event(&ExecutionEvent::MergeDeferred {
+                change_id: resolve_id.to_string(),
+                reason: "lane busy".to_string(),
+                auto_resumable: true,
+            });
+            state.mark_reject_wait(reject_id);
+            assert!(rrc_axes(&state, resolve_id).in_resolve_wait_queue);
+            assert!(rrc_axes(&state, reject_id).in_reject_wait_queue);
+            let sibling_before = rrc_axes(&state, RRC_SIBLING);
+            let lane_before = rrc_axes(&state, "lane");
+
+            state.apply_command(ReducerCommand::DequeueChange(RRC_ALPHA.to_string()));
+
+            let alpha = rrc_axes(&state, RRC_ALPHA);
+            assert!(!alpha.in_resolve_wait_queue && !alpha.in_reject_wait_queue);
+            assert_eq!(alpha.wait_state, WaitState::None);
+            assert!(alpha.dequeued);
+            assert_eq!(rrc_axes(&state, RRC_SIBLING), sibling_before);
+            assert_eq!(rrc_axes(&state, "lane"), lane_before);
+        }
+    }
+
+    /// Row 7: process-level Stopped dequeues interrupted nonterminal rows and
+    /// leaves every settled row terminal.
+    #[test]
+    fn requeue_retry_characterization_row7_global_stopped_event() {
+        use crate::events::ExecutionEvent;
+
+        let interrupted = ["active", "queued", "dependency_wait", "resolve_wait"];
+        let settled = ["error", "stopped", "merged", "pushed", "rejected"];
+        let mut ids: Vec<&str> = interrupted.to_vec();
+        ids.extend(settled);
+        ids.push("fresh");
+        let mut state = rrc_state(&ids);
+
+        state.apply_command(ReducerCommand::AddToQueue("active".to_string()));
+        state.apply_execution_event(&ExecutionEvent::ProcessingStarted("active".to_string()));
+        state.apply_execution_event(&ExecutionEvent::ApplyStarted {
+            change_id: "active".to_string(),
+            command: "apply".to_string(),
+        });
+        state.apply_command(ReducerCommand::AddToQueue("queued".to_string()));
+        state.apply_execution_event(&ExecutionEvent::DependencyBlocked {
+            change_id: "dependency_wait".to_string(),
+            dependency_ids: vec!["dep".to_string()],
+        });
+        state.apply_execution_event(&ExecutionEvent::MergeDeferred {
+            change_id: "resolve_wait".to_string(),
+            reason: "lane busy".to_string(),
+            auto_resumable: true,
+        });
+        rrc_seed_event_error(&mut state, "error");
+        state.apply_command(ReducerCommand::AddToQueue("stopped".to_string()));
+        state.apply_command(ReducerCommand::StopChange("stopped".to_string()));
+        state.apply_execution_event(&ExecutionEvent::MergeCompleted {
+            change_id: "merged".to_string(),
+            revision: "rev".to_string(),
+        });
+        state.apply_execution_event(&ExecutionEvent::PushCompleted {
+            change_id: "pushed".to_string(),
+            remote: "origin".to_string(),
+            branch: "pushed".to_string(),
+        });
+        state.apply_execution_event(&ExecutionEvent::ChangeRejected {
+            change_id: "rejected".to_string(),
+            reason: "blocked".to_string(),
+        });
+        for id in interrupted.iter().chain(["error", "stopped"].iter()) {
+            rrc_seed_history(&mut state, id);
+        }
+
+        let before: HashMap<&str, RrcAxes> =
+            ids.iter().map(|id| (*id, rrc_axes(&state, id))).collect();
+        assert_eq!(before["active"].display_status, "applying");
+        assert_eq!(before["queued"].display_status, "queued");
+        assert_eq!(
+            before["dependency_wait"].wait_state,
+            WaitState::DependencyBlocked
+        );
+        assert!(before["resolve_wait"].in_resolve_wait_queue);
+        for id in settled {
+            assert!(
+                before[id].terminal != TerminalState::None,
+                "{id} is settled"
+            );
+        }
+
+        state.apply_execution_event(&ExecutionEvent::Stopped);
+
+        for id in interrupted {
+            assert_eq!(
+                rrc_axes(&state, id),
+                RrcAxes {
+                    display_status: "not queued",
+                    terminal: TerminalState::None,
+                    activity: ActivityState::Idle,
+                    wait_state: WaitState::None,
+                    queue_intent: QueueIntent::NotQueued,
+                    dequeued: true,
+                    commit_phase_attempt: None,
+                    dependency_ids: Vec::new(),
+                    ordinary_eligible: false,
+                    stalled: false,
+                    skipped: false,
+                    in_resolve_wait_queue: false,
+                    in_reject_wait_queue: false,
+                    // Retained, unlike AddToQueue: reducer Apply count, the
+                    // iteration-limit diagnostic, and circuit-breaker history.
+                    ..before[id].clone()
+                },
+                "{id}: interrupted row becomes dequeued idle"
+            );
+            assert_eq!(state.apply_count(id), 2, "{id}");
+        }
+        for id in settled.iter().chain(["fresh"].iter()) {
+            assert_eq!(rrc_axes(&state, id), before[id], "{id} must be untouched");
+        }
+
+        // Reducer event evidence only: a late ApplyStarted cannot reactivate
+        // the interrupted row, which says nothing about an OS child process.
+        state.apply_execution_event(&ExecutionEvent::ApplyStarted {
+            change_id: "active".to_string(),
+            command: "apply".to_string(),
+        });
+        assert_eq!(state.display_status("active"), "not queued");
     }
 }

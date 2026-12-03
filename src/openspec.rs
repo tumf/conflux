@@ -49,6 +49,340 @@ pub struct VerificationDeclaration {
     pub completion_role: Option<String>,
 }
 
+/// Which declaration a verification defect is about, fixed where the source
+/// still knows whether an `id` was authored.
+///
+/// The key is provenance, never a judgement about the ID: an authored ID that is
+/// unstorable, or literally spelled like a fallback label (`<position 3>`,
+/// `<proposal>`), is still `Id`. `Id` deliberately carries no occurrence
+/// position, because a named identity must survive reordering; the occurrence
+/// position travels separately wherever it is needed.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum DeclarationKey {
+    /// A source defect not attributable to one declaration.
+    Proposal,
+    /// A declaration without an authored `id`, by 1-based position.
+    Position(usize),
+    /// A declaration with an authored `id`, trimmed.
+    Id(String),
+}
+
+impl DeclarationKey {
+    /// Display label: the trimmed ID, `<position N>`, or `<proposal>`.
+    pub fn label(&self) -> String {
+        match self {
+            Self::Proposal => "<proposal>".to_string(),
+            Self::Position(position) => format!("<position {position}>"),
+            Self::Id(id) => id.clone(),
+        }
+    }
+}
+
+/// The verification declarations of one readable proposal, as the
+/// execution-authoritative reader decoded them.
+///
+/// `declarations` is empty whenever `defects` is not, so a consumer that forgets
+/// to look at the defects still cannot plan a partially decoded list.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VerificationSource {
+    pub declarations: Vec<VerificationDeclaration>,
+    pub defects: Vec<VerificationSourceDefect>,
+}
+
+impl VerificationSource {
+    pub fn is_valid(&self) -> bool {
+        self.defects.is_empty()
+    }
+}
+
+/// One structural defect of a proposal's verification metadata.
+///
+/// `detail` describes shape, YAML types, and location only; it never carries a
+/// field value, a command, a YAML fragment, or the decoder's own error text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerificationSourceDefect {
+    pub key: DeclarationKey,
+    /// `0` for proposal scope, otherwise the 1-based occurrence position.
+    pub position: usize,
+    pub field: String,
+    pub detail: String,
+}
+
+/// A proposal that could not be read at all: distinct from both an invalid and
+/// an empty declaration list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerificationSourceUnavailable {
+    pub path: std::path::PathBuf,
+    pub kind: std::io::ErrorKind,
+}
+
+/// The fixed YAML type vocabulary used in source-defect details.
+fn yaml_type_name(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Sequence(_) => "sequence",
+        Value::Mapping(_) => "mapping",
+        Value::Tagged(_) => "tagged",
+    }
+}
+
+/// Declaration fields whose value must be a string (or null).
+const VERIFICATION_STRING_FIELDS: [&str; 10] = [
+    "id",
+    "requirement",
+    "phase",
+    "owner",
+    "trigger",
+    "automation",
+    "evidence",
+    "rerun",
+    "execution_class",
+    "completion_role",
+];
+
+/// Where a proposal's frontmatter block is, as one delimiter decision shared by
+/// every reader.
+///
+/// `yaml` and `body` borrow the original content: no byte is rewritten, so
+/// content identity stays over the actual file while LF and CRLF decode alike.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FrontmatterScan<'a> {
+    /// The file does not open with a delimiter line.
+    Absent,
+    /// A closed block. `yaml` ends at the closing line's start offset, so it
+    /// keeps the complete terminator of the preceding line; `body` starts after
+    /// the closing line's terminator, or at end of file.
+    Present { yaml: &'a str, body: &'a str },
+    /// An opened block with no closing delimiter line.
+    Unclosed,
+}
+
+/// Scan for the frontmatter delimiters.
+///
+/// A line terminator is LF with an optional immediately preceding CR, and may
+/// differ per line. The opening line is exactly `---` at offset zero with a
+/// terminator; the closing line is exactly `---` with a terminator or at end of
+/// file. No BOM stripping, whitespace trimming, or lone-CR terminator.
+fn scan_proposal_frontmatter(content: &str) -> FrontmatterScan<'_> {
+    let yaml_start = if content.starts_with("---\n") {
+        4
+    } else if content.starts_with("---\r\n") {
+        5
+    } else {
+        return FrontmatterScan::Absent;
+    };
+    let mut line_start = yaml_start;
+    loop {
+        let rest = &content[line_start..];
+        let (line, next_line_start) = match rest.find('\n') {
+            Some(lf) => {
+                let line = &rest[..lf];
+                (
+                    line.strip_suffix('\r').unwrap_or(line),
+                    Some(line_start + lf + 1),
+                )
+            }
+            None => (rest, None),
+        };
+        if line == "---" {
+            return FrontmatterScan::Present {
+                yaml: &content[yaml_start..line_start],
+                body: next_line_start.map_or("", |start| &content[start..]),
+            };
+        }
+        match next_line_start {
+            Some(start) => line_start = start,
+            None => return FrontmatterScan::Unclosed,
+        }
+    }
+}
+
+/// Read the verification declarations of one proposal's already-read content.
+///
+/// The execution-authoritative counterpart of the tolerant display parser: a
+/// structural defect is reported, never turned into an empty list. Detection
+/// walks the YAML value tree and stops at the first proposal-scoped defect;
+/// every declaration entry is checked, so one answer lists every entry defect.
+pub fn parse_verification_source(content: &str, _path: &Path) -> VerificationSource {
+    let proposal_defect = |field: &str, detail: String| VerificationSource {
+        declarations: Vec::new(),
+        defects: vec![VerificationSourceDefect {
+            key: DeclarationKey::Proposal,
+            position: 0,
+            field: field.to_string(),
+            detail,
+        }],
+    };
+
+    let frontmatter = match scan_proposal_frontmatter(content) {
+        FrontmatterScan::Present { yaml, .. } => yaml,
+        FrontmatterScan::Absent => return VerificationSource::default(),
+        FrontmatterScan::Unclosed => {
+            return proposal_defect(
+                "frontmatter",
+                "opened frontmatter block has no closing delimiter".to_string(),
+            )
+        }
+    };
+    let root: Value = match serde_yaml::from_str(frontmatter) {
+        Ok(root) => root,
+        Err(error) => {
+            // Location only: the decoder's message can embed values.
+            let detail = match error.location() {
+                // +1 for the opening delimiter line, so the line is file-relative.
+                Some(location) => format!(
+                    "frontmatter is not well-formed YAML at line {} column {}",
+                    location.line() + 1,
+                    location.column()
+                ),
+                None => "frontmatter is not well-formed YAML".to_string(),
+            };
+            return proposal_defect("frontmatter", detail);
+        }
+    };
+    let mapping = match &root {
+        Value::Null => return VerificationSource::default(),
+        Value::Mapping(mapping) => mapping,
+        other => {
+            return proposal_defect(
+                "frontmatter",
+                format!(
+                    "frontmatter root is a {}, expected a mapping",
+                    yaml_type_name(other)
+                ),
+            )
+        }
+    };
+    let entries = match mapping.get(Value::String("verifications".to_string())) {
+        None | Some(Value::Null) => return VerificationSource::default(),
+        Some(Value::Sequence(entries)) => entries,
+        Some(other) => {
+            return proposal_defect(
+                "verifications",
+                format!(
+                    "verifications is a {}, expected a sequence",
+                    yaml_type_name(other)
+                ),
+            )
+        }
+    };
+
+    let mut defects = Vec::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let position = index + 1;
+        let Value::Mapping(entry) = entry else {
+            defects.push(VerificationSourceDefect {
+                key: DeclarationKey::Position(position),
+                position,
+                field: "verifications".to_string(),
+                detail: format!(
+                    "declaration at position {position} is a {}, expected a mapping",
+                    yaml_type_name(entry)
+                ),
+            });
+            continue;
+        };
+        let key = match entry.get(Value::String("id".to_string())) {
+            Some(Value::String(id)) if !id.trim().is_empty() => {
+                DeclarationKey::Id(id.trim().to_string())
+            }
+            _ => DeclarationKey::Position(position),
+        };
+        let mut push = |field: &str, detail: String| {
+            defects.push(VerificationSourceDefect {
+                key: key.clone(),
+                position,
+                field: field.to_string(),
+                detail,
+            })
+        };
+        for (field, value) in entry {
+            let Some(field) = field.as_str() else {
+                push(
+                    "<non-string key>",
+                    format!(
+                        "declaration key is a {}, expected a string",
+                        yaml_type_name(field)
+                    ),
+                );
+                continue;
+            };
+            if VERIFICATION_STRING_FIELDS.contains(&field) {
+                if !matches!(value, Value::String(_) | Value::Null) {
+                    push(
+                        field,
+                        format!("{field} is a {}, expected a string", yaml_type_name(value)),
+                    );
+                }
+            } else if field == "prerequisites" {
+                match value {
+                    Value::Null => {}
+                    Value::Sequence(items) => {
+                        if let Some(item) =
+                            items.iter().find(|item| !matches!(item, Value::String(_)))
+                        {
+                            push(
+                                field,
+                                format!(
+                                    "prerequisites is a sequence containing a {}, expected a \
+                                     sequence of strings",
+                                    yaml_type_name(item)
+                                ),
+                            );
+                        }
+                    }
+                    other => push(
+                        field,
+                        format!(
+                            "prerequisites is a {}, expected a sequence of strings",
+                            yaml_type_name(other)
+                        ),
+                    ),
+                }
+            } else {
+                push(field, "unknown verification field".to_string());
+            }
+        }
+    }
+    if !defects.is_empty() {
+        return VerificationSource {
+            declarations: Vec::new(),
+            defects,
+        };
+    }
+
+    match serde_yaml::from_value::<Vec<VerificationDeclaration>>(Value::Sequence(entries.clone())) {
+        Ok(declarations) => VerificationSource {
+            declarations,
+            defects: Vec::new(),
+        },
+        // Unreachable after the shape checks above; reported without the
+        // decoder's text rather than ever becoming an empty success.
+        Err(_) => proposal_defect(
+            "verifications",
+            "verifications could not be decoded as declarations".to_string(),
+        ),
+    }
+}
+
+/// [`parse_verification_source`] over the proposal file itself.
+///
+/// A missing or unreadable file is a typed source-unavailable value, never an
+/// empty declaration list.
+pub fn read_verification_source(
+    path: &Path,
+) -> std::result::Result<VerificationSource, VerificationSourceUnavailable> {
+    let content = fs::read_to_string(path).map_err(|error| VerificationSourceUnavailable {
+        path: path.to_path_buf(),
+        kind: error.kind(),
+    })?;
+    Ok(parse_verification_source(&content, path))
+}
+
 /// Execution environment for a structured verification declaration.
 ///
 /// Only `RepositoryLocal` evidence can be produced offline from the repository
@@ -351,13 +685,20 @@ pub fn parse_proposal_metadata_from_file(path: &Path) -> ProposalMetadata {
 /// declarations as an empty dependency list.
 pub fn parse_proposal_dependencies_strict_from_file(path: &Path) -> Result<Vec<String>> {
     let content = fs::read_to_string(path)?;
-    let (frontmatter, body) = split_frontmatter(&content);
-    if content.starts_with("---\n") && frontmatter.is_none() {
-        return Err(OrchestratorError::Parse(format!(
-            "Failed to find closing frontmatter delimiter in {}",
-            path.display()
-        )));
-    }
+    parse_proposal_dependencies_strict(&content, path)
+}
+
+fn parse_proposal_dependencies_strict(content: &str, path: &Path) -> Result<Vec<String>> {
+    let (frontmatter, body) = match scan_proposal_frontmatter(content) {
+        FrontmatterScan::Present { yaml, body } => (Some(yaml), body),
+        FrontmatterScan::Absent => (None, content),
+        FrontmatterScan::Unclosed => {
+            return Err(OrchestratorError::Parse(format!(
+                "Failed to find closing frontmatter delimiter in {}",
+                path.display()
+            )))
+        }
+    };
 
     let mut dependencies = match frontmatter {
         Some(frontmatter) => {
@@ -393,19 +734,13 @@ fn parse_proposal_metadata(content: &str, path: &Path) -> ProposalMetadata {
     metadata
 }
 
+/// Display split: an absent or unclosed block falls back to reading the whole
+/// file as body. That fallback is display tolerance, never gate authority.
 fn split_frontmatter(content: &str) -> (Option<&str>, &str) {
-    if !content.starts_with("---\n") {
-        return (None, content);
+    match scan_proposal_frontmatter(content) {
+        FrontmatterScan::Present { yaml, body } => (Some(yaml), body),
+        FrontmatterScan::Absent | FrontmatterScan::Unclosed => (None, content),
     }
-
-    let remainder = &content[4..];
-    if let Some(end) = remainder.find("\n---\n") {
-        let frontmatter = &remainder[..end];
-        let body = &remainder[end + 5..];
-        return (Some(frontmatter), body);
-    }
-
-    (None, content)
 }
 
 fn parse_frontmatter_metadata(
@@ -417,10 +752,15 @@ fn parse_frontmatter_metadata(
 }
 
 pub fn parse_proposal_frontmatter_strict(content: &str, path: &Path) -> ProposalFrontmatterParse {
-    split_frontmatter(content)
-        .0
-        .map(|frontmatter| parse_frontmatter_metadata_strict(frontmatter, path))
-        .unwrap_or_default()
+    match scan_proposal_frontmatter(content) {
+        FrontmatterScan::Present { yaml, .. } => parse_frontmatter_metadata_strict(yaml, path),
+        FrontmatterScan::Absent => ProposalFrontmatterParse::default(),
+        // Structural only: no decoder text and no content is echoed.
+        FrontmatterScan::Unclosed => ProposalFrontmatterParse {
+            metadata: None,
+            diagnostics: vec!["Failed to find closing proposal frontmatter delimiter".to_string()],
+        },
+    }
 }
 
 pub fn parse_frontmatter_metadata_strict(
@@ -438,6 +778,10 @@ pub fn parse_frontmatter_metadata_strict(
             };
         }
     };
+    // An empty block or an explicit null root declares nothing.
+    if value.is_null() {
+        return ProposalFrontmatterParse::default();
+    }
 
     let mut warnings = Vec::new();
     let mut diagnostics = Vec::new();
@@ -972,6 +1316,8 @@ mod tests {
 
     #[test]
     fn test_list_changes_native_sorted_by_id() {
+        // Reads the cwd-relative changes dir; sibling tests repoint cwd.
+        let _lock = crate::test_support::cwd_lock().lock().unwrap();
         // The result should be sorted by change ID
         let result = list_changes_native().unwrap();
         if result.len() > 1 {
@@ -983,6 +1329,8 @@ mod tests {
 
     #[test]
     fn test_list_changes_native_parses_task_counts() {
+        // Reads the cwd-relative changes dir; sibling tests repoint cwd.
+        let _lock = crate::test_support::cwd_lock().lock().unwrap();
         // If there are any changes, verify they have valid task counts
         let result = list_changes_native().unwrap();
         for change in &result {
@@ -999,6 +1347,8 @@ mod tests {
 
     #[test]
     fn test_list_changes_native_integration() {
+        // Reads the cwd-relative changes dir; sibling tests repoint cwd.
+        let _lock = crate::test_support::cwd_lock().lock().unwrap();
         // Integration test: verify the function works with the actual project structure
         // This test runs in the project root where openspec/changes exists
         let result = list_changes_native();
@@ -1574,5 +1924,507 @@ references: []
 
         assert!(!should_log_progress);
         assert!(!should_log_count);
+    }
+
+    // ====================
+    // verification_declaration_integrity: the fallible verification reader
+    // ====================
+
+    const SOURCE_SENTINEL: &str = "VDI-SENTINEL-93be17";
+
+    fn source(content: &str) -> VerificationSource {
+        parse_verification_source(content, Path::new("openspec/changes/c/proposal.md"))
+    }
+
+    fn only_defect(content: &str) -> VerificationSourceDefect {
+        let parsed = source(content);
+        assert!(parsed.declarations.is_empty(), "{parsed:?}");
+        assert_eq!(parsed.defects.len(), 1, "{parsed:?}");
+        parsed.defects.into_iter().next().unwrap()
+    }
+
+    const FULL_ENTRY: &str = "  - id: gate\n    requirement: r\n    phase: pre-integration\n    owner: conflux-acceptance\n    trigger: t\n    automation: Cargo.toml\n    evidence: cargo test\n    rerun: cargo test\n    prerequisites: []\n    execution_class: repository-local\n    completion_role: change-blocking\n";
+
+    #[test]
+    fn verification_declaration_integrity_legitimately_empty_sources_have_no_defects() {
+        for content in [
+            "# Legacy proposal without frontmatter\n",
+            "---\nchange_type: implementation\n---\n# Change\n",
+            "---\nverifications:\n---\n# Change\n",
+            "---\nverifications: []\n---\n# Change\n",
+            "---\n---\n# Change\n",
+        ] {
+            let parsed = source(content);
+            assert_eq!(parsed, VerificationSource::default(), "{content:?}");
+            assert!(parsed.is_valid());
+        }
+    }
+
+    #[test]
+    fn verification_declaration_integrity_valid_declarations_decode() {
+        let parsed = source(&format!(
+            "---\nunknown_top_level: kept-as-warning\nverifications:\n{FULL_ENTRY}---\n# Change\n"
+        ));
+        assert!(parsed.is_valid(), "{parsed:?}");
+        assert_eq!(parsed.declarations.len(), 1);
+        assert_eq!(parsed.declarations[0].id.as_deref(), Some("gate"));
+        assert_eq!(parsed.declarations[0].rerun.as_deref(), Some("cargo test"));
+        // A non-required shell command is not inspected by the reader at all.
+        let shell = source(
+            "---\nverifications:\n  - id: obs\n    rerun: \"curl x | jq .\"\n    completion_role: operational-observation\n---\n",
+        );
+        assert!(shell.is_valid());
+        // Nor is a leading environment assignment.
+        let env = source("---\nverifications:\n  - id: env\n    rerun: \"A=b cargo test\"\n---\n");
+        assert!(env.is_valid());
+    }
+
+    #[test]
+    fn verification_declaration_integrity_unclosed_frontmatter_is_proposal_scoped() {
+        let defect = only_defect(&format!(
+            "---\nverifications:\n  - id: {SOURCE_SENTINEL}\n# Change body without a closing delimiter\n"
+        ));
+        assert_eq!(defect.key, DeclarationKey::Proposal);
+        assert_eq!(defect.position, 0);
+        assert_eq!(defect.field, "frontmatter");
+        assert!(defect.detail.contains("no closing delimiter"));
+    }
+
+    #[test]
+    fn verification_declaration_integrity_malformed_yaml_reports_location_only() {
+        let defect = only_defect(&format!(
+            "---\nverifications: [\n  - id: \"{SOURCE_SENTINEL}\n---\n# Change\n"
+        ));
+        assert_eq!(defect.key, DeclarationKey::Proposal);
+        assert_eq!(defect.position, 0);
+        assert_eq!(defect.field, "frontmatter");
+        assert!(defect
+            .detail
+            .starts_with("frontmatter is not well-formed YAML"));
+        assert!(
+            !defect.detail.contains(SOURCE_SENTINEL),
+            "{}",
+            defect.detail
+        );
+    }
+
+    #[test]
+    fn verification_declaration_integrity_non_mapping_root_is_a_defect() {
+        let defect = only_defect(&format!("---\n- {SOURCE_SENTINEL}\n---\n# Change\n"));
+        assert_eq!(defect.key, DeclarationKey::Proposal);
+        assert_eq!(defect.field, "frontmatter");
+        assert_eq!(
+            defect.detail,
+            "frontmatter root is a sequence, expected a mapping"
+        );
+        let scalar = only_defect(&format!("---\n{SOURCE_SENTINEL}\n---\n"));
+        assert_eq!(
+            scalar.detail,
+            "frontmatter root is a string, expected a mapping"
+        );
+    }
+
+    #[test]
+    fn verification_declaration_integrity_wrong_typed_verifications_is_a_defect() {
+        for (value, found) in [
+            ("true", "boolean"),
+            (SOURCE_SENTINEL, "string"),
+            ("{id: x}", "mapping"),
+            ("3", "number"),
+        ] {
+            let defect = only_defect(&format!("---\nverifications: {value}\n---\n"));
+            assert_eq!(defect.key, DeclarationKey::Proposal);
+            assert_eq!(defect.position, 0);
+            assert_eq!(defect.field, "verifications");
+            assert_eq!(
+                defect.detail,
+                format!("verifications is a {found}, expected a sequence")
+            );
+        }
+    }
+
+    #[test]
+    fn verification_declaration_integrity_non_mapping_entry_is_keyed_by_position() {
+        let parsed = source(&format!(
+            "---\nverifications:\n{FULL_ENTRY}  - {SOURCE_SENTINEL}\n---\n"
+        ));
+        assert!(parsed.declarations.is_empty());
+        assert_eq!(parsed.defects.len(), 1);
+        let defect = &parsed.defects[0];
+        assert_eq!(defect.key, DeclarationKey::Position(2));
+        assert_eq!(defect.position, 2);
+        assert_eq!(defect.field, "verifications");
+        assert_eq!(
+            defect.detail,
+            "declaration at position 2 is a string, expected a mapping"
+        );
+    }
+
+    #[test]
+    fn verification_declaration_integrity_wrong_typed_field_names_id_and_field() {
+        let defect = only_defect(
+            "---\nverifications:\n  - id: \" gate \"\n    rerun: [cargo, test]\n    completion_role: change-blocking\n---\n",
+        );
+        assert_eq!(defect.key, DeclarationKey::Id("gate".to_string()));
+        assert_eq!(defect.position, 1);
+        assert_eq!(defect.field, "rerun");
+        assert_eq!(defect.detail, "rerun is a sequence, expected a string");
+        assert!(!defect.detail.contains("cargo"));
+
+        let prerequisites = only_defect(&format!(
+            "---\nverifications:\n  - id: gate\n    prerequisites: {SOURCE_SENTINEL}\n---\n"
+        ));
+        assert_eq!(prerequisites.field, "prerequisites");
+        assert_eq!(
+            prerequisites.detail,
+            "prerequisites is a string, expected a sequence of strings"
+        );
+        let nested = only_defect(
+            "---\nverifications:\n  - id: gate\n    prerequisites: [ok, {a: b}]\n---\n",
+        );
+        assert!(
+            nested.detail.contains("containing a mapping"),
+            "{}",
+            nested.detail
+        );
+    }
+
+    #[test]
+    fn verification_declaration_integrity_unknown_field_is_a_defect() {
+        let defect = only_defect(&format!(
+            "---\nverifications:\n  - id: gate\n    unexpected: {SOURCE_SENTINEL}\n---\n"
+        ));
+        assert_eq!(defect.key, DeclarationKey::Id("gate".to_string()));
+        assert_eq!(defect.field, "unexpected");
+        assert_eq!(defect.detail, "unknown verification field");
+    }
+
+    #[test]
+    fn verification_declaration_integrity_every_entry_is_checked_and_keyed_by_provenance() {
+        let parsed = source(
+            "---\nverifications:\n  - rerun: [a]\n  - id: \"<position 3>\"\n    rerun: [b]\n  - id: 7\n    owner: [c]\n  - id: \"   \"\n    trigger: {d: e}\n---\n",
+        );
+        assert!(parsed.declarations.is_empty());
+        let keys: Vec<_> = parsed
+            .defects
+            .iter()
+            .map(|defect| (defect.key.clone(), defect.position, defect.field.as_str()))
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                (DeclarationKey::Position(1), 1, "rerun"),
+                (DeclarationKey::Id("<position 3>".to_string()), 2, "rerun"),
+                (DeclarationKey::Position(3), 3, "id"),
+                (DeclarationKey::Position(3), 3, "owner"),
+                (DeclarationKey::Position(4), 4, "trigger"),
+            ]
+        );
+    }
+
+    #[test]
+    fn verification_declaration_integrity_wrong_typed_other_fields_do_not_hide_declarations() {
+        let parsed = source(&format!(
+            "---\npriority: [not, a, priority]\ndependencies: 5\nverifications:\n{FULL_ENTRY}---\n"
+        ));
+        assert!(parsed.is_valid(), "{parsed:?}");
+        assert_eq!(parsed.declarations.len(), 1);
+    }
+
+    #[test]
+    fn verification_declaration_integrity_no_detail_echoes_a_value() {
+        for content in [
+            format!("---\nverifications:\n  - id: g\n    rerun: [{SOURCE_SENTINEL}]\n---\n"),
+            format!("---\nverifications:\n  - id: g\n    rerun: {{{SOURCE_SENTINEL}: 1}}\n---\n"),
+            format!("---\nverifications:\n  - id: g\n    rerun: !tag {SOURCE_SENTINEL}\n---\n"),
+            format!("---\nverifications: !!str {SOURCE_SENTINEL}\n---\n"),
+            format!("---\nverifications: \"{SOURCE_SENTINEL}\n---\n"),
+            format!("---\nverifications:\n  - {SOURCE_SENTINEL}: 1\n---\n"),
+            format!("---\nfoo: {SOURCE_SENTINEL}\n  bad: [\n---\n"),
+        ] {
+            let parsed = source(&content);
+            assert!(!parsed.defects.is_empty(), "{content:?}");
+            for defect in &parsed.defects {
+                assert!(
+                    !defect.detail.contains(SOURCE_SENTINEL),
+                    "{content:?} echoed: {}",
+                    defect.detail
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn verification_declaration_integrity_unreadable_proposal_is_typed_unavailable() {
+        let dir = TempDir::new().unwrap();
+        let missing = dir.path().join("proposal.md");
+        let error = read_verification_source(&missing).unwrap_err();
+        assert_eq!(error.kind, std::io::ErrorKind::NotFound);
+        assert_eq!(error.path, missing);
+
+        let directory = dir.path().join("dir-proposal.md");
+        fs::create_dir(&directory).unwrap();
+        assert!(read_verification_source(&directory).is_err());
+
+        fs::write(&missing, format!("---\nverifications:\n{FULL_ENTRY}---\n")).unwrap();
+        let read = read_verification_source(&missing).unwrap();
+        assert_eq!(read.declarations.len(), 1);
+    }
+
+    #[test]
+    fn verification_declaration_integrity_display_parser_is_unchanged() {
+        // The tolerant display API keeps its existing behavior for its callers.
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("proposal.md");
+        fs::write(
+            &path,
+            "---\nverifications:\n  - id: g\n    rerun: [cargo, test]\n---\n",
+        )
+        .unwrap();
+        assert!(parse_proposal_metadata_from_file(&path)
+            .verifications
+            .is_empty());
+    }
+
+    #[test]
+    fn verification_declaration_integrity_key_serializes_adjacently_tagged() {
+        assert_eq!(
+            serde_json::to_value(DeclarationKey::Proposal).unwrap(),
+            serde_json::json!({"kind": "proposal"})
+        );
+        assert_eq!(
+            serde_json::to_value(DeclarationKey::Position(3)).unwrap(),
+            serde_json::json!({"kind": "position", "value": 3})
+        );
+        assert_eq!(
+            serde_json::to_value(DeclarationKey::Id("gate".to_string())).unwrap(),
+            serde_json::json!({"kind": "id", "value": "gate"})
+        );
+        assert_eq!(DeclarationKey::Proposal.label(), "<proposal>");
+        assert_eq!(DeclarationKey::Position(3).label(), "<position 3>");
+        assert_eq!(
+            DeclarationKey::Id("<position 3>".into()).label(),
+            "<position 3>"
+        );
+    }
+    // ====================
+    // verification_frontmatter_line_endings: one delimiter scanner for LF/CRLF
+    // ====================
+
+    const LINE_ENDINGS_PROPOSAL: &str = "---\nchange_type: implementation\npriority: high\ndependencies:\n  - dep-a\nreferences:\n  - src/openspec.rs\nverifications:\n  - id: gate\n    requirement: r\n    phase: pre-integration\n    rerun: cargo test\n    prerequisites: []\n    execution_class: repository-local\n    completion_role: change-blocking\n  - id: second\n    rerun: cargo build\n---\n# Change\n\n## Dependencies\n\n- body-dep\n";
+
+    fn crlf(content: &str) -> String {
+        content.replace('\n', "\r\n")
+    }
+
+    /// Every other line CRLF, the rest LF.
+    fn mixed(content: &str) -> String {
+        content
+            .split_inclusive('\n')
+            .enumerate()
+            .map(|(index, line)| {
+                if index % 2 == 0 {
+                    line.replace('\n', "\r\n")
+                } else {
+                    line.to_string()
+                }
+            })
+            .collect()
+    }
+
+    fn line_ending_variants(content: &str) -> [(&'static str, String); 3] {
+        [
+            ("lf", content.to_string()),
+            ("crlf", crlf(content)),
+            ("mixed", mixed(content)),
+        ]
+    }
+
+    fn strict_dependencies(content: &str) -> Result<Vec<String>> {
+        parse_proposal_dependencies_strict(content, Path::new("openspec/changes/c/proposal.md"))
+    }
+
+    #[test]
+    fn verification_frontmatter_line_endings_variants_share_metadata_and_declarations() {
+        let path = Path::new("openspec/changes/c/proposal.md");
+        let lf_source = source(LINE_ENDINGS_PROPOSAL);
+        assert_eq!(lf_source.declarations.len(), 2, "{lf_source:?}");
+        assert!(lf_source.is_valid());
+        let lf_strict = parse_proposal_frontmatter_strict(LINE_ENDINGS_PROPOSAL, path);
+        assert!(lf_strict.diagnostics.is_empty(), "{lf_strict:?}");
+        let lf_display = parse_proposal_metadata(LINE_ENDINGS_PROPOSAL, path);
+        assert_eq!(lf_display.dependencies, vec!["dep-a".to_string()]);
+        assert_eq!(lf_display.verifications.len(), 2);
+
+        for (label, content) in line_ending_variants(LINE_ENDINGS_PROPOSAL) {
+            assert_eq!(source(&content), lf_source, "{label}");
+            let strict = parse_proposal_frontmatter_strict(&content, path);
+            assert_eq!(strict, lf_strict, "{label}");
+            assert_eq!(
+                parse_proposal_metadata(&content, path),
+                lf_display,
+                "{label}"
+            );
+            assert_eq!(
+                strict_dependencies(&content).unwrap(),
+                vec!["dep-a".to_string()],
+                "{label}"
+            );
+        }
+        // Equivalent decoding does not mean equivalent bytes.
+        assert_ne!(LINE_ENDINGS_PROPOSAL, crlf(LINE_ENDINGS_PROPOSAL));
+    }
+
+    #[test]
+    fn verification_frontmatter_line_endings_slices_borrow_the_original_bytes() {
+        let content = "---\r\nkey: a\nother: \"x\r\ny\"\r\n---\r\n# Body\r\nline\n";
+        let FrontmatterScan::Present { yaml, body } = scan_proposal_frontmatter(content) else {
+            panic!("a CRLF block is present");
+        };
+        assert_eq!(yaml, "key: a\nother: \"x\r\ny\"\r\n");
+        assert_eq!(body, "# Body\r\nline\n");
+        // The slices are views into the input, ending at the closing line start.
+        let base = content.as_ptr() as usize;
+        assert_eq!(yaml.as_ptr() as usize - base, 5);
+        assert_eq!(
+            yaml.as_ptr() as usize - base + yaml.len(),
+            content.find("---\r\n# Body").unwrap()
+        );
+        assert_eq!(body.as_ptr() as usize - base, content.len() - body.len());
+
+        let lf = "---\nkey: a\n---\nbody";
+        assert_eq!(
+            scan_proposal_frontmatter(lf),
+            FrontmatterScan::Present {
+                yaml: "key: a\n",
+                body: "body"
+            }
+        );
+    }
+
+    #[test]
+    fn verification_frontmatter_line_endings_empty_and_eof_blocks_are_present() {
+        for (content, yaml, body) in [
+            ("---\n---\n# Change\n", "", "# Change\n"),
+            ("---\r\n---\r\n# Change\r\n", "", "# Change\r\n"),
+            ("---\r\n---\n# Change\n", "", "# Change\n"),
+            ("---\n---", "", ""),
+            ("---\r\n---", "", ""),
+            ("---\r\nkey: a\r\n---", "key: a\r\n", ""),
+            ("---\nkey: a\r\n---", "key: a\r\n", ""),
+        ] {
+            assert_eq!(
+                scan_proposal_frontmatter(content),
+                FrontmatterScan::Present { yaml, body },
+                "{content:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn verification_frontmatter_line_endings_unclosed_and_unsupported_delimiters() {
+        for unclosed in [
+            "---\r\nverifications:\r\n  - id: gate\r\n# Change\r\n",
+            "---\r\n",
+            "---\n",
+            // An isolated CR is not a terminator, so these never close.
+            "---\r\nkey: a\r\n---\r",
+            "---\r\nkey: a\r\n---\r\r\nbody\r\n",
+            "---\r\nkey: a\r\n --- \r\nbody\r\n",
+        ] {
+            assert_eq!(
+                scan_proposal_frontmatter(unclosed),
+                FrontmatterScan::Unclosed,
+                "{unclosed:?}"
+            );
+        }
+        for absent in [
+            "# No frontmatter\r\n",
+            "---",
+            "---\rkey: a\r---\r",
+            "\u{feff}---\r\nkey: a\r\n---\r\n",
+            " ---\r\nkey: a\r\n---\r\n",
+            "--- \r\nkey: a\r\n---\r\n",
+        ] {
+            assert_eq!(
+                scan_proposal_frontmatter(absent),
+                FrontmatterScan::Absent,
+                "{absent:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn verification_frontmatter_line_endings_crlf_unclosed_is_invalid_never_absent() {
+        let path = Path::new("openspec/changes/c/proposal.md");
+        let content = crlf("---\nverifications:\n  - id: gate\n    rerun: cargo test\n# Change\n");
+        let defect = only_defect(&content);
+        assert_eq!(defect.key, DeclarationKey::Proposal);
+        assert_eq!(defect.field, "frontmatter");
+        assert_eq!(
+            defect.detail,
+            "opened frontmatter block has no closing delimiter"
+        );
+        let strict = parse_proposal_frontmatter_strict(&content, path);
+        assert!(strict.metadata.is_none());
+        assert_eq!(
+            strict.diagnostics,
+            vec!["Failed to find closing proposal frontmatter delimiter".to_string()]
+        );
+        let error = strict_dependencies(&content).unwrap_err().to_string();
+        assert!(
+            error.contains("Failed to find closing frontmatter delimiter"),
+            "{error}"
+        );
+        assert!(!error.contains("gate"), "{error}");
+    }
+
+    #[test]
+    fn verification_frontmatter_line_endings_typed_defect_keys_match_across_endings() {
+        let lf = "---\nverifications:\n  - id: gate\n    rerun: [cargo, test]\n  - owner: 7\n---\n# Change\n";
+        let expected = source(lf);
+        assert_eq!(expected.defects.len(), 2, "{expected:?}");
+        assert_eq!(expected.defects[0].key, DeclarationKey::Id("gate".into()));
+        assert_eq!(expected.defects[1].key, DeclarationKey::Position(2));
+        for (label, content) in line_ending_variants(lf) {
+            assert_eq!(source(&content), expected, "{label}");
+        }
+        // Malformed YAML keeps the same file-relative location.
+        let malformed = "---\nkey: a\nverifications: [\n---\n";
+        let expected = only_defect(malformed);
+        for (label, content) in line_ending_variants(malformed) {
+            assert_eq!(only_defect(&content), expected, "{label}");
+        }
+    }
+
+    #[test]
+    fn verification_frontmatter_line_endings_empty_and_null_roots_are_empty_metadata() {
+        let path = Path::new("openspec/changes/c/proposal.md");
+        let body = "# Change\n\n## Dependencies\n\n- body-dep\n";
+        for block in ["---\n---\n", "---\n~\n---\n", "---\nnull\n---\n"] {
+            for (label, content) in line_ending_variants(&format!("{block}{body}")) {
+                assert!(source(&content).is_valid(), "{label} {content:?}");
+                assert!(source(&content).declarations.is_empty());
+                let strict = parse_proposal_frontmatter_strict(&content, path);
+                assert_eq!(
+                    strict,
+                    ProposalFrontmatterParse::default(),
+                    "{label} {content:?}"
+                );
+                assert_eq!(
+                    strict_dependencies(&content).unwrap(),
+                    vec!["body-dep".to_string()],
+                    "{label} {content:?}: body fallback"
+                );
+                let display = parse_proposal_metadata(&content, path);
+                assert!(display.warnings.is_empty(), "{label}");
+                assert_eq!(display.dependencies, vec!["body-dep".to_string()]);
+            }
+        }
+        // Absent frontmatter keeps the body fallback too.
+        assert_eq!(
+            strict_dependencies(&crlf(body)).unwrap(),
+            vec!["body-dep".to_string()]
+        );
     }
 }

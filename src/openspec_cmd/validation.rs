@@ -419,11 +419,11 @@ pub(super) fn count_tasks(content: &str) -> (u32, u32) {
     let mut section = TaskSectionKind::Active;
     let mut completed = 0u32;
     let mut total = 0u32;
-    let mut fences = crate::task_parser::FenceTracker::default();
+    let (fenced, _) = crate::task_parser::fenced_lines(content);
 
-    for line in content.lines() {
+    for (line, is_fenced) in content.lines().zip(fenced) {
         // Fenced literals (e.g. recovered acceptance notes) are inert content.
-        if fences.observe(line) {
+        if is_fenced {
             continue;
         }
         if line.starts_with("##") {
@@ -497,22 +497,27 @@ fn validate_verification_declarations(
 ) -> (Vec<String>, Vec<String>) {
     let parsed =
         crate::openspec::parse_proposal_frontmatter_strict(proposal_content, proposal_file);
-    let mut errors = parsed
-        .diagnostics
-        .into_iter()
-        .map(|diagnostic| {
-            format!(
-                "{}: proposal.md verification metadata: {}",
-                change_id, diagnostic
-            )
-        })
-        .collect::<Vec<_>>();
+    // The same fallible reader `verify` and native Acceptance use. When it
+    // reports structural defects, those are what this proposal's metadata
+    // errors are: the raw decoder diagnostics would duplicate them and may echo
+    // values, so they are not pushed for this proposal.
+    let source = crate::openspec::parse_verification_source(proposal_content, proposal_file);
+    let mut errors = if source.is_valid() {
+        parsed
+            .diagnostics
+            .into_iter()
+            .map(|diagnostic| {
+                format!(
+                    "{}: proposal.md verification metadata: {}",
+                    change_id, diagnostic
+                )
+            })
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
     let mut warnings = Vec::new();
-    let verifications = parsed
-        .metadata
-        .map(|metadata| metadata.verifications)
-        .unwrap_or_default();
-    let mut ids = HashSet::new();
+    let verifications = source.declarations.clone();
     let mut has_pre_integration = false;
 
     for verification in &verifications {
@@ -546,15 +551,6 @@ fn validate_verification_declarations(
                 ));
             }
             Some(_) => {}
-        }
-        if let Some(id) = verification
-            .id
-            .as_deref()
-            .filter(|id| !id.trim().is_empty())
-        {
-            if !ids.insert(id) {
-                errors.push(format!("{}: duplicate verification id '{}'", change_id, id));
-            }
         }
         match verification.phase.as_deref() {
             Some("pre-integration") => {
@@ -590,6 +586,30 @@ fn validate_verification_declarations(
             } else {
                 errors.push(message);
             }
+        }
+    }
+
+    // The shared source-to-plan path Acceptance and `cflx openspec verify` use.
+    // Conditions the per-field checks above already report — each naming the
+    // verification and the field — are not repeated: a missing ID or command,
+    // and role conflicts. Duplicate IDs are *not* suppressed: the planner's
+    // per-occurrence defect uses the trimmed ID, which is the identity every
+    // other consumer collides on. What this adds is that source metadata
+    // defects, and a required declaration whose command or automation the
+    // runtime cannot supervise, fail here, before Apply, instead of silently
+    // leaving the Acceptance allowlist. Non-required declarations never
+    // produce a planner defect.
+    const REPORTED_ABOVE: [&str; 3] = [
+        "declaration_missing_id",
+        "declaration_missing_command",
+        "declaration_role_conflict",
+    ];
+    for defect in
+        crate::orchestration::acceptance::execution_manifest::plan_verification_source(&source)
+            .defects
+    {
+        if !REPORTED_ABOVE.contains(&defect.code.as_str()) {
+            errors.push(format!("{}: {}", change_id, defect.summary()));
         }
     }
 
@@ -1626,7 +1646,13 @@ pub(super) fn validate_tasks_content(
 
     let mut last_checkbox_line_num: Option<usize> = None;
     let mut pending_behavior_task_without_verification: Option<usize> = None;
-    let mut fences = crate::task_parser::FenceTracker::default();
+    let (fenced, unclosed_fence_line) = crate::task_parser::fenced_lines(content);
+    if let Some(line_num) = unclosed_fence_line {
+        errors.push(format!(
+            "{}: tasks.md:{}: Unclosed code fence: opened here and never closed; lines from here to the end of the file are read as ordinary task lines",
+            change_id, line_num
+        ));
+    }
 
     // Linkage is enforced only for behavior-changing proposals that already
     // declare structured verification roles.
@@ -1640,7 +1666,7 @@ pub(super) fn validate_tasks_content(
 
         // Fenced literals (e.g. recovered acceptance notes) are untrusted historical
         // content, never headings, tasks, or verification declarations.
-        if fences.observe(line) {
+        if fenced[i] {
             continue;
         }
 

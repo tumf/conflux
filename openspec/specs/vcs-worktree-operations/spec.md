@@ -190,9 +190,7 @@ If the branch does not exist or deletion fails, the worktree deletion MUST still
 - 無効な参照（base commit / branch が存在しない）
 - 権限エラー
 
-`git worktree add` が既存パス起因で失敗した場合、システムは worktree 一覧に該当パスが存在しないことを確認できたときに限り、`git worktree prune` を実行し、1 回だけ再試行しなければならない（MUST）。
-
-再試行後も失敗した場合、システムは元のエラーと分類結果の両方をログに残さなければならない（MUST）。
+On a path collision, worktree-add recovery MUST return the original classified failure with the destination and a diagnostic that no cleanup was attempted. It MUST NOT prune, unlink, recursively remove, move, overwrite or retry the destination, regardless of registration or apparent ownership. Inspection failure or a changed path is not authorization. Preserve original and retry diagnostics for separately authorized existing-branch attach failures.
 
 #### Scenario: 既存パスの失敗は分類される
 - **GIVEN** `git worktree add` が「path already exists」相当の stderr を返す
@@ -218,18 +216,15 @@ If the branch does not exist or deletion fails, the worktree deletion MUST still
 - **THEN** 原因は「権限エラー」として分類される
 - **AND** 分類結果が診断ログに含まれる
 
-#### Scenario: 既存パスで stale な worktree の場合は prune + 再試行
-- **GIVEN** worktree パスが存在するが `git worktree list` に登録されていない
-- **AND** `git worktree add` が既存パス起因で失敗する
-- **WHEN** worktree 作成が再試行される
-- **THEN** `git worktree prune` が実行される
-- **AND** `git worktree add` は 1 回だけ再試行される
+#### Scenario: An unregistered destination is not ours to remove
+- **GIVEN** Git reports a path collision at an unregistered destination containing unrelated files
+- **WHEN** Conflux handles the failed add
+- **THEN** it reports the path and original classified error, makes no cleanup or retry attempt, and leaves every entry intact
 
-#### Scenario: 再試行が失敗した場合は元のエラーも保持する
-- **GIVEN** `git worktree add` が既存パス起因で失敗する
-- **AND** prune 後の再試行も失敗する
-- **WHEN** エラーが記録される
-- **THEN** 元のエラーと分類結果が両方ログに含まれる
+#### Scenario: A collision cannot authorize recovery based on path type or metadata
+- **GIVEN** Git reports a collision for a registered path, regular file, directory or symbolic link, or registration cannot be determined
+- **WHEN** the failure is handled
+- **THEN** the same refusal applies without touching the entry, link target or worktree registry
 
 ### Requirement: Worktree teardown script execution
 
@@ -421,3 +416,62 @@ Safety-critical target facts MUST be re-observed after teardown and immediately 
 **When**: It requests ordinary deletion or submits dirty-discard, commits-ahead-discard, force, teardown-skip, path, or branch parameters
 **Then**: Ordinary deletion is refused by the applicable safety guard or the unsafe request shape is rejected
 **And**: The worktree and branch are retained
+
+### Requirement: Worktree discovery never deletes unrelated or unmerged work
+
+Looking up the existing worktree of a change MUST match a worktree only when its
+branch is exactly the change's sanitized branch name, or is a legacy
+`ws-<change id>-<suffix>` branch whose suffix is at least seven hexadecimal
+digits. A branch that merely starts with `ws-` MUST be treated as its own change
+id. When a lookup returns one worktree path for a change, a worktree on the
+change's exact branch MUST win over legacy candidates regardless of listing
+order; with no exact match, a single legacy candidate MAY be returned, and two
+or more legacy candidates MUST be treated as ambiguous and none returned.
+Discovery MUST NOT remove a worktree or delete a branch whose branch name is
+not the change's own branch; it MUST leave such worktrees in place and report
+them in the log. When the change's own worktree is inconsistent and discovery
+cleans it up, it MUST NOT remove a worktree that holds uncommitted tracked
+changes or untracked files (ignored files do not count), or whose state cannot
+be read, and it MUST delete the branch only when its current tip is proven to
+be contained in the base branch and the ref still points at that tip; being
+merged into a configured upstream is not sufficient, and any branch whose
+containment in base cannot be proven MUST be kept.
+
+#### Scenario: A ws-prefixed change is not the same change
+
+- **GIVEN** changes `reconnect` and `ws-reconnect` each have a worktree with an unmerged commit
+- **WHEN** the existing worktree of `reconnect` is looked up
+- **THEN** the `reconnect` worktree is returned
+- **AND** the `ws-reconnect` worktree and branch still exist
+
+#### Scenario: A ws-prefixed change finds its own worktree
+
+- **GIVEN** change `ws-x` has a worktree on branch `ws-x`
+- **WHEN** the existing worktree of `ws-x` is looked up
+- **THEN** that worktree is returned
+
+#### Scenario: Legacy worktrees are left in place
+
+- **GIVEN** change `foo` has a current worktree and a legacy `ws-foo-abcdef12` worktree with an unmerged commit and an untracked file
+- **WHEN** the existing worktree of `foo` is looked up
+- **THEN** the current worktree is returned
+- **AND** the legacy worktree, its file, and its branch remain
+
+#### Scenario: Exact branch wins regardless of listing order
+
+- **GIVEN** worktrees on branches `foo` and `ws-foo-abcdef12` both exist
+- **WHEN** the worktree path of `foo` is looked up, with the legacy worktree listed first or last
+- **THEN** the `foo` worktree is returned in both orders
+
+#### Scenario: Ambiguous legacy candidates are not chosen
+
+- **GIVEN** only worktrees on `ws-foo-abcdef12` and `ws-foo-1234567` exist for `foo`
+- **WHEN** the worktree path of `foo` is looked up
+- **THEN** no worktree is returned
+
+#### Scenario: Cleanup keeps commits base does not contain
+
+- **GIVEN** the change's own worktree is inconsistent and its branch has commits the base branch does not contain
+- **AND** the branch was pushed with an upstream, so it is merged into that upstream
+- **WHEN** discovery cleans it up
+- **THEN** the branch is kept

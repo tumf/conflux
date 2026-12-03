@@ -30,6 +30,7 @@ use crate::orchestration::{
     run_rejection_review, RejectionReviewVerdict,
 };
 use crate::task_parser;
+use crate::tui::queue::StopAdmission;
 use crate::vcs::WorkspaceStatus;
 
 use super::acceptance_state::{
@@ -228,6 +229,30 @@ mod tests {
     use std::fs;
     use std::process::Command;
     use tempfile::TempDir;
+
+    #[test]
+    fn archive_entry_match_dispatch_entry() {
+        for (entry, expected) in [
+            ("2026-10-01-add-auth", false),
+            ("auth", true),
+            ("2026-10-01-auth", true),
+        ] {
+            let workspace = TempDir::new().unwrap();
+            let dir = workspace
+                .path()
+                .join("openspec/changes/archive")
+                .join(entry);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("proposal.md"), "# Test").unwrap();
+
+            let found =
+                archived_dirty_repair_candidate_from_unmerged_workspace("auth", workspace.path());
+            assert_eq!(found.is_some(), expected, "archive entry {entry}");
+            if let Some(change) = found {
+                assert_eq!(change.id, "auth");
+            }
+        }
+    }
 
     /// How the parallel run boundary reports an Apply-stage error.
     ///
@@ -1392,7 +1417,7 @@ fn archived_dirty_repair_candidate_from_unmerged_workspace(
     }
 
     let archive_dir = workspace_path.join("openspec/changes/archive");
-    let archive_entry = find_archive_entry_path(change_id, &archive_dir)?;
+    let archive_entry = crate::archive_layout::find_valid_archive_entry(change_id, &archive_dir)?;
     if !archive_entry.join("proposal.md").exists() {
         return None;
     }
@@ -1415,22 +1440,6 @@ fn archived_dirty_repair_candidate_from_unmerged_workspace(
         dependencies,
         metadata,
     })
-}
-
-fn find_archive_entry_path(change_id: &str, archive_dir: &Path) -> Option<std::path::PathBuf> {
-    if !archive_dir.exists() {
-        return None;
-    }
-
-    std::fs::read_dir(archive_dir)
-        .ok()?
-        .filter_map(|entry| entry.ok())
-        .find(|entry| {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            (name == change_id || name.ends_with(&format!("-{change_id}"))) && entry.path().is_dir()
-        })
-        .map(|entry| entry.path())
 }
 
 fn should_run_apply(skip_apply_once: &mut bool) -> bool {
@@ -1464,10 +1473,36 @@ impl ParallelExecutor {
     /// consumes its mark and emits `ChangeDequeued`, and a terminal state emits
     /// an explanatory log without touching reducer intent. `stage` only labels
     /// the diagnostics.
-    async fn admission_gates_reject(&self, change_id: &str, stage: &str) -> bool {
+    ///
+    /// The stop marker is read and disposed of in one queue operation, made
+    /// while the reducer read guard is held: an acknowledged marker (its stop
+    /// already settled into reducer state) is released only when that same
+    /// read shows the row re-admitted; every other marker is consumed and
+    /// refuses dispatch exactly as before. The guard is dropped before any
+    /// event is sent, because the event forwarder needs the reducer write lock.
+    pub(in crate::parallel) async fn admission_gates_reject(
+        &self,
+        change_id: &str,
+        stage: &str,
+    ) -> bool {
         if let Some(ref queue) = self.dynamic_queue {
-            if queue.is_stopped(change_id).await {
-                queue.clear_stopped(change_id).await;
+            let disposition = match &self.shared_orchestrator_state {
+                Some(shared) => {
+                    // Awaited, never attempted: see the terminal gate below.
+                    let guard = shared.read().await;
+                    let eligible = guard.is_ordinary_queue_eligible(change_id);
+                    queue.settle_stop_at_admission(change_id, eligible).await
+                }
+                None => queue.settle_stop_at_admission(change_id, false).await,
+            };
+            if disposition == StopAdmission::Released {
+                debug!(
+                    change_id = %change_id,
+                    stage,
+                    "Released an acknowledged stop marker for a re-admitted change"
+                );
+            }
+            if disposition == StopAdmission::Refused {
                 info!("Change '{}' stopped {}", change_id, stage);
                 send_event(
                     &self.event_tx,
@@ -1656,13 +1691,13 @@ impl ParallelExecutor {
         let force_recreate = self.force_recreate_worktree.remove(&change_id);
         if force_recreate {
             info!(
-                "Dispatching '{}' with forced fresh workspace recreation after dependency resolution",
+                "Dependency resolved: checking existing workspace for {}",
                 change_id
             );
             send_event(
                 &self.event_tx,
                 ParallelEvent::Log(LogEntry::info(format!(
-                    "Dependency resolved: forcing fresh workspace for {}",
+                    "Dependency resolved: checking existing workspace for {}",
                     change_id
                 ))),
             )

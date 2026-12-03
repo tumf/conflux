@@ -33,6 +33,9 @@ fn gate(id: &str) -> ManifestGate {
     ManifestGate {
         verification_id: id.to_string(),
         argv: vec!["cargo".to_string(), "test".to_string(), id.to_string()],
+        env_names: Vec::new(),
+        env_binding_digest: empty_env_binding_digest(),
+        env: EnvBindings::default(),
         cwd: ".".to_string(),
         automation_path: "src/orchestration/acceptance.rs".to_string(),
         automation_blob_oid: "b".repeat(40),
@@ -74,6 +77,7 @@ fn manifest(change_id: &str, gates: Vec<ManifestGate>) -> AcceptanceExecutionMan
         },
         executable_identity: "3".repeat(64),
         gates,
+        declaration_defects: Vec::new(),
         created_at: chrono::Utc::now(),
         absolute_deadline_secs: 3600,
         work_budget_secs: 3570,
@@ -106,13 +110,6 @@ fn acceptance_execution_boundary_selects_only_eligible_declarations() {
             "gh workflow run ci",
         ),
         declaration(
-            "deployed-check",
-            "pre-integration",
-            "deployed-service",
-            "change-blocking",
-            "curl https://example.invalid",
-        ),
-        declaration(
             "not-blocking",
             "pre-integration",
             "repository-local",
@@ -120,18 +117,19 @@ fn acceptance_execution_boundary_selects_only_eligible_declarations() {
             "cargo test other --lib",
         ),
         declaration(
-            "shell-pipeline",
+            "observation-pipeline",
             "pre-integration",
             "repository-local",
-            "change-blocking",
+            "operational-observation",
             "cargo test | tee out.log",
         ),
     ];
 
-    let gates = eligible_gates(&declarations);
+    let plan = plan_declared_gates(&declarations);
 
+    assert!(plan.is_valid(), "{:?}", plan.defects);
     assert_eq!(
-        gates
+        plan.gates
             .iter()
             .map(|gate| gate.verification_id.as_str())
             .collect::<Vec<_>>(),
@@ -157,8 +155,9 @@ fn acceptance_execution_boundary_empty_allowlist_is_a_valid_boundary() {
     );
 }
 
-/// Gates are ordered by verification ID and duplicates collapse, so the same
-/// declarations always hash the same way regardless of authoring order.
+/// Gates are ordered by verification ID, so the same declarations always hash
+/// the same way regardless of authoring order. (Duplicates no longer collapse:
+/// they are `declaration_duplicate_id` defects.)
 #[test]
 fn acceptance_execution_boundary_gate_order_is_canonical() {
     let declarations = vec![
@@ -176,19 +175,12 @@ fn acceptance_execution_boundary_gate_order_is_canonical() {
             "change-blocking",
             "cargo test alpha --lib",
         ),
-        declaration(
-            "alpha",
-            "pre-integration",
-            "repository-local",
-            "change-blocking",
-            "cargo test alpha --lib",
-        ),
     ];
 
-    let gates = eligible_gates(&declarations);
+    let plan = plan_declared_gates(&declarations);
 
     assert_eq!(
-        gates
+        plan.gates
             .iter()
             .map(|gate| gate.verification_id.as_str())
             .collect::<Vec<_>>(),
@@ -889,4 +881,573 @@ fn acceptance_execution_boundary_change_input_digest_resists_concatenation() {
     ];
 
     assert_ne!(digest_change_inputs(&split), digest_change_inputs(&joined));
+}
+
+// ============================================================================
+// Shared declaration planner: required declarations fail closed
+// ============================================================================
+
+fn required(id: &str, command: &str) -> VerificationDeclaration {
+    declaration(
+        id,
+        "pre-integration",
+        "repository-local",
+        "change-blocking",
+        command,
+    )
+}
+
+/// The single defect a one-declaration plan produced, with no gate beside it.
+fn only_defect(declarations: &[VerificationDeclaration]) -> DeclarationDefect {
+    let plan = plan_declared_gates(declarations);
+    assert!(
+        plan.gates.is_empty(),
+        "an invalid required manifest offers no gate: {:?}",
+        plan.gates
+    );
+    assert_eq!(plan.defects.len(), 1, "{:?}", plan.defects);
+    plan.defects.into_iter().next().unwrap()
+}
+
+#[test]
+fn required_verification_fail_closed_valid_required_declaration_is_one_gate() {
+    let plan = plan_declared_gates(&[required("gate", "cargo test focused --lib")]);
+
+    assert!(plan.is_valid());
+    assert_eq!(plan.defects, Vec::new());
+    assert_eq!(plan.gates.len(), 1);
+    assert_eq!(plan.gates[0].verification_id, "gate");
+    assert_eq!(
+        plan.gates[0].argv,
+        vec!["cargo", "test", "focused", "--lib"]
+    );
+}
+
+#[test]
+fn required_verification_fail_closed_shell_syntax_is_a_typed_defect() {
+    for (command, construct) in [
+        ("cargo test | tee out.log", "'|' at character offset 11"),
+        ("cargo test && cargo clippy", "'&' at character offset 11"),
+        ("cargo test; cargo clippy", "';' at character offset 10"),
+        ("cargo test > out.log", "'>' at character offset 11"),
+        ("cargo test $(echo focused)", "'$' at character offset 11"),
+        ("cargo test 'focused", "unbalanced quote"),
+    ] {
+        let defect = only_defect(&[required("gate", command)]);
+        assert_eq!(defect.code, "declaration_shell_syntax", "{command}");
+        assert_eq!(defect.field, "rerun", "{command}");
+        assert_eq!(defect.verification_id, "gate");
+        assert_eq!(defect.position, 1);
+        assert!(
+            defect.detail.contains(construct),
+            "{command}: detail must name the construct: {}",
+            defect.detail
+        );
+        assert!(
+            !defect.detail.contains(command),
+            "the detail must not echo the command: {}",
+            defect.detail
+        );
+    }
+}
+
+#[test]
+fn required_verification_fail_closed_evidence_source_is_named_when_rerun_is_absent() {
+    let mut declaration = required("gate", "cargo test | tee out.log");
+    declaration.rerun = None;
+
+    let defect = only_defect(&[declaration]);
+
+    assert_eq!(defect.code, "declaration_shell_syntax");
+    assert_eq!(defect.field, "evidence");
+}
+
+#[test]
+fn required_verification_fail_closed_empty_command_is_a_typed_defect() {
+    let defect = only_defect(&[required("gate", "   ")]);
+
+    assert_eq!(defect.code, "declaration_missing_command");
+    assert_eq!(defect.field, "rerun");
+}
+
+#[test]
+fn required_verification_fail_closed_missing_automation_is_a_typed_defect() {
+    for automation in [None, Some(""), Some("/etc/passwd"), Some("../outside.rs")] {
+        let mut declaration = required("gate", "cargo test --lib");
+        declaration.automation = automation.map(str::to_string);
+
+        let defect = only_defect(&[declaration]);
+
+        assert_eq!(
+            defect.code, "declaration_missing_automation",
+            "{automation:?}"
+        );
+        assert_eq!(defect.field, "automation");
+    }
+}
+
+#[test]
+fn required_verification_fail_closed_identity_defects_name_the_position() {
+    let mut missing = required("ignored", "cargo test --lib");
+    missing.id = None;
+    let defect = only_defect(&[missing]);
+    assert_eq!(defect.code, "declaration_missing_id");
+    assert_eq!(defect.field, "id");
+    assert_eq!(defect.verification_id, "<position 1>");
+
+    let defect = only_defect(&[required("../escape", "cargo test --lib")]);
+    assert_eq!(defect.code, "declaration_unstorable_id");
+    assert_eq!(defect.field, "id");
+}
+
+#[test]
+fn required_verification_fail_closed_duplicate_ids_are_reported_not_deduplicated() {
+    let identical = vec![
+        required("gate", "cargo test --lib"),
+        required("gate", "cargo test --lib"),
+    ];
+    let different = vec![
+        required("gate", "cargo test --lib"),
+        required("other", "cargo test other --lib"),
+        required("gate", "cargo test something-else --lib"),
+    ];
+
+    for (declarations, positions) in [(identical, "1, 2"), (different, "1, 3")] {
+        let plan = plan_declared_gates(&declarations);
+        assert!(
+            plan.gates.is_empty(),
+            "no gate may survive an invalid required manifest: {:?}",
+            plan.gates
+        );
+        let duplicates: Vec<_> = plan
+            .defects
+            .iter()
+            .filter(|defect| defect.code == "declaration_duplicate_id")
+            .collect();
+        assert_eq!(duplicates.len(), 2, "every occurrence is a defect");
+        for defect in duplicates {
+            assert_eq!(defect.verification_id, "gate");
+            assert_eq!(defect.field, "id");
+            assert!(
+                defect.detail.contains(&format!("positions {positions}")),
+                "{}",
+                defect.detail
+            );
+        }
+        assert_eq!(plan.defects.len(), 2, "{:?}", plan.defects);
+    }
+}
+
+#[test]
+fn required_verification_fail_closed_non_required_declarations_are_never_evaluated() {
+    let mut legacy = declaration(
+        "legacy",
+        "pre-integration",
+        "repository-local",
+        "change-blocking",
+        "cargo test | tee legacy.log",
+    );
+    legacy.execution_class = None;
+    legacy.completion_role = None;
+    let observation = declaration(
+        "observation",
+        "post-integration",
+        "deployed-service",
+        "operational-observation",
+        "curl https://example.invalid/$PATH | jq .",
+    );
+
+    let mixed = plan_declared_gates(&[required("gate", "cargo test --lib"), observation.clone()]);
+    assert!(mixed.is_valid(), "{:?}", mixed.defects);
+    assert_eq!(mixed.gates.len(), 1);
+
+    let only_non_required = plan_declared_gates(&[legacy, observation]);
+    assert!(
+        only_non_required.is_valid(),
+        "{:?}",
+        only_non_required.defects
+    );
+    assert!(only_non_required.gates.is_empty());
+    assert!(plan_declared_gates(&[]).is_valid());
+}
+
+#[test]
+fn required_verification_fail_closed_role_conflicts_name_the_field() {
+    let defect = only_defect(&[declaration(
+        "gate",
+        "post-integration",
+        "repository-local",
+        "change-blocking",
+        "cargo test --lib",
+    )]);
+    assert_eq!(defect.code, "declaration_role_conflict");
+    assert_eq!(defect.field, "phase");
+
+    let defect = only_defect(&[declaration(
+        "gate",
+        "pre-integration",
+        "deployed-service",
+        "change-blocking",
+        "cargo test --lib",
+    )]);
+    assert_eq!(defect.code, "declaration_role_conflict");
+    assert_eq!(defect.field, "execution_class");
+}
+
+/// A valid declaration next to a defective one does not become a gate: the
+/// required set is judged as a whole.
+#[test]
+fn required_verification_fail_closed_one_defect_invalidates_every_gate() {
+    let plan = plan_declared_gates(&[
+        required("good", "cargo test --lib"),
+        required("bad", "cargo test | tee out.log"),
+    ]);
+
+    assert!(!plan.is_valid());
+    assert!(plan.gates.is_empty());
+    assert_eq!(plan.defects.len(), 1);
+    assert_eq!(plan.defects[0].verification_id, "bad");
+    assert_eq!(plan.defects[0].position, 2);
+}
+
+/// The frozen manifest records its defects, they move the fingerprint, they
+/// reach the review projection, and a stored manifest that carries a gate
+/// beside a defect is refused rather than trusted.
+#[test]
+fn required_verification_fail_closed_manifest_distinguishes_invalid_from_empty() {
+    let empty = manifest("declaration-invalid", Vec::new());
+    let mut invalid = empty.clone();
+    invalid.declaration_defects = only_defect_list();
+
+    assert!(!empty.is_declaration_invalid());
+    assert!(invalid.is_declaration_invalid());
+    assert_ne!(empty.fingerprint(), invalid.fingerprint());
+    assert_eq!(
+        invalid.to_review_json()["declaration_defects"][0]["code"],
+        "declaration_shell_syntax"
+    );
+    assert_eq!(
+        empty.to_review_json()["declaration_defects"]
+            .as_array()
+            .map(Vec::len),
+        Some(0)
+    );
+
+    let round_trip = parse_manifest(&serde_json::to_vec(&invalid).unwrap()).unwrap();
+    assert_eq!(round_trip.declaration_defects, invalid.declaration_defects);
+
+    let mut contradictory = invalid.clone();
+    contradictory.gates = vec![gate("alpha")];
+    assert!(matches!(
+        parse_manifest(&serde_json::to_vec(&contradictory).unwrap()),
+        Err(ManifestDefect::Malformed(_))
+    ));
+}
+
+fn only_defect_list() -> Vec<DeclarationDefect> {
+    vec![only_defect(&[required("gate", "cargo test | tee out.log")])]
+}
+
+// ============================================================================
+// Leading environment assignments (`rerun_leading_env`)
+// ============================================================================
+
+/// A manifest gate planned from one real declaration, exactly as the builder
+/// derives identity from it.
+fn gate_from_command(command: &str) -> ManifestGate {
+    let plan = plan_declared_gates(&[required("focused", command)]);
+    assert!(plan.is_valid(), "{:?}", plan.defects);
+    let request = plan.gates.into_iter().next().unwrap();
+    ManifestGate {
+        argv: request.argv.clone(),
+        env_names: request.env.names(),
+        env_binding_digest: request.env.digest(),
+        env: request.env,
+        ..gate("focused")
+    }
+}
+
+#[test]
+fn rerun_leading_env_binding_changes_move_the_manifest_fingerprint() {
+    let fingerprint =
+        |command: &str| manifest("alpha", vec![gate_from_command(command)]).fingerprint();
+    let base = fingerprint("A=1 cargo test focused --lib");
+    assert_eq!(base, fingerprint("A=1 cargo test focused --lib"));
+    for changed in [
+        "A=2 cargo test focused --lib",
+        "A=1 B=1 cargo test focused --lib",
+        "cargo test focused --lib",
+    ] {
+        assert_ne!(base, fingerprint(changed), "'{changed}'");
+    }
+}
+
+#[test]
+fn rerun_leading_env_planner_reports_assignment_defects_on_the_command_field() {
+    let invalid = only_defect(&[required("gate", "A-B=x cargo test")]);
+    assert_eq!(invalid.code, "declaration_invalid_assignment");
+    assert_eq!(invalid.field, "rerun");
+    assert_eq!(invalid.verification_id, "gate");
+
+    let assignment_only = only_defect(&[required("gate", "A=1 B=2")]);
+    assert_eq!(assignment_only.code, "declaration_missing_command");
+    assert_eq!(assignment_only.field, "rerun");
+
+    // With no `rerun`, the defect names the `evidence` field it came from.
+    let evidence_only = only_defect(&[VerificationDeclaration {
+        rerun: None,
+        ..required("gate", "1ABC=x cargo test")
+    }]);
+    assert_eq!(evidence_only.code, "declaration_invalid_assignment");
+    assert_eq!(evidence_only.field, "evidence");
+}
+
+#[test]
+fn rerun_leading_env_stored_manifest_carries_names_and_digest_only() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = external_store(&temp, "alpha");
+    let sentinel = "rerun-leading-env-sentinel-c40e11";
+    let original = manifest(
+        "alpha",
+        vec![gate_from_command(&format!(
+            "DJANGO_SETTINGS_MODULE={sentinel} cargo test focused --lib"
+        ))],
+    );
+    store.store(&original).expect("manifest must persist");
+    let bytes = std::fs::read_to_string(store.path()).unwrap();
+    assert!(bytes.contains("env_binding_digest"));
+    assert!(bytes.contains("DJANGO_SETTINGS_MODULE"));
+    assert!(!bytes.contains(sentinel), "{bytes}");
+
+    let reloaded = store.load().expect("manifest must reload");
+    assert_eq!(reloaded.fingerprint(), original.fingerprint());
+    assert!(
+        reloaded.gates[0].env.is_empty(),
+        "values are never reloaded"
+    );
+}
+
+// ============================================================================
+// verification_declaration_integrity: one fallible source-to-plan path and
+// declaration keys fixed from source provenance
+// ============================================================================
+
+/// One required declaration entry as proposal YAML; `id: None` omits the key.
+fn required_yaml(id: Option<&str>, command: &str) -> String {
+    let id_line = id.map_or_else(String::new, |id| format!("    id: \"{id}\"\n"));
+    format!(
+        "  - completion_role: change-blocking\n{id_line}    requirement: r\n    phase: pre-integration\n    owner: conflux-acceptance\n    trigger: t\n    automation: Cargo.toml\n    evidence: \"{command}\"\n    rerun: \"{command}\"\n    prerequisites: []\n    execution_class: repository-local\n"
+    )
+}
+
+/// Plan a proposal assembled from entries through the production reader.
+fn plan_entries(entries: &[String]) -> DeclarationPlan {
+    let content = format!("---\nverifications:\n{}---\n# Change\n", entries.concat());
+    plan_verification_source(&crate::openspec::parse_verification_source(
+        &content,
+        std::path::Path::new("openspec/changes/c/proposal.md"),
+    ))
+}
+
+fn plan_content(content: &str) -> DeclarationPlan {
+    plan_verification_source(&crate::openspec::parse_verification_source(
+        content,
+        std::path::Path::new("openspec/changes/c/proposal.md"),
+    ))
+}
+
+#[test]
+fn verification_declaration_integrity_wrong_typed_rerun_is_a_metadata_defect_not_an_empty_plan() {
+    let plan = plan_content(
+        "---\nverifications:\n  - id: gate\n    rerun: [cargo, test]\n    completion_role: change-blocking\n---\n",
+    );
+    assert!(!plan.is_valid());
+    assert!(plan.gates.is_empty());
+    assert_eq!(plan.defects.len(), 1);
+    let defect = &plan.defects[0];
+    assert_eq!(defect.code, DECLARATION_METADATA_INVALID);
+    assert_eq!(defect.key, DeclarationKey::Id("gate".to_string()));
+    assert_eq!(defect.verification_id, "gate");
+    assert_eq!(defect.position, 1);
+    assert_eq!(defect.field, "rerun");
+    assert!(defect.detail.contains("sequence"));
+    assert!(!defect.summary().contains("cargo"));
+}
+
+#[test]
+fn verification_declaration_integrity_source_defects_skip_planner_rules() {
+    // A duplicate pair beside a source defect: only the source defect is
+    // reported, because the planner never sees a partially decoded list.
+    let plan = plan_entries(&[
+        required_yaml(Some("gate"), "cargo test"),
+        required_yaml(Some("gate"), "cargo test"),
+        "  - not-a-mapping\n".to_string(),
+    ]);
+    assert!(plan.gates.is_empty());
+    assert_eq!(plan.defects.len(), 1, "{:?}", plan.defects);
+    assert_eq!(plan.defects[0].code, DECLARATION_METADATA_INVALID);
+    assert_eq!(plan.defects[0].key, DeclarationKey::Position(3));
+    assert_eq!(plan.defects[0].field, "verifications");
+}
+
+#[test]
+fn verification_declaration_integrity_proposal_scoped_defect_has_position_zero() {
+    for (content, field) in [
+        (
+            "---\nverifications:\n  - id: gate\n# no closing delimiter\n",
+            "frontmatter",
+        ),
+        ("---\n- a\n---\n", "frontmatter"),
+        ("---\nverifications: [\n---\n", "frontmatter"),
+        ("---\nverifications: true\n---\n", "verifications"),
+    ] {
+        let plan = plan_content(content);
+        assert_eq!(plan.defects.len(), 1, "{content:?}");
+        let defect = &plan.defects[0];
+        assert_eq!(defect.key, DeclarationKey::Proposal);
+        assert_eq!(defect.verification_id, "<proposal>");
+        assert_eq!(defect.position, 0);
+        assert_eq!(defect.field, field);
+        assert_eq!(defect.code, DECLARATION_METADATA_INVALID);
+        assert_eq!(defect.to_json()["position"], 0);
+        assert_eq!(
+            defect.to_json()["key"],
+            serde_json::json!({"kind": "proposal"})
+        );
+    }
+}
+
+#[test]
+fn verification_declaration_integrity_legitimately_empty_sources_plan_nothing() {
+    for content in [
+        "# Legacy\n",
+        "---\nchange_type: spec\n---\n",
+        "---\nverifications:\n---\n",
+        "---\nverifications: []\n---\n",
+    ] {
+        let plan = plan_content(content);
+        assert!(plan.is_valid(), "{content:?}");
+        assert!(plan.gates.is_empty());
+    }
+    // A valid required leading-env declaration still plans one gate.
+    let plan = plan_entries(&[required_yaml(Some("env-gate"), "A=b cargo test")]);
+    assert!(plan.is_valid(), "{:?}", plan.defects);
+    assert_eq!(plan.gates.len(), 1);
+    assert_eq!(plan.gates[0].argv, vec!["cargo", "test"]);
+}
+
+#[test]
+fn verification_declaration_integrity_trimmed_duplicate_ids_collide() {
+    let plan = plan_entries(&[
+        required_yaml(Some("gate"), "cargo test"),
+        required_yaml(Some(" gate "), "cargo test --lib"),
+    ]);
+    assert!(plan.gates.is_empty());
+    assert_eq!(plan.defects.len(), 2);
+    for (defect, position) in plan.defects.iter().zip([1, 2]) {
+        assert_eq!(defect.code, "declaration_duplicate_id");
+        assert_eq!(defect.key, DeclarationKey::Id("gate".to_string()));
+        assert_eq!(defect.position, position);
+        assert!(
+            defect.detail.contains("positions 1, 2"),
+            "{}",
+            defect.detail
+        );
+    }
+}
+
+#[test]
+fn verification_declaration_integrity_authored_fallback_spelling_keeps_a_named_key() {
+    let filler = || required_yaml(Some("filler-a"), "cargo test");
+    let filler_b = || required_yaml(Some("filler-b"), "cargo test");
+    let shell = "cargo test | tee out.log";
+    for authored in ["<position 3>", "<proposal>"] {
+        let named = plan_entries(&[filler(), filler_b(), required_yaml(Some(authored), shell)]);
+        assert_eq!(named.defects.len(), 1, "{:?}", named.defects);
+        let named = &named.defects[0];
+        assert_eq!(named.key, DeclarationKey::Id(authored.to_string()));
+        assert_eq!(named.position, 3);
+        assert_eq!(named.verification_id, authored);
+        // The authored spelling is not a storable ID, which the planner checks
+        // before the command; the key is still the authored ID.
+        assert_eq!(named.code, "declaration_unstorable_id");
+        assert_eq!(
+            named.to_json()["key"],
+            serde_json::json!({"kind": "id", "value": authored})
+        );
+
+        // Moved to position 1, the key is unchanged.
+        let moved = plan_entries(&[required_yaml(Some(authored), shell), filler(), filler_b()]);
+        assert_eq!(moved.defects[0].key, named.key);
+        assert_eq!(moved.defects[0].position, 1);
+    }
+
+    let nameless = plan_entries(&[filler(), filler_b(), required_yaml(None, shell)]);
+    let nameless = &nameless.defects[0];
+    assert_eq!(nameless.code, "declaration_missing_id");
+    assert_eq!(nameless.key, DeclarationKey::Position(3));
+    assert_eq!(nameless.verification_id, "<position 3>");
+    assert_eq!(
+        nameless.to_json()["key"],
+        serde_json::json!({"kind": "position", "value": 3})
+    );
+
+    // Same label, same position, same field and code: still distinct keys.
+    let named_wrong_type = plan_content(
+        "---\nverifications:\n  - id: a\n  - id: b\n  - id: \"<position 3>\"\n    rerun: [x]\n---\n",
+    );
+    let nameless_wrong_type =
+        plan_content("---\nverifications:\n  - id: a\n  - id: b\n  - rerun: [x]\n---\n");
+    let (left, right) = (
+        &named_wrong_type.defects[0],
+        &nameless_wrong_type.defects[0],
+    );
+    assert_eq!(left.verification_id, right.verification_id);
+    assert_eq!(left.position, right.position);
+    assert_eq!(left.field, right.field);
+    assert_eq!(left.code, right.code);
+    assert_ne!(left.key, right.key);
+}
+
+#[test]
+fn verification_declaration_integrity_unstorable_authored_id_is_keyed_by_that_id() {
+    let plan = plan_entries(&[required_yaml(Some("../x"), "cargo test")]);
+    assert_eq!(plan.defects.len(), 1);
+    assert_eq!(plan.defects[0].code, "declaration_unstorable_id");
+    assert_eq!(plan.defects[0].key, DeclarationKey::Id("../x".to_string()));
+    assert_eq!(plan.defects[0].verification_id, "../x");
+}
+
+#[test]
+fn verification_declaration_integrity_json_keeps_the_five_fields_and_adds_key() {
+    let plan = plan_entries(&[required_yaml(Some("gate"), "cargo test | tee out.log")]);
+    let defect = &plan.defects[0];
+    let json = defect.to_json();
+    let object = json.as_object().unwrap();
+    assert_eq!(object.len(), 6);
+    let mut five = object.clone();
+    five.remove("key");
+    assert_eq!(
+        serde_json::Value::Object(five).to_string(),
+        serde_json::json!({
+            "verification_id": defect.verification_id,
+            "position": defect.position,
+            "field": defect.field,
+            "code": defect.code,
+            "detail": defect.detail,
+        })
+        .to_string()
+    );
+    assert_eq!(
+        json["key"],
+        serde_json::json!({"kind": "id", "value": "gate"})
+    );
+    // `summary()` is unchanged.
+    assert_eq!(
+        defect.summary(),
+        format!(
+            "verification 'gate': rerun: {} (declaration_shell_syntax)",
+            defect.detail
+        )
+    );
 }

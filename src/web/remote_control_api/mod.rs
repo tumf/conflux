@@ -24,11 +24,14 @@ pub mod commands;
 pub mod dto;
 pub mod executor;
 pub mod projection;
+pub mod proposal_refresh;
 pub mod proposal_subscriptions;
 pub mod reads;
 pub mod registry;
 pub mod sinks;
 pub mod stream;
+pub mod text_edit;
+pub mod worktree_sessions;
 pub mod worktrees;
 
 use std::sync::Arc;
@@ -114,6 +117,8 @@ pub struct RemoteControlRuntime {
     /// Execution-scoped completion sinks, bound with the orchestration runtime
     /// whose typed transitions they observe.
     completion_sinks: Arc<CompletionSinkHandle>,
+    /// Configured-command worktree sessions, bound with the worktree runtime.
+    worktree_sessions: Arc<worktree_sessions::WorktreeSessionHandle>,
 }
 
 /// Late-bound holder of this incarnation's completion-sink registry.
@@ -314,7 +319,21 @@ impl RemoteControlRuntime {
             execution_facts: Arc::new(ExecutionFactsHandle::default()),
             execution_contract: Arc::new(ExecutionContractHandle::default()),
             completion_sinks: Arc::new(CompletionSinkHandle::default()),
+            worktree_sessions: Arc::new(worktree_sessions::WorktreeSessionHandle::default()),
         }
+    }
+
+    /// The late-bound worktree-session handle the router reads.
+    pub fn worktree_sessions(&self) -> Arc<worktree_sessions::WorktreeSessionHandle> {
+        self.worktree_sessions.clone()
+    }
+
+    /// Bind the worktree-session port this incarnation serves.
+    pub fn bind_worktree_sessions(
+        &self,
+        port: Arc<dyn worktree_sessions::WorktreeSessionOperations>,
+    ) {
+        self.worktree_sessions.bind(port);
     }
 
     /// The projection owner for this incarnation.
@@ -477,6 +496,65 @@ impl WorktreeOperations for RemoteControlRuntime {
             None => UnboundWorktreeOperations.merge(worktree_id).await,
         }
     }
+
+    async fn merge_abort_on_conflict(
+        &self,
+        worktree_id: &str,
+    ) -> Result<ExecutionSummary, CommandFailure> {
+        match self.worktrees.read().await.clone() {
+            Some(port) => port.merge_abort_on_conflict(worktree_id).await,
+            None => {
+                UnboundWorktreeOperations
+                    .merge_abort_on_conflict(worktree_id)
+                    .await
+            }
+        }
+    }
+
+    async fn delete_preview(
+        &self,
+        worktree_id: &str,
+    ) -> Result<worktrees::DeletePreviewResponse, CommandFailure> {
+        match self.worktrees.read().await.clone() {
+            Some(port) => port.delete_preview(worktree_id).await,
+            None => UnboundWorktreeOperations.delete_preview(worktree_id).await,
+        }
+    }
+
+    async fn delete_confirmed(
+        &self,
+        worktree_id: &str,
+        params: &dto::ConfirmedDeleteParams,
+    ) -> Result<ExecutionSummary, CommandFailure> {
+        match self.worktrees.read().await.clone() {
+            Some(port) => port.delete_confirmed(worktree_id, params).await,
+            None => {
+                UnboundWorktreeOperations
+                    .delete_confirmed(worktree_id, params)
+                    .await
+            }
+        }
+    }
+
+    async fn text_root(&self, worktree_id: &str) -> Result<std::path::PathBuf, CommandFailure> {
+        match self.worktrees.read().await.clone() {
+            Some(port) => port.text_root(worktree_id).await,
+            None => UnboundWorktreeOperations.text_root(worktree_id).await,
+        }
+    }
+
+    async fn root_guard_is_held(&self) -> bool {
+        match self.worktrees.read().await.clone() {
+            Some(port) => port.root_guard_is_held().await,
+            None => false,
+        }
+    }
+
+    async fn refresh_after_text_write(&self) {
+        if let Some(port) = self.worktrees.read().await.clone() {
+            port.refresh_after_text_write().await;
+        }
+    }
 }
 
 /// Shared state for the v2 router.
@@ -508,6 +586,29 @@ pub struct RemoteControlState {
     /// discovery reports exactly that, so a client never has to infer support
     /// from a refusal.
     pub completion_sinks: Arc<CompletionSinkHandle>,
+    /// Where candidate worktrees live, for the refresh preview.
+    ///
+    /// `None` is a process that knows no candidate worktree, which previews
+    /// every eligible row as `no_candidate_worktree`.
+    pub refresh_paths: Option<Arc<dyn proposal_refresh::RefreshPathSource>>,
+    /// The owner-side facts the bounded text surface resolves against.
+    ///
+    /// `None` is a process that serves no text edit, which capabilities report
+    /// as unavailable.
+    pub text_edit: Option<Arc<dyn text_edit::TextEditSource>>,
+    /// Configured-command worktree sessions.
+    ///
+    /// Unbound is a process that holds no session and can launch none; the
+    /// read routes answer an empty list and the capability reports
+    /// `available: false`.
+    pub worktree_sessions: Arc<worktree_sessions::WorktreeSessionHandle>,
+    /// Listener-group graceful-shutdown signal.
+    ///
+    /// `GET /api/v2/events` ends its whole replay-plus-live body when this is
+    /// cancelled, so a connected SSE reader cannot hold the listener join open
+    /// after the owner stops. A router not built by `start_listeners` gets a
+    /// fresh token that nothing ever cancels.
+    pub shutdown: tokio_util::sync::CancellationToken,
 }
 
 impl RemoteControlState {
@@ -533,7 +634,41 @@ impl RemoteControlState {
             execution_facts: Arc::new(ExecutionFactsHandle::default()),
             execution_contract: Arc::new(ExecutionContractHandle::default()),
             completion_sinks: Arc::new(CompletionSinkHandle::default()),
+            refresh_paths: None,
+            text_edit: None,
+            worktree_sessions: Arc::new(worktree_sessions::WorktreeSessionHandle::default()),
+            shutdown: tokio_util::sync::CancellationToken::new(),
         }
+    }
+
+    /// Attach the listener-group shutdown token the SSE transport ends on.
+    pub fn with_shutdown(mut self, shutdown: tokio_util::sync::CancellationToken) -> Self {
+        self.shutdown = shutdown;
+        self
+    }
+
+    /// Attach the owner-side facts the text surface reads.
+    pub fn with_text_edit(mut self, source: Arc<dyn text_edit::TextEditSource>) -> Self {
+        self.text_edit = Some(source);
+        self
+    }
+
+    /// Attach the worktree-session handle this router serves.
+    pub fn with_worktree_sessions(
+        mut self,
+        handle: Arc<worktree_sessions::WorktreeSessionHandle>,
+    ) -> Self {
+        self.worktree_sessions = handle;
+        self
+    }
+
+    /// Attach the candidate-worktree locator the refresh preview reads.
+    pub fn with_refresh_paths(
+        mut self,
+        source: Arc<dyn proposal_refresh::RefreshPathSource>,
+    ) -> Self {
+        self.refresh_paths = Some(source);
+        self
     }
 
     /// Attach the completion-sink handle this router serves.
@@ -598,11 +733,35 @@ pub fn router(state: RemoteControlState) -> Router {
                 .put(proposal_subscriptions::put_subscription)
                 .delete(proposal_subscriptions::delete_subscription),
         )
+        .route(
+            proposal_refresh::PREVIEW_ROUTE,
+            get(proposal_refresh::preview),
+        )
         .route("/api/v2/changes", get(reads::list_changes))
         .route("/api/v2/changes/{change_id}", get(reads::get_change))
+        .route(
+            text_edit::CHANGE_TEXT_ROUTE,
+            get(text_edit::read_change_text),
+        )
         .route("/api/v2/logs", get(reads::logs))
         .route("/api/v2/worktrees", get(reads::list_worktrees))
         .route("/api/v2/worktrees/{worktree_id}", get(reads::get_worktree))
+        .route(
+            worktrees::DELETE_PREVIEW_ROUTE,
+            get(reads::get_worktree_delete_preview),
+        )
+        .route(
+            text_edit::WORKTREE_TEXT_ROUTE,
+            get(text_edit::read_worktree_text),
+        )
+        .route(
+            "/api/v2/worktree-sessions",
+            get(worktree_sessions::list_sessions),
+        )
+        .route(
+            "/api/v2/worktree-sessions/{session_id}",
+            get(worktree_sessions::get_session),
+        )
         .route("/api/v2/commands", post(commands::submit_command))
         .route("/api/v2/commands/{command_id}", get(commands::get_command))
         .route("/api/v2/events", get(stream::events))
@@ -626,6 +785,14 @@ async fn gate(State(state): State<RemoteControlState>, request: Request, next: N
         Ok(id) => id,
         Err(error) => return error.into_response(),
     };
+
+    // Only the TCP listener is reachable from a browser, so only it can receive
+    // a DNS-rebound request; the Unix socket and unmarked test routers skip this.
+    if request.extensions().get::<ApiTransport>() == Some(&ApiTransport::Tcp) {
+        if let Err(error) = state.auth.check_host(request.headers(), &correlation) {
+            return error.into_response();
+        }
+    }
 
     let allowed_origin = match state.auth.check_origin(request.headers(), &correlation) {
         Ok(origin) => origin,

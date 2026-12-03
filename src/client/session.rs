@@ -207,6 +207,30 @@ pub(crate) fn discover_repo_root(workspace: &Path) -> Option<PathBuf> {
     Some(PathBuf::from(trimmed))
 }
 
+/// Bind a connection to one explicit socket, for scripted-peer tests.
+///
+/// Test-only wiring: it builds exactly what [`Connection::resolve_route`] builds
+/// for an explicit socket with no token, minus the repository discovery that a
+/// characterization test of the HTTP exchange has no business performing.
+#[cfg(test)]
+pub(crate) fn connection_for_test(socket: PathBuf) -> Connection {
+    Connection {
+        client: UnixApiClient::new(socket, None).expect("no token is always a valid credential"),
+        repo_root: None,
+    }
+}
+
+/// [`connection_for_test`] with a bearer token, for rows that prove the token
+/// travels only in the `Authorization` header and nowhere else.
+#[cfg(test)]
+pub(crate) fn connection_with_token_for_test(socket: PathBuf, token: &str) -> Connection {
+    Connection {
+        client: UnixApiClient::new(socket, Some(token.to_string()))
+            .expect("a test token without control bytes is a valid credential"),
+        repo_root: None,
+    }
+}
+
 /// One coherent multi-resource observation of a single owner incarnation.
 pub struct Observation {
     /// Incarnation every resource in this observation agreed on.
@@ -270,6 +294,10 @@ pub(crate) fn observation_for_test(changes: Vec<ChangeResource>) -> Observation 
                 vcs_backend: "git".to_string(),
                 blocked_reasons: Vec::new(),
             },
+            proposal_refresh: Default::default(),
+            text_edit: Default::default(),
+            worktree_sessions: Default::default(),
+            completed_change_retention: Default::default(),
         },
         instance: InstanceResponse {
             instance_id: instance_id.clone(),
@@ -298,6 +326,7 @@ pub(crate) fn observation_for_test(changes: Vec<ChangeResource>) -> Observation 
                 has_active_work: false,
                 active_activities: Vec::new(),
                 latest_log: None,
+                worktree_sessions_running: 0,
             },
             changes: Vec::new(),
         },
@@ -334,6 +363,32 @@ impl Observation {
     pub fn proposal_subscriptions_available(&self) -> bool {
         self.capabilities.proposal_subscriptions.available
     }
+
+    /// Whether this owner accepts the `refresh_proposal` command.
+    pub fn proposal_refresh_command_available(&self) -> bool {
+        refresh_command_available(&self.capabilities)
+    }
+}
+
+/// Whether capabilities advertise the candidate refresh preview resource.
+///
+/// The owner's own published fact, not a probe: an owner that predates the
+/// surface omits the whole `proposal_refresh` block, which decodes to its
+/// `Default` and therefore to `false`.
+pub fn refresh_preview_available(capabilities: &CapabilitiesResponse) -> bool {
+    capabilities.proposal_refresh.preview_available
+}
+
+/// Whether capabilities advertise the `refresh_proposal` command.
+///
+/// Read from the closed command set `POST /api/v2/commands` accepts, through
+/// the name the refresh capability block itself publishes: an owner that
+/// predates the surface advertises neither, and an owner that serves the
+/// preview but lists no command (a shape this build never produces) is not
+/// treated as accepting one.
+pub fn refresh_command_available(capabilities: &CapabilitiesResponse) -> bool {
+    let command = capabilities.proposal_refresh.command.as_str();
+    !command.is_empty() && capabilities.commands.iter().any(|name| name == command)
 }
 
 /// Why one observation attempt did not produce a usable result.
@@ -454,13 +509,7 @@ pub async fn observe(
 ) -> Result<Observation, ObserveError> {
     let client = connection.client();
 
-    let capabilities: CapabilitiesResponse = read(client, "/api/v2/capabilities").await?;
-    if capabilities.api_version != API_VERSION {
-        return Err(ObserveError::Incompatible(format!(
-            "the owner serves API version '{}', but this client speaks '{API_VERSION}'",
-            capabilities.api_version
-        )));
-    }
+    let capabilities = capabilities(connection).await?;
     let instance: InstanceResponse = read(client, "/api/v2/instance").await?;
 
     let contract_path = match change_id {
@@ -541,6 +590,24 @@ pub async fn observe(
     })
 }
 
+/// Read the owner's capabilities and check that it speaks this API version.
+///
+/// The first read of every observation, and on its own the read a surface
+/// check needs: whether an owner serves an additive resource is its own
+/// published fact, so a client asks here before it touches the resource rather
+/// than inferring the answer from a 404.
+pub async fn capabilities(connection: &Connection) -> Result<CapabilitiesResponse, ObserveError> {
+    let capabilities: CapabilitiesResponse =
+        read(connection.client(), "/api/v2/capabilities").await?;
+    if capabilities.api_version != API_VERSION {
+        return Err(ObserveError::Incompatible(format!(
+            "the owner serves API version '{}', but this client speaks '{API_VERSION}'",
+            capabilities.api_version
+        )));
+    }
+    Ok(capabilities)
+}
+
 /// Reread until one coherent observation is produced, up to `attempts` times.
 pub async fn observe_bounded(
     connection: &Connection,
@@ -586,6 +653,7 @@ pub async fn status(connection: &Connection) -> ResultEnvelope {
                 "parallel_eligible": change.parallel.eligible,
                 "actions": change.actions,
                 "blocker": change.blocker,
+                "acceptance_provenance": change.acceptance_provenance,
                 "execution_state": execution.map(|status| status.execution_state),
                 "current_phase": execution.map(|status| status.current_phase),
                 "last_completed_phase": execution.and_then(|status| status.last_completed_phase),
@@ -636,6 +704,9 @@ mod tests {
         // A temporary directory outside any repository is the only way to
         // observe the no-identity refusal, and the directory is restored before
         // the assertion so a failure cannot strand the test process.
+        let _cwd_lock = crate::test_support::cwd_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         std::env::set_current_dir(tmp.path()).unwrap();
         let resolved = Connection::resolve_route(&RouteSelector::Default, None);
         std::env::set_current_dir(previous).unwrap();
@@ -703,6 +774,28 @@ mod tests {
         ] {
             assert!(!error.is_transient(), "{error:?}");
         }
+    }
+
+    /// The refresh surface is read from the owner's published capabilities,
+    /// and an owner that predates it publishes neither half.
+    #[test]
+    fn refresh_surface_is_read_from_published_capabilities() {
+        let mut observation = observation_for_test(Vec::new());
+        assert!(!refresh_preview_available(&observation.capabilities));
+        assert!(!observation.proposal_refresh_command_available());
+
+        // A preview block alone advertises no command.
+        observation.capabilities.proposal_refresh.preview_available = true;
+        observation.capabilities.proposal_refresh.command = "refresh_proposal".to_string();
+        assert!(refresh_preview_available(&observation.capabilities));
+        assert!(!observation.proposal_refresh_command_available());
+
+        // The command is accepted only once the closed command set lists it.
+        observation
+            .capabilities
+            .commands
+            .push("refresh_proposal".to_string());
+        assert!(observation.proposal_refresh_command_available());
     }
 
     #[test]

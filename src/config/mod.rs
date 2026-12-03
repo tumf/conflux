@@ -140,7 +140,8 @@ mod tests {
         ENV_TEST_MUTEX
             .get_or_init(|| Mutex::new(()))
             .lock()
-            .unwrap()
+            // One failing test must not fail every later env test with PoisonError.
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn set_env_var<K: AsRef<std::ffi::OsStr>, V: AsRef<std::ffi::OsStr>>(key: K, value: V) {
@@ -327,6 +328,68 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("apply_escalation_max_uses_per_stall"));
+    }
+
+    #[test]
+    fn apply_session_resume_config_loads_valid_key_from_jsonc() {
+        let jsonc = r#"{
+            "apply_command": "apply {change_id}",
+            // resume continues the previous session
+            "apply_resume_command": "agent --resume {session_id} -p '{prompt}' {change_id}",
+            "archive_command": "archive {change_id}",
+            "analyze_command": "analyze {prompt}",
+            "acceptance_command": "accept {change_id}",
+            "resolve_command": "resolve {prompt}"
+        }"#;
+        let config = OrchestratorConfig::parse_jsonc(jsonc).unwrap();
+        assert_eq!(
+            config.get_apply_resume_command(),
+            Some("agent --resume {session_id} -p '{prompt}' {change_id}")
+        );
+        assert!(config.validate_required_commands().is_ok());
+    }
+
+    #[test]
+    fn apply_session_resume_config_absent_key_is_none() {
+        let config = complete_required_command_config();
+        assert!(config.apply_resume_command.is_none());
+        assert_eq!(config.get_apply_resume_command(), None);
+        assert!(config.validate_required_commands().is_ok());
+    }
+
+    #[test]
+    fn apply_session_resume_config_missing_session_id_is_ignored() {
+        let mut config = complete_required_command_config();
+        config.apply_resume_command = Some("claude --resume -p '{prompt}'".to_string());
+        assert_eq!(config.get_apply_resume_command(), None);
+        assert!(config.validate_required_commands().is_ok());
+    }
+
+    #[test]
+    fn apply_session_resume_config_missing_prompt_is_ignored() {
+        let mut config = complete_required_command_config();
+        config.apply_resume_command = Some("claude --resume {session_id}".to_string());
+        assert_eq!(config.get_apply_resume_command(), None);
+        assert!(config.validate_required_commands().is_ok());
+    }
+
+    #[test]
+    fn apply_session_resume_config_merge_overwrites_like_escalation() {
+        let mut base = complete_required_command_config();
+        base.apply_resume_command = Some("base {session_id} {prompt}".to_string());
+        base.merge(OrchestratorConfig::default());
+        assert_eq!(
+            base.get_apply_resume_command(),
+            Some("base {session_id} {prompt}")
+        );
+        base.merge(OrchestratorConfig {
+            apply_resume_command: Some("top {session_id} {prompt}".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(
+            base.get_apply_resume_command(),
+            Some("top {session_id} {prompt}")
+        );
     }
 
     #[test]
@@ -731,6 +794,9 @@ mod tests {
         // Point XDG_CONFIG_HOME and HOME to temp directory (where no configs exist)
         set_env_var("XDG_CONFIG_HOME", temp_dir.path().join("config"));
         set_env_var("HOME", temp_dir.path());
+        let _cwd_lock = crate::test_support::cwd_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         env::set_current_dir(temp_dir.path()).unwrap();
 
         // Load config - should fail validation due to missing required commands
@@ -786,6 +852,9 @@ mod tests {
         // Point XDG_CONFIG_HOME and HOME to temp directory (where no global configs exist)
         set_env_var("XDG_CONFIG_HOME", temp_dir.path().join("config"));
         set_env_var("HOME", temp_dir.path());
+        let _cwd_lock = crate::test_support::cwd_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         env::set_current_dir(temp_dir.path()).unwrap();
 
         // Load config (should use project config)
@@ -2267,6 +2336,9 @@ mod tests {
 
         // Set XDG_CONFIG_HOME and change to work directory (no project config)
         set_env_var("XDG_CONFIG_HOME", xdg_dir.path());
+        let _cwd_lock = crate::test_support::cwd_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         env::set_current_dir(work_dir.path()).unwrap();
 
         // Load config - should prefer XDG path
@@ -2305,6 +2377,9 @@ mod tests {
         // Set XDG_CONFIG_HOME to non-existent path
         let nonexistent = work_dir.path().join("nonexistent");
         set_env_var("XDG_CONFIG_HOME", &nonexistent);
+        let _cwd_lock = crate::test_support::cwd_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         env::set_current_dir(work_dir.path()).unwrap();
 
         // Load config - should fail due to missing required commands
@@ -2364,6 +2439,9 @@ mod tests {
 
         // Set XDG_CONFIG_HOME and change to work directory
         set_env_var("XDG_CONFIG_HOME", xdg_dir.path());
+        let _cwd_lock = crate::test_support::cwd_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         env::set_current_dir(work_dir.path()).unwrap();
 
         // Load config - should prefer project config for apply_command
@@ -2410,7 +2488,9 @@ mod tests {
             r#"{
                 "apply_command": "global-agent apply {change_id}",
                 "archive_command": "global-agent archive {change_id}",
-                "analyze_command": "global-agent analyze '{prompt}'"
+                "analyze_command": "global-agent analyze '{prompt}'",
+                "acceptance_command": "global-agent acceptance",
+                "resolve_command": "global-agent resolve"
             }"#,
         )
         .unwrap();
@@ -2429,6 +2509,9 @@ mod tests {
 
         // Set XDG_CONFIG_HOME and work directory
         set_env_var("XDG_CONFIG_HOME", xdg_dir.path());
+        let _cwd_lock = crate::test_support::cwd_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         env::set_current_dir(work_dir.path()).unwrap();
 
         // Load config (should merge project and global)
@@ -2480,6 +2563,10 @@ mod tests {
             xdg_config_dir.join("config.jsonc"),
             r#"{
                 "apply_command": "test apply",
+                "archive_command": "test archive",
+                "analyze_command": "test analyze",
+                "acceptance_command": "test acceptance",
+                "resolve_command": "test resolve",
                 "hooks": {
                     "on_start": "echo global start",
                     "pre_apply": "echo global pre_apply"
@@ -2507,6 +2594,9 @@ mod tests {
 
         // Set XDG_CONFIG_HOME and work directory
         set_env_var("XDG_CONFIG_HOME", xdg_dir.path());
+        let _cwd_lock = crate::test_support::cwd_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         env::set_current_dir(work_dir.path()).unwrap();
 
         // Load config (should deep merge hooks)
@@ -2618,6 +2708,9 @@ mod tests {
 
         // Set current dir to temp dir
         let original_dir = env::current_dir().unwrap();
+        let _cwd_lock = crate::test_support::cwd_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         env::set_current_dir(temp_dir.path()).unwrap();
 
         // Load should fail due to missing commands
@@ -2687,6 +2780,9 @@ mod tests {
         // Set XDG_CONFIG_HOME (env) and HOME (for default path)
         set_env_var("XDG_CONFIG_HOME", xdg_env_dir.path());
         set_env_var("HOME", xdg_default_dir.path());
+        let _cwd_lock = crate::test_support::cwd_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         env::set_current_dir(work_dir.path()).unwrap();
 
         // Load config - XDG env should take priority over XDG default
@@ -2982,5 +3078,120 @@ mod tests {
 
         // But getters resolve to their defaults
         assert_eq!(config.get_max_iterations(), 50);
+    }
+}
+
+/// Regressions for rejecting a zero effective `max_concurrent_workspaces`.
+///
+/// Each layer goes through the real JSONC parser, layers are combined with the
+/// real `merge` in ascending priority (as `OrchestratorConfig::load` does), and
+/// the merged value is checked by the shared validator and the getter. No user
+/// configuration file or owner is involved.
+#[cfg(test)]
+mod workspace_limit_config {
+    use super::*;
+    use crate::error::OrchestratorError;
+
+    /// Lowest-priority layer supplying every required command, so validation
+    /// reaches the workspace-limit check for an otherwise valid configuration.
+    const BASE: &str = r#"{
+        // required commands
+        "apply_command": "apply",
+        "archive_command": "archive",
+        "analyze_command": "analyze",
+        "acceptance_command": "accept",
+        "resolve_command": "resolve"
+    }"#;
+
+    fn merged(layers: &[&str]) -> OrchestratorConfig {
+        let mut config = OrchestratorConfig::parse_jsonc(BASE).expect("base layer parses");
+        for layer in layers {
+            config.merge(OrchestratorConfig::parse_jsonc(layer).expect("layer parses"));
+        }
+        config
+    }
+
+    fn assert_rejected(layers: &[&str]) {
+        let config = merged(layers);
+        let error = config
+            .validate_required_commands()
+            .expect_err("a zero effective workspace limit must not load");
+        assert!(
+            matches!(error, OrchestratorError::ConfigLoad(_)),
+            "expected ConfigLoad, got {error:?}"
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains("`max_concurrent_workspaces`"),
+            "the diagnostic must name the field: {message}"
+        );
+        assert!(
+            message.contains("(got 0)"),
+            "the diagnostic must name the rejected value: {message}"
+        );
+        assert!(
+            message.contains("at least 1"),
+            "the diagnostic must state the minimum: {message}"
+        );
+    }
+
+    fn assert_accepted(layers: &[&str], expected: usize) {
+        let config = merged(layers);
+        config
+            .validate_required_commands()
+            .expect("a positive or omitted workspace limit must load");
+        assert_eq!(config.get_max_concurrent_workspaces(), expected);
+    }
+
+    #[test]
+    fn standalone_zero_is_rejected() {
+        assert_rejected(&[r#"{ "max_concurrent_workspaces": 0 }"#]);
+    }
+
+    #[test]
+    fn inherited_zero_is_rejected() {
+        // A higher-priority layer that omits the key inherits the lower zero.
+        assert_rejected(&[
+            r#"{ "max_concurrent_workspaces": 0 }"#,
+            r#"{ "max_iterations": 7 }"#,
+        ]);
+    }
+
+    #[test]
+    fn positive_overridden_by_zero_is_rejected() {
+        assert_rejected(&[
+            r#"{ "max_concurrent_workspaces": 4 }"#,
+            r#"{ "max_concurrent_workspaces": 0 }"#,
+        ]);
+    }
+
+    #[test]
+    fn all_omitted_defaults_to_three() {
+        assert_accepted(&[r#"{}"#, r#"{ "max_iterations": 7 }"#], 3);
+        assert_eq!(DEFAULT_MAX_CONCURRENT_WORKSPACES, 3);
+    }
+
+    #[test]
+    fn explicit_one_is_accepted() {
+        assert_accepted(&[r#"{ "max_concurrent_workspaces": 1 }"#], 1);
+    }
+
+    #[test]
+    fn other_positive_values_are_preserved() {
+        assert_accepted(&[r#"{ "max_concurrent_workspaces": 8 }"#], 8);
+        assert_accepted(&[r#"{ "max_concurrent_workspaces": 1000 }"#], 1000);
+        let large = format!(r#"{{ "max_concurrent_workspaces": {} }}"#, usize::MAX);
+        assert_accepted(&[&large], usize::MAX);
+    }
+
+    #[test]
+    fn zero_overridden_by_positive_is_accepted() {
+        assert_accepted(
+            &[
+                r#"{ "max_concurrent_workspaces": 0 }"#,
+                r#"{ "max_concurrent_workspaces": 1 }"#,
+            ],
+            1,
+        );
     }
 }

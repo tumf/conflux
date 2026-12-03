@@ -2,7 +2,6 @@
 //!
 //! Contains helper functions used across TUI modules.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -27,16 +26,7 @@ fn find_change_dir(change_id: &str, base_path: Option<&Path>) -> Option<PathBuf>
         return Some(active_dir);
     }
 
-    let archive_dir = changes_root.join("archive");
-    fs::read_dir(archive_dir)
-        .ok()?
-        .filter_map(|entry| entry.ok())
-        .find_map(|entry| {
-            let name = entry.file_name();
-            let name_str = name.to_string_lossy();
-            (name_str == change_id || name_str.ends_with(&format!("-{}", change_id)))
-                .then(|| entry.path())
-        })
+    crate::archive_layout::find_valid_archive_entry(change_id, &changes_root.join("archive"))
 }
 
 enum EditorTarget {
@@ -220,6 +210,17 @@ mod tests {
 
         let found = find_change_dir(change_id, Some(&temp_dir));
         assert_eq!(found, Some(archive_dir));
+
+        std::fs::remove_dir_all(temp_dir).unwrap();
+    }
+
+    #[test]
+    fn archive_entry_match_tui_ignores_foreign_dated_suffix() {
+        let temp_dir = make_temp_dir("foreign-suffix");
+        std::fs::create_dir_all(temp_dir.join("openspec/changes/archive/2026-10-01-add-auth"))
+            .unwrap();
+
+        assert_eq!(find_change_dir("auth", Some(&temp_dir)), None);
 
         std::fs::remove_dir_all(temp_dir).unwrap();
     }

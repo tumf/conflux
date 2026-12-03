@@ -3003,6 +3003,15 @@ impl ManagedProcessTermination for FakeManagedProcesses {
             ImmediateKillEvidence::nothing_to_kill()
         }
     }
+
+    // Coverage is not what these doubles exercise; `Clear` keeps every
+    // force-stop case meaning what it meant before coverage existed.
+    async fn writer_coverage_under(
+        &self,
+        _root: &std::path::Path,
+    ) -> crate::orchestration::operator_command::WriterCoverage {
+        crate::orchestration::operator_command::WriterCoverage::Clear
+    }
 }
 
 /// A fixture whose managed-ownership answers the test controls.
@@ -3593,5 +3602,850 @@ fn force_stop_change_never_reaches_process_wide_force_stop() {
     assert!(
         section.contains(".kill_managed_process("),
         "the only kill route is the managed ownership port"
+    );
+}
+
+// ============================================================================
+// Requeue / retry / settled-stop characterization (design rows 8-9)
+//
+// CURRENT BEHAVIOR UNDER CHARACTERIZATION, mapped in
+// `docs/development/requeue-retry-characterization.md`. Every assertion goes
+// through the real service and the existing recording ports. The one real
+// `DynamicQueue` case uses a cooperative local tokio task; no AI, OS process,
+// or shared owner is involved, so none of this certifies process-group
+// quiescence.
+// ============================================================================
+
+const RRC_ALPHA: &str = "alpha";
+const RRC_SIBLING: &str = "sibling";
+
+/// Event-seeded terminal Error plus retained reducer evidence.
+async fn rrc_seed_error_with_history(state: &Arc<RwLock<OrchestratorState>>, change_id: &str) {
+    let mut guard = state.write().await;
+    guard.apply_execution_event(&ExecutionEvent::ProcessingStarted(change_id.to_string()));
+    guard.apply_execution_event(&ExecutionEvent::ApplyFailed {
+        change_id: change_id.to_string(),
+        error: "apply failed".to_string(),
+    });
+    guard.increment_apply_count(change_id);
+    guard.increment_apply_count(change_id);
+    guard.record_apply_iteration_limit(change_id, 2, 2);
+    guard.record_error_and_check_circuit_breaker(
+        change_id,
+        "apply failed",
+        crate::error_history::CircuitBreakerConfig {
+            enabled: true,
+            threshold: 3,
+        },
+    );
+    // Synthetic auxiliary seed: stall membership on a terminal row.
+    guard.mark_stalled(change_id.to_string());
+}
+
+/// Reducer evidence the service paths may retain or consume.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RrcRetained {
+    display_status: String,
+    apply_count: u32,
+    iteration_limit: Option<(u32, u32)>,
+    has_error_history: bool,
+    stalled: bool,
+}
+
+async fn rrc_retained(state: &Arc<RwLock<OrchestratorState>>, change_id: &str) -> RrcRetained {
+    let guard = state.read().await;
+    RrcRetained {
+        display_status: guard.display_status(change_id).to_string(),
+        apply_count: guard.apply_count(change_id),
+        iteration_limit: guard
+            .apply_iteration_limit(change_id)
+            .map(|record| (record.attempts, record.max)),
+        has_error_history: guard.last_error(change_id).is_some(),
+        stalled: guard.stalled_change_ids().contains(change_id),
+    }
+}
+
+impl Fixture {
+    fn rrc_port_calls(&self) -> (Vec<String>, Vec<String>, usize, Vec<String>) {
+        (
+            self.queue.added.lock().expect("added").clone(),
+            self.queue.removed.lock().expect("removed").clone(),
+            *self.queue.notified.lock().expect("notified"),
+            self.queue.cancellations.lock().expect("cancels").clone(),
+        )
+    }
+}
+
+/// Row 8: a mark on terminal Error changes only marks.
+#[tokio::test]
+async fn requeue_retry_characterization_row8_mark_on_error_changes_only_marks() {
+    let fixture = fixture(&[RRC_ALPHA, RRC_SIBLING]);
+    rrc_seed_error_with_history(&fixture.state, RRC_ALPHA).await;
+    rrc_seed_error_with_history(&fixture.state, RRC_SIBLING).await;
+    let alpha_before = rrc_retained(&fixture.state, RRC_ALPHA).await;
+    let sibling_before = rrc_retained(&fixture.state, RRC_SIBLING).await;
+    let snapshot_before = fixture.snapshot(RRC_ALPHA).await;
+
+    let outcome = fixture
+        .service
+        .set_execution_mark(RRC_ALPHA, true)
+        .await
+        .expect("a terminal-error row is markable");
+
+    assert_eq!(
+        outcome,
+        OperatorOutcome::MarkSet {
+            change_id: RRC_ALPHA.to_string(),
+            marked: true,
+        }
+    );
+    assert_eq!(
+        fixture.snapshot(RRC_ALPHA).await,
+        MutationSnapshot {
+            marks: vec![RRC_ALPHA.to_string()],
+            ..snapshot_before
+        },
+        "only the mark set moves: no reducer, queue, hook, notification, or retry edge"
+    );
+    assert_eq!(
+        fixture.rrc_port_calls(),
+        (Vec::new(), Vec::new(), 0, Vec::new()),
+        "a mark makes zero queue-port calls"
+    );
+    assert_eq!(
+        rrc_retained(&fixture.state, RRC_ALPHA).await,
+        alpha_before,
+        "the retained iteration-limit diagnostic is not consumed by a mark"
+    );
+    assert_eq!(
+        rrc_retained(&fixture.state, RRC_SIBLING).await,
+        sibling_before
+    );
+    assert!(!fixture.marks.is_marked(RRC_SIBLING));
+}
+
+/// Row 8: accepted terminal-error retry publishes exactly one edge; a repeat
+/// after the error is consumed publishes none.
+#[tokio::test]
+async fn requeue_retry_characterization_row8_accepted_retry_publishes_one_edge() {
+    let fixture = fixture(&[RRC_ALPHA, RRC_SIBLING]);
+    rrc_seed_error_with_history(&fixture.state, RRC_ALPHA).await;
+    rrc_seed_error_with_history(&fixture.state, RRC_SIBLING).await;
+    let sibling_before = rrc_retained(&fixture.state, RRC_SIBLING).await;
+    assert_eq!(
+        rrc_retained(&fixture.state, RRC_ALPHA)
+            .await
+            .iteration_limit,
+        Some((2, 2))
+    );
+
+    let plan = fixture
+        .service
+        .retry_change(RRC_ALPHA)
+        .await
+        .expect("terminal Error is retryable");
+
+    assert_eq!(plan.change_ids, vec![RRC_ALPHA.to_string()]);
+    assert_eq!(plan.routes, vec![RetryRoute::TerminalError]);
+    assert!(plan.explicit_retry);
+    assert_eq!(
+        fixture.queue.explicit_retry_edges(),
+        vec![(RRC_ALPHA.to_string(), RetryEdgeAuthority::TerminalError)],
+        "exactly one TerminalError explicit-retry edge"
+    );
+    assert!(fixture.marks.is_marked(RRC_ALPHA));
+    assert!(
+        fixture.hooks.adds().is_empty() && fixture.hooks.removes().is_empty(),
+        "the retry route runs no ordinary queue-add hook"
+    );
+    assert_eq!(
+        fixture.rrc_port_calls(),
+        (Vec::new(), Vec::new(), 0, Vec::new()),
+        "retry_change makes no dynamic-queue add, removal, wake, or cancellation"
+    );
+    assert_eq!(
+        rrc_retained(&fixture.state, RRC_ALPHA).await,
+        RrcRetained {
+            display_status: "queued".to_string(),
+            apply_count: 0,
+            iteration_limit: None,
+            has_error_history: false,
+            stalled: false,
+        },
+        "the accepted route consumes the retained diagnostic and history"
+    );
+
+    let repeated = fixture.service.retry_change(RRC_ALPHA).await;
+    assert_eq!(
+        repeated,
+        Err(OperatorCommandError::RetryUnsupported {
+            change_id: RRC_ALPHA.to_string(),
+            display_status: "queued".to_string(),
+        })
+    );
+    assert_eq!(
+        fixture.queue.explicit_retry_edges().len(),
+        1,
+        "no second retry edge after the error was consumed"
+    );
+    assert_eq!(
+        rrc_retained(&fixture.state, RRC_SIBLING).await,
+        sibling_before
+    );
+    assert!(!fixture.marks.is_marked(RRC_SIBLING));
+}
+
+/// Row 8: retry of a final outcome is refused with no effects.
+#[tokio::test]
+async fn requeue_retry_characterization_row8_refused_final_target_has_no_effects() {
+    let fixture = fixture(&[RRC_ALPHA]);
+    fixture
+        .state
+        .write()
+        .await
+        .apply_execution_event(&ExecutionEvent::MergeCompleted {
+            change_id: RRC_ALPHA.to_string(),
+            revision: "rev".to_string(),
+        });
+    let snapshot_before = fixture.snapshot(RRC_ALPHA).await;
+    assert_eq!(snapshot_before.display_status, "merged");
+
+    let refused = fixture.service.retry_change(RRC_ALPHA).await;
+
+    assert_eq!(
+        refused,
+        Err(OperatorCommandError::RetryUnsupported {
+            change_id: RRC_ALPHA.to_string(),
+            display_status: "merged".to_string(),
+        })
+    );
+    assert_eq!(fixture.snapshot(RRC_ALPHA).await, snapshot_before);
+    assert_eq!(
+        fixture.rrc_port_calls(),
+        (Vec::new(), Vec::new(), 0, Vec::new())
+    );
+}
+
+/// Row 9: with a real DynamicQueue and a cooperative tokio worker, the dequeue
+/// commits only after the worker acknowledges cancellation by unregistering.
+#[tokio::test]
+async fn requeue_retry_characterization_row9_dequeue_commits_after_acknowledgement() {
+    let state = shared_state(&[RRC_ALPHA, RRC_SIBLING]);
+    let queue = DynamicQueue::new();
+    let marks = Arc::new(ExecutionMarkStore::new());
+    // Generous safeguard only; ordering is proven by the barrier below.
+    let service = OperatorCommandService::new(
+        state.clone(),
+        Arc::new(queue.clone()),
+        Arc::new(RecordingHooks::default()),
+        marks.clone(),
+    )
+    .with_cancellation_timeout(Duration::from_secs(30));
+    {
+        let mut guard = state.write().await;
+        guard.apply_execution_event(&ExecutionEvent::ApplyStarted {
+            change_id: RRC_ALPHA.to_string(),
+            command: "apply".to_string(),
+        });
+    }
+    service
+        .set_execution_mark(RRC_ALPHA, true)
+        .await
+        .expect("mark the active change");
+    service
+        .set_execution_mark(RRC_SIBLING, true)
+        .await
+        .expect("mark the sibling");
+
+    let token = CancellationToken::new();
+    queue
+        .register_kill_token(RRC_ALPHA.to_string(), token.clone())
+        .await;
+    let (observed_tx, observed_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let worker_queue = queue.clone();
+    let worker = tokio::spawn(async move {
+        token.cancelled().await;
+        observed_tx.send(()).expect("test is listening");
+        release_rx.await.expect("test releases the worker");
+        worker_queue.unregister_kill_token(RRC_ALPHA).await;
+    });
+
+    let driver = async {
+        observed_rx.await.expect("worker observed cancellation");
+        // Cancellation reached the worker, but it has not acknowledged yet.
+        assert_eq!(state.read().await.display_status(RRC_ALPHA), "applying");
+        assert!(
+            marks.is_marked(RRC_ALPHA),
+            "mark unchanged before acknowledgement"
+        );
+        release_tx.send(()).expect("worker is waiting");
+    };
+    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(service.stop_and_dequeue(RRC_ALPHA), driver)
+    })
+    .await
+    .expect("safeguard: the handshake completes");
+    worker.await.expect("worker joined");
+
+    assert_eq!(
+        outcome.expect("confirmed termination commits the dequeue"),
+        OperatorOutcome::Dequeued {
+            change_id: RRC_ALPHA.to_string(),
+            settlement: StopSettlement {
+                cancelled_phase: ExecutionPhase::Apply,
+                last_completed_phase: None,
+                apply_commit_present: None,
+                apply_commit_oid: None,
+            },
+        }
+    );
+    let guard = state.read().await;
+    assert_eq!(guard.display_status(RRC_ALPHA), "not queued");
+    assert!(guard.change_runtime(RRC_ALPHA).expect("alpha").dequeued);
+    drop(guard);
+    assert!(!marks.is_marked(RRC_ALPHA), "dequeue revokes the mark");
+    assert!(marks.is_marked(RRC_SIBLING), "unrelated mark preserved");
+    assert!(
+        queue.drain_explicit_retries().await.is_empty(),
+        "stop-and-dequeue publishes no retry edge"
+    );
+}
+
+/// Row 9: missing handle, cancellation failure, and timeout commit no dequeue.
+#[tokio::test(start_paused = true)]
+async fn requeue_retry_characterization_row9_failed_cancellation_commits_no_dequeue() {
+    let cases = [
+        (
+            "missing handle",
+            CancellationBehavior::NoHandle,
+            OperatorCommandError::MissingCancellationHandle {
+                change_id: RRC_ALPHA.to_string(),
+            },
+        ),
+        (
+            "cancellation failure",
+            CancellationBehavior::Fails("cancel channel closed".to_string()),
+            OperatorCommandError::CancellationFailed {
+                change_id: RRC_ALPHA.to_string(),
+                message: "cancel channel closed".to_string(),
+            },
+        ),
+        (
+            "timeout",
+            CancellationBehavior::NeverTerminates,
+            // Paused clock: the 50 ms bound elapses without wall-clock waiting.
+            OperatorCommandError::TerminationTimeout {
+                change_id: RRC_ALPHA.to_string(),
+                waited: Duration::from_millis(50),
+            },
+        ),
+    ];
+    for (label, behavior, expected) in cases {
+        let fixture = fixture_with_cancellation(&[RRC_ALPHA], behavior);
+        fixture
+            .state
+            .write()
+            .await
+            .apply_execution_event(&ExecutionEvent::ApplyStarted {
+                change_id: RRC_ALPHA.to_string(),
+                command: "apply".to_string(),
+            });
+        fixture
+            .service
+            .set_execution_mark(RRC_ALPHA, true)
+            .await
+            .expect("mark");
+        let before = fixture.snapshot(RRC_ALPHA).await;
+
+        let error = fixture
+            .service
+            .stop_and_dequeue(RRC_ALPHA)
+            .await
+            .expect_err(label);
+
+        assert_eq!(error, expected, "{label}");
+        assert_eq!(
+            fixture.snapshot(RRC_ALPHA).await,
+            before,
+            "{label}: no commit"
+        );
+        assert_eq!(
+            fixture.state.read().await.display_status(RRC_ALPHA),
+            "applying",
+            "{label}"
+        );
+        assert!(fixture.marks.is_marked(RRC_ALPHA), "{label}: mark retained");
+        assert!(fixture.queue.explicit_retries().is_empty(), "{label}");
+    }
+}
+
+/// Row 9: stop_and_dequeue on an event-seeded Error with no cancellation
+/// handle treats the idle row as already terminated and applies DequeueChange
+/// directly, removing terminal Error while retaining diagnostics.
+///
+/// Frontend admission of this path is uncharacterized here; nothing is
+/// inferred about its public reachability.
+#[tokio::test]
+async fn requeue_retry_characterization_row9_stop_and_dequeue_clears_event_seeded_error() {
+    let fixture =
+        fixture_with_cancellation(&[RRC_ALPHA, RRC_SIBLING], CancellationBehavior::NoHandle);
+    rrc_seed_error_with_history(&fixture.state, RRC_ALPHA).await;
+    rrc_seed_error_with_history(&fixture.state, RRC_SIBLING).await;
+    fixture
+        .service
+        .set_execution_mark(RRC_ALPHA, true)
+        .await
+        .expect("mark");
+    let alpha_before = rrc_retained(&fixture.state, RRC_ALPHA).await;
+    let sibling_before = rrc_retained(&fixture.state, RRC_SIBLING).await;
+    assert_eq!(alpha_before.display_status, "error");
+
+    let outcome = fixture
+        .service
+        .stop_and_dequeue(RRC_ALPHA)
+        .await
+        .expect("a non-active row needs no handle");
+
+    assert!(
+        matches!(outcome, OperatorOutcome::Dequeued { ref change_id, .. } if change_id == RRC_ALPHA),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        rrc_retained(&fixture.state, RRC_ALPHA).await,
+        RrcRetained {
+            display_status: "not queued".to_string(),
+            ..alpha_before
+        },
+        "terminal Error is removed while count, diagnostic, history, and stall survive"
+    );
+    {
+        let guard = fixture.state.read().await;
+        let rt = guard.change_runtime(RRC_ALPHA).expect("alpha");
+        assert!(matches!(
+            rt.terminal,
+            crate::orchestration::state::TerminalState::None
+        ));
+        assert!(rt.dequeued);
+        assert!(!guard.is_ordinary_queue_eligible(RRC_ALPHA));
+    }
+    assert!(!fixture.marks.is_marked(RRC_ALPHA), "mark cleared");
+    assert_eq!(
+        fixture.queue.cancellations.lock().expect("cancels").clone(),
+        vec![RRC_ALPHA.to_string()]
+    );
+    assert!(fixture.queue.explicit_retries().is_empty(), "no retry edge");
+    assert_eq!(
+        rrc_retained(&fixture.state, RRC_SIBLING).await,
+        sibling_before
+    );
+}
+
+/// Candidate proposal refresh through the shared service.
+mod refresh;
+
+// ============================================================================
+// unify-requeue-retry-contract, row 5: Start-selected marked Error
+// ============================================================================
+
+/// Row 5 of the requeue/retry contract (`docs/development/
+/// requeue-retry-characterization.md`): a marked terminal Error in `Stopped`
+/// mode is retried through the shared Start transaction exactly once.
+///
+/// Integration-scoped over the real operator service and the real
+/// [`crate::orchestration::run_control::RunControlService`]; the scheduler is
+/// the shared recording double, so no boundary is spawned. This row proves the
+/// service-side effects only — one `RetryError`, one target-specific
+/// `TerminalError` edge, the restored mark, and refusal while stopping. Whether
+/// the scheduler releases budget for that edge is row 1's scheduler assertion
+/// (`parallel::tests::requeue_contract`), not this test's.
+#[tokio::test]
+async fn requeue_retry_contract_start_selected_error_publishes_one_edge() {
+    use crate::orchestration::run_control::testing::{RecordingScheduler, SchedulerCall};
+    use crate::orchestration::run_control::{
+        ResolveReservations, RunCommandKind, RunControlError, RunControlOutcome, RunControlService,
+        SchedulerEffect, StartEligibility,
+    };
+
+    let fixture = fixture(&[RRC_ALPHA, RRC_SIBLING]);
+    rrc_seed_error_with_history(&fixture.state, RRC_ALPHA).await;
+    let sibling_before = rrc_retained(&fixture.state, RRC_SIBLING).await;
+    let scheduler = Arc::new(RecordingScheduler::new());
+    let run_control = RunControlService::new(
+        fixture.state.clone(),
+        Arc::new(OperatorCommandService::new(
+            fixture.state.clone(),
+            fixture.queue.clone(),
+            fixture.hooks.clone(),
+            fixture.marks.clone(),
+        )),
+        scheduler.clone(),
+        Arc::new(ResolveReservations::new()),
+        Arc::new(StartEligibility::new()),
+    );
+    fixture.marks.set(RRC_ALPHA, true);
+    let error_before = rrc_retained(&fixture.state, RRC_ALPHA).await;
+    assert_eq!(error_before.display_status, "error");
+    assert_eq!(error_before.iteration_limit, Some((2, 2)));
+
+    // Refused while stopping, with no effect of any kind.
+    let snapshot_before = fixture.snapshot(RRC_ALPHA).await;
+    let refused = run_control
+        .start(OperatorMode::Stopping)
+        .await
+        .expect_err("Start is refused while the run is stopping");
+    assert!(
+        matches!(
+            refused,
+            RunControlError::InvalidMode {
+                command: RunCommandKind::Start,
+                mode: OperatorMode::Stopping,
+            }
+        ),
+        "unexpected refusal: {refused:?}"
+    );
+    assert_eq!(fixture.snapshot(RRC_ALPHA).await, snapshot_before);
+    assert_eq!(rrc_retained(&fixture.state, RRC_ALPHA).await, error_before);
+    assert!(fixture.queue.explicit_retry_edges().is_empty());
+    assert!(scheduler.calls().is_empty(), "no boundary was touched");
+
+    // Once stop settled, the same marked Error is a retry-class Start target.
+    let outcome = run_control
+        .start(OperatorMode::Stopped)
+        .await
+        .expect("a marked terminal Error is startable once stop settled");
+    assert_eq!(
+        outcome,
+        RunControlOutcome::RunDispatched {
+            change_ids: vec![RRC_ALPHA.to_string()],
+            explicit_retry: true,
+            scheduler: SchedulerEffect::Started,
+            excluded: Vec::new(),
+        }
+    );
+    assert_eq!(
+        fixture.queue.explicit_retry_edges(),
+        vec![(RRC_ALPHA.to_string(), RetryEdgeAuthority::TerminalError)],
+        "exactly one target-specific terminal-error edge"
+    );
+    assert_eq!(
+        scheduler.calls(),
+        vec![SchedulerCall::Started {
+            targets: vec![RRC_ALPHA.to_string()],
+            explicit_retry: true,
+        }],
+        "one boundary starts, with explicit-retry semantics"
+    );
+    assert!(
+        fixture.marks.is_marked(RRC_ALPHA),
+        "the accepted retry route restores the execution mark"
+    );
+    assert_eq!(
+        rrc_retained(&fixture.state, RRC_ALPHA).await,
+        RrcRetained {
+            display_status: "queued".to_string(),
+            apply_count: 0,
+            iteration_limit: None,
+            has_error_history: false,
+            stalled: false,
+        },
+        "one RetryError consumed the terminal Error and its retained evidence"
+    );
+    let repeated = fixture.state.write().await.apply_command(
+        crate::orchestration::state::ReducerCommand::RetryError(RRC_ALPHA.to_string()),
+    );
+    assert!(
+        matches!(repeated, crate::orchestration::state::ReduceOutcome::NoOp),
+        "the Error was already consumed by exactly one RetryError: {repeated:?}"
+    );
+    assert_eq!(
+        rrc_retained(&fixture.state, RRC_SIBLING).await,
+        sibling_before
+    );
+    assert!(!fixture.marks.is_marked(RRC_SIBLING));
+}
+
+// ============================================================================
+// Idle stop-and-dequeue requeue: stop acknowledgement (unit)
+// ============================================================================
+//
+// Real `DynamicQueue` behind the port; in-memory reducer; no process, Git, or
+// network. The admission gate's view of the marker is read through
+// `settle_stop_at_admission`, which is exactly the call the scheduler makes.
+
+/// Port that delegates to a real `DynamicQueue` and records, inside every
+/// acknowledgement, whether the reducer write guard was held at that instant.
+struct AckProbeQueue {
+    inner: DynamicQueue,
+    state: Arc<RwLock<OrchestratorState>>,
+    write_guard_held: StdMutex<Vec<bool>>,
+}
+
+#[async_trait]
+impl QueuePort for AckProbeQueue {
+    async fn add(&self, change_id: &str) -> bool {
+        QueuePort::add(&self.inner, change_id).await
+    }
+
+    async fn remove(&self, change_id: &str) -> bool {
+        QueuePort::remove(&self.inner, change_id).await
+    }
+
+    async fn request_cancellation(
+        &self,
+        change_id: &str,
+    ) -> std::result::Result<Option<TerminationWaiter>, String> {
+        QueuePort::request_cancellation(&self.inner, change_id).await
+    }
+
+    async fn request_stop(
+        &self,
+        change_id: &str,
+    ) -> std::result::Result<StopRequestOutcome, String> {
+        QueuePort::request_stop(&self.inner, change_id).await
+    }
+
+    async fn acknowledge_stop(&self, request: &StopRequest) {
+        self.write_guard_held
+            .lock()
+            .expect("probe lock")
+            .push(self.state.try_read().is_err());
+        QueuePort::acknowledge_stop(&self.inner, request).await;
+    }
+
+    async fn notify_scheduler(&self) {
+        QueuePort::notify_scheduler(&self.inner).await;
+    }
+}
+
+/// Service over a real `DynamicQueue`, returning the marks it settles.
+fn idle_requeue_fixture(
+    ids: &[&str],
+) -> (
+    OperatorCommandService,
+    Arc<RwLock<OrchestratorState>>,
+    DynamicQueue,
+    Arc<ExecutionMarkStore>,
+) {
+    let state = shared_state(ids);
+    let queue = DynamicQueue::new();
+    let marks = Arc::new(ExecutionMarkStore::new());
+    let service = OperatorCommandService::new(
+        state.clone(),
+        Arc::new(queue.clone()),
+        Arc::new(RecordingHooks::default()),
+        marks.clone(),
+    )
+    .with_cancellation_timeout(Duration::from_millis(500));
+    (service, state, queue, marks)
+}
+
+/// The admission gate's marker decision on the current reducer eligibility.
+async fn gate_disposition(
+    state: &Arc<RwLock<OrchestratorState>>,
+    queue: &DynamicQueue,
+    change_id: &str,
+) -> crate::tui::queue::StopAdmission {
+    let guard = state.read().await;
+    let eligible = guard.is_ordinary_queue_eligible(change_id);
+    queue.settle_stop_at_admission(change_id, eligible).await
+}
+
+async fn requeue(state: &Arc<RwLock<OrchestratorState>>, change_id: &str) {
+    let outcome = state
+        .write()
+        .await
+        .apply_command(ReducerCommand::AddToQueue(change_id.to_string()));
+    assert!(
+        matches!(outcome, ReduceOutcome::Changed(_)),
+        "the requeue must be accepted by the reducer, got {outcome:?}"
+    );
+}
+
+#[tokio::test]
+async fn idle_dequeue_requeue_service_applied_dequeue_acknowledges_under_the_reducer_write_guard() {
+    use crate::tui::queue::StopAdmission;
+
+    let state = shared_state(&["alpha"]);
+    let queue = DynamicQueue::new();
+    let probe = Arc::new(AckProbeQueue {
+        inner: queue.clone(),
+        state: state.clone(),
+        write_guard_held: StdMutex::new(Vec::new()),
+    });
+    let service = OperatorCommandService::new(
+        state.clone(),
+        probe.clone(),
+        Arc::new(RecordingHooks::default()),
+        Arc::new(ExecutionMarkStore::new()),
+    );
+    requeue(&state, "alpha").await;
+
+    let outcome = service
+        .stop_and_dequeue("alpha")
+        .await
+        .expect("an idle queued row is dequeued");
+    assert!(matches!(outcome, OperatorOutcome::Dequeued { .. }));
+    assert_eq!(
+        probe.write_guard_held.lock().expect("probe lock").clone(),
+        vec![true],
+        "exactly one acknowledgement, made while the reducer write guard was held"
+    );
+
+    requeue(&state, "alpha").await;
+    assert_eq!(
+        gate_disposition(&state, &queue, "alpha").await,
+        StopAdmission::Released
+    );
+}
+
+#[tokio::test]
+async fn idle_dequeue_requeue_service_reducer_rejected_dequeue_leaves_the_marker_requested() {
+    use crate::tui::queue::StopAdmission;
+
+    let (service, state, queue, _marks) = idle_requeue_fixture(&["alpha"]);
+    state
+        .write()
+        .await
+        .apply_execution_event(&ExecutionEvent::MergeCompleted {
+            change_id: "alpha".to_string(),
+            revision: "rev-a".to_string(),
+        });
+
+    let outcome = service
+        .stop_and_dequeue("alpha")
+        .await
+        .expect("a merged row settles as a reducer no-op");
+    assert_eq!(
+        outcome,
+        OperatorOutcome::NoOp {
+            change_id: "alpha".to_string(),
+            reason: NoOpReason::ReducerRejected,
+        }
+    );
+    assert!(queue.is_stopped("alpha").await);
+    assert_eq!(
+        queue.settle_stop_at_admission("alpha", true).await,
+        StopAdmission::Refused,
+        "an unapplied stop is never acknowledged"
+    );
+}
+
+#[tokio::test]
+async fn idle_dequeue_requeue_service_overlapping_begins_do_not_cross_acknowledge() {
+    use crate::tui::queue::StopAdmission;
+
+    let (service, state, queue, _marks) = idle_requeue_fixture(&["alpha"]);
+    requeue(&state, "alpha").await;
+
+    let a = service
+        .begin_stop_and_dequeue("alpha")
+        .await
+        .expect("begin A");
+    let b = service
+        .begin_stop_and_dequeue("alpha")
+        .await
+        .expect("begin B");
+    a.confirm_termination().await.expect("idle: no task");
+    let outcome = service
+        .commit_stop_and_dequeue(&a, ApplyCommitEvidence::unknown())
+        .await
+        .expect("commit A");
+    assert!(matches!(outcome, OperatorOutcome::Dequeued { .. }));
+
+    requeue(&state, "alpha").await;
+    assert_eq!(
+        gate_disposition(&state, &queue, "alpha").await,
+        StopAdmission::Refused,
+        "A's commit must not acknowledge while B can still commit"
+    );
+    drop(b);
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_dequeue_requeue_service_timed_out_stop_leaves_the_marker_requested() {
+    use crate::tui::queue::StopAdmission;
+
+    let (service, state, queue, _marks) = idle_requeue_fixture(&["alpha"]);
+    requeue(&state, "alpha").await;
+    // A registered handle whose task never reports completion.
+    queue
+        .register_kill_token("alpha".to_string(), CancellationToken::new())
+        .await;
+
+    let error = service
+        .stop_and_dequeue("alpha")
+        .await
+        .expect_err("termination is never confirmed");
+    assert!(
+        matches!(error, OperatorCommandError::TerminationTimeout { .. }),
+        "got {error:?}"
+    );
+    assert_eq!(
+        state.read().await.display_status("alpha"),
+        "queued",
+        "no dequeue was committed"
+    );
+    assert_eq!(
+        gate_disposition(&state, &queue, "alpha").await,
+        StopAdmission::Refused,
+        "a timed-out stop is never acknowledged"
+    );
+}
+
+#[tokio::test]
+async fn idle_dequeue_requeue_service_force_stop_acknowledges_only_an_applied_stop_and_always_clears_the_mark(
+) {
+    use crate::tui::queue::StopAdmission;
+
+    // Applied: an admitted idle row settles into `stopped`; the acknowledged
+    // marker is released once `ResumeStopped` re-admits it.
+    let (service, state, queue, marks) = idle_requeue_fixture(&["alpha"]);
+    requeue(&state, "alpha").await;
+    marks.set("alpha", true);
+    let outcome = service
+        .force_stop_change("alpha")
+        .await
+        .expect("an admitted idle row is eligible for dequeue-only settlement");
+    assert!(matches!(outcome, OperatorOutcome::ForceStopped { .. }));
+    assert!(!marks.is_marked("alpha"));
+    assert_eq!(state.read().await.display_status("alpha"), "stopped");
+    let resumed = state
+        .write()
+        .await
+        .apply_command(ReducerCommand::ResumeStopped("alpha".to_string()));
+    assert!(matches!(resumed, ReduceOutcome::Changed(_)));
+    assert_eq!(
+        gate_disposition(&state, &queue, "alpha").await,
+        StopAdmission::Released
+    );
+
+    // Not applied: the row became terminal between begin and commit, so
+    // `StopChange` is a no-op. The mark is still cleared and the outcome is
+    // still `ForceStopped`, but the marker stays requested.
+    let (service, state, queue, marks) = idle_requeue_fixture(&["beta"]);
+    requeue(&state, "beta").await;
+    marks.set("beta", true);
+    let pending = service
+        .begin_force_stop_change("beta")
+        .await
+        .expect("admitted idle row");
+    state
+        .write()
+        .await
+        .apply_execution_event(&ExecutionEvent::MergeCompleted {
+            change_id: "beta".to_string(),
+            revision: "rev-b".to_string(),
+        });
+    pending.confirm_termination().await.expect("no task");
+    let outcome = service
+        .commit_force_stop_change(&pending, ApplyCommitEvidence::unknown())
+        .await
+        .expect("commit");
+    assert!(matches!(outcome, OperatorOutcome::ForceStopped { .. }));
+    assert!(!marks.is_marked("beta"));
+    assert_eq!(
+        queue.settle_stop_at_admission("beta", true).await,
+        StopAdmission::Refused
     );
 }

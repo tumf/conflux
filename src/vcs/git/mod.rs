@@ -372,7 +372,7 @@ impl GitWorkspaceManager {
             return None;
         }
 
-        // Old format: ws-{change_id}-{hex_suffix}
+        // Old format: ws-{change_id}-{hex_suffix}; any other ws-* branch is its own change id.
         if let Some(without_prefix) = worktree_name.strip_prefix("ws-") {
             // Find the last dash followed by hex digits (the unique suffix)
             if let Some(last_dash_pos) = without_prefix.rfind('-') {
@@ -384,13 +384,50 @@ impl GitWorkspaceManager {
                     return Some(without_prefix[..last_dash_pos].to_string());
                 }
             }
-
-            // Fallback: return everything after "ws-"
-            return Some(without_prefix.to_string());
         }
 
         // New format: branch name is the change_id directly
         Some(worktree_name.to_string())
+    }
+
+    /// Whether a worktree branch belongs to the change: exact branch or legacy `ws-<id>-<hex7+>`.
+    fn branch_matches_change(branch: &str, sanitized_change_id: &str) -> bool {
+        branch == sanitized_change_id
+            || Self::extract_change_id_from_worktree_name(branch).as_deref()
+                == Some(sanitized_change_id)
+    }
+}
+
+/// Pick the worktree for a change from `git worktree list --porcelain` output.
+///
+/// The worktree whose branch equals the change id wins wherever it appears;
+/// otherwise the sole legacy `ws-<id>-<hex7+>` worktree; two or more legacy
+/// candidates are ambiguous and yield `None`.
+fn select_worktree_for_change(porcelain: &str, sanitized_change_id: &str) -> Option<PathBuf> {
+    let mut current_path: Option<PathBuf> = None;
+    let mut legacy: Vec<PathBuf> = Vec::new();
+
+    for line in porcelain.lines() {
+        if let Some(path) = line.strip_prefix("worktree ") {
+            current_path = Some(PathBuf::from(path));
+        } else if let Some(branch_name) = line.strip_prefix("branch refs/heads/") {
+            if let Some(path) = &current_path {
+                if branch_name == sanitized_change_id {
+                    return Some(path.clone());
+                }
+                if GitWorkspaceManager::branch_matches_change(branch_name, sanitized_change_id) {
+                    legacy.push(path.clone());
+                }
+            }
+        } else if line.is_empty() {
+            current_path = None;
+        }
+    }
+
+    if legacy.len() == 1 {
+        legacy.pop()
+    } else {
+        None
     }
 }
 
@@ -406,26 +443,23 @@ pub async fn get_worktree_path_for_change(
 ) -> VcsResult<Option<PathBuf>> {
     let output = commands::run_git(&["worktree", "list", "--porcelain"], repo_root).await?;
     let sanitized = change_id.replace(['/', '\\', ' '], "-");
+    let selected = select_worktree_for_change(&output, &sanitized);
 
-    let mut current_path: Option<PathBuf> = None;
-
-    for line in output.lines() {
-        if let Some(path) = line.strip_prefix("worktree ") {
-            current_path = Some(PathBuf::from(path));
-        } else if let Some(branch_name) = line.strip_prefix("branch refs/heads/") {
-            if let Some(extracted_change_id) =
-                GitWorkspaceManager::extract_change_id_from_worktree_name(branch_name)
-            {
-                if extracted_change_id == sanitized {
-                    return Ok(current_path);
-                }
-            }
-        } else if line.is_empty() {
-            current_path = None;
+    if selected.is_none() {
+        let legacy: Vec<&str> = output
+            .lines()
+            .filter_map(|line| line.strip_prefix("branch refs/heads/"))
+            .filter(|branch| GitWorkspaceManager::branch_matches_change(branch, &sanitized))
+            .collect();
+        if legacy.len() > 1 {
+            warn!(
+                "Ambiguous legacy worktrees for change '{}': {:?}; none selected",
+                change_id, legacy
+            );
         }
     }
 
-    Ok(None)
+    Ok(selected)
 }
 
 /// List change IDs that currently have worktrees.
@@ -552,26 +586,22 @@ impl GitWorkspaceManager {
                 // End of entry, process if we have both path and branch
                 if let (Some(path), Some(branch)) = (&current_worktree_path, &current_branch) {
                     // Check if this worktree matches our change_id
-                    if let Some(extracted_change_id) =
-                        Self::extract_change_id_from_worktree_name(branch)
-                    {
-                        if extracted_change_id == sanitized_change_id {
-                            // Get last modified time
-                            let last_modified = if path.exists() {
-                                path.metadata()
-                                    .and_then(|m| m.modified())
-                                    .unwrap_or(SystemTime::UNIX_EPOCH)
-                            } else {
-                                SystemTime::UNIX_EPOCH
-                            };
+                    if Self::branch_matches_change(branch, &sanitized_change_id) {
+                        // Get last modified time
+                        let last_modified = if path.exists() {
+                            path.metadata()
+                                .and_then(|m| m.modified())
+                                .unwrap_or(SystemTime::UNIX_EPOCH)
+                        } else {
+                            SystemTime::UNIX_EPOCH
+                        };
 
-                            candidates.push(WorkspaceInfo {
-                                path: path.clone(),
-                                change_id: change_id.to_string(),
-                                workspace_name: branch.clone(),
-                                last_modified,
-                            });
-                        }
+                        candidates.push(WorkspaceInfo {
+                            path: path.clone(),
+                            change_id: change_id.to_string(),
+                            workspace_name: branch.clone(),
+                            last_modified,
+                        });
                     }
                 }
 
@@ -583,23 +613,21 @@ impl GitWorkspaceManager {
 
         // Process last entry if exists
         if let (Some(path), Some(branch)) = (&current_worktree_path, &current_branch) {
-            if let Some(extracted_change_id) = Self::extract_change_id_from_worktree_name(branch) {
-                if extracted_change_id == sanitized_change_id {
-                    let last_modified = if path.exists() {
-                        path.metadata()
-                            .and_then(|m| m.modified())
-                            .unwrap_or(SystemTime::UNIX_EPOCH)
-                    } else {
-                        SystemTime::UNIX_EPOCH
-                    };
+            if Self::branch_matches_change(branch, &sanitized_change_id) {
+                let last_modified = if path.exists() {
+                    path.metadata()
+                        .and_then(|m| m.modified())
+                        .unwrap_or(SystemTime::UNIX_EPOCH)
+                } else {
+                    SystemTime::UNIX_EPOCH
+                };
 
-                    candidates.push(WorkspaceInfo {
-                        path: path.clone(),
-                        change_id: change_id.to_string(),
-                        workspace_name: branch.clone(),
-                        last_modified,
-                    });
-                }
+                candidates.push(WorkspaceInfo {
+                    path: path.clone(),
+                    change_id: change_id.to_string(),
+                    workspace_name: branch.clone(),
+                    last_modified,
+                });
             }
         }
 
@@ -660,6 +688,24 @@ impl GitWorkspaceManager {
 
         // Remove the worktree if it exists. Keep directory on teardown failure.
         if workspace_info.path.exists() {
+            // Fail closed: uncommitted (incl. untracked) work or an unreadable status keeps the worktree.
+            match commands::has_uncommitted_changes(&workspace_info.path).await {
+                Ok((false, _)) => {}
+                Ok((true, _)) => {
+                    warn!(
+                        "Leaving inconsistent worktree '{}' at {:?} in place: it has uncommitted changes",
+                        workspace_info.workspace_name, workspace_info.path
+                    );
+                    return Ok(());
+                }
+                Err(e) => {
+                    warn!(
+                        "Leaving inconsistent worktree '{}' at {:?} in place: status check failed: {}",
+                        workspace_info.workspace_name, workspace_info.path, e
+                    );
+                    return Ok(());
+                }
+            }
             commands::worktree_remove_with_options(
                 &self.repo_root,
                 workspace_info.path.to_str().unwrap(),
@@ -676,17 +722,52 @@ impl GitWorkspaceManager {
             })?;
         }
 
-        // Delete the branch
-        if let Err(e) =
-            commands::branch_delete(&self.repo_root, &workspace_info.workspace_name).await
-        {
-            debug!(
-                "Failed to delete branch '{}': {} (may already be deleted)",
-                workspace_info.workspace_name, e
-            );
-        }
+        self.delete_branch_if_in_base(&workspace_info.workspace_name)
+            .await;
 
         Ok(())
+    }
+
+    /// Delete `branch` only when its tip is contained in the original (base) branch.
+    ///
+    /// Not `git branch -d`: that accepts a branch merged only into its upstream.
+    /// Any error, a non-ancestor tip, or a moved ref keeps the branch.
+    async fn delete_branch_if_in_base(&self, branch: &str) {
+        let oid = match commands::branch_ref_oid(&self.repo_root, branch).await {
+            Ok(None) => return,
+            Ok(Some(oid)) => oid,
+            Err(e) => {
+                warn!("Keeping branch '{}': cannot read ref: {}", branch, e);
+                return;
+            }
+        };
+        let base = match self.ensure_original_branch().await {
+            Ok(base) => base,
+            Err(e) => {
+                warn!("Keeping branch '{}': cannot resolve base: {}", branch, e);
+                return;
+            }
+        };
+        match commands::is_ancestor(&self.repo_root, &oid, &base).await {
+            Ok(true) => {}
+            Ok(false) => {
+                warn!(
+                    "Keeping branch '{}': commit {} is not contained in '{}'",
+                    branch, oid, base
+                );
+                return;
+            }
+            Err(e) => {
+                warn!("Keeping branch '{}': ancestry check failed: {}", branch, e);
+                return;
+            }
+        }
+        if let Err(e) = commands::branch_delete_at_oid(&self.repo_root, branch, &oid).await {
+            warn!(
+                "Keeping branch '{}': compare-and-delete failed: {}",
+                branch, e
+            );
+        }
     }
 }
 
@@ -982,45 +1063,41 @@ impl WorkspaceManager for GitWorkspaceManager {
         &mut self,
         change_id: &str,
     ) -> VcsResult<Option<WorkspaceInfo>> {
-        let mut candidates = self.find_all_worktrees_for_change(change_id).await?;
-
-        if candidates.is_empty() {
-            return Ok(None);
-        }
+        let candidates = self.find_all_worktrees_for_change(change_id).await?;
 
         // The expected branch name for this change
         let expected_branch = change_id.replace(['/', '\\', ' '], "-");
 
-        // Take the newest worktree (first in sorted list)
-        let newest = candidates.remove(0);
+        // Only the expected-branch worktree is ours to resume or clean up; Git
+        // allows at most one worktree per branch. Others (e.g. legacy ws-<id>-<hex>)
+        // may hold unrelated or unmerged work and are left in place.
+        let mut newest = None;
+        for candidate in candidates {
+            if candidate.workspace_name == expected_branch {
+                newest = Some(candidate);
+            } else {
+                warn!(
+                    "Worktree at {:?} on branch '{}' is not the branch '{}' of change '{}'; left in place",
+                    candidate.path, candidate.workspace_name, expected_branch, change_id
+                );
+            }
+        }
+        let Some(newest) = newest else {
+            return Ok(None);
+        };
 
-        // Validate the newest worktree for consistency
+        // Validate the worktree for consistency
         let is_consistent = self
             .validate_worktree_consistency(&newest, &expected_branch)
             .await?;
 
         if !is_consistent {
             info!(
-                "Newest worktree '{}' is inconsistent, cleaning up and creating new",
+                "Worktree '{}' is inconsistent, cleaning up and creating new",
                 newest.workspace_name
             );
             self.cleanup_inconsistent_worktree(&newest).await?;
-
-            // Also clean up older worktrees
-            for old_ws in candidates {
-                self.cleanup_inconsistent_worktree(&old_ws).await?;
-            }
-
             return Ok(None);
-        }
-
-        // Clean up older worktrees (even if consistent, we only keep the newest)
-        for old_ws in candidates {
-            info!(
-                "Cleaning up older worktree '{}' for change '{}'",
-                old_ws.workspace_name, change_id
-            );
-            self.cleanup_inconsistent_worktree(&old_ws).await?;
         }
 
         debug!(
@@ -1161,9 +1238,9 @@ mod tests {
 
     #[test]
     fn test_extract_change_id_from_worktree_name_no_suffix() {
-        // Worktree name without hex suffix (fallback case)
+        // Worktree name without hex suffix is not legacy
         let result = GitWorkspaceManager::extract_change_id_from_worktree_name("ws-my-change");
-        assert_eq!(result, Some("my-change".to_string()));
+        assert_eq!(result, Some("ws-my-change".to_string()));
     }
 
     #[test]
@@ -1180,8 +1257,8 @@ mod tests {
     fn test_extract_change_id_from_worktree_name_short_suffix() {
         // Suffix too short to be a hex timestamp (< 7 chars)
         let result = GitWorkspaceManager::extract_change_id_from_worktree_name("ws-change-abc");
-        // Falls through to the else branch, returns "change-abc"
-        assert_eq!(result, Some("change-abc".to_string()));
+        // Not the legacy shape: the branch is its own change id
+        assert_eq!(result, Some("ws-change-abc".to_string()));
     }
 
     #[test]
@@ -1189,8 +1266,8 @@ mod tests {
         // Non-hex characters in suffix
         let result =
             GitWorkspaceManager::extract_change_id_from_worktree_name("ws-change-notahex!");
-        // Falls through because suffix contains non-hex chars
-        assert_eq!(result, Some("change-notahex!".to_string()));
+        // Not the legacy shape: the branch is its own change id
+        assert_eq!(result, Some("ws-change-notahex!".to_string()));
     }
 
     #[test]
@@ -1399,6 +1476,8 @@ mod tests {
             .output()
             .await
             .unwrap();
+        git(repo_path, &["config", "user.email", "test@example.com"]).await;
+        git(repo_path, &["config", "user.name", "Test User"]).await;
 
         // Create initial commit
         std::fs::write(repo_path.join("test.txt"), "test").unwrap();
@@ -1442,5 +1521,266 @@ mod tests {
         let result = get_worktree_path_for_change(repo_path, "nonexistent").await;
         assert!(result.is_ok());
         assert!(result.unwrap().is_none());
+    }
+
+    // --- worktree discovery protection ---
+
+    fn porcelain(entries: &[(&str, &str)]) -> String {
+        entries
+            .iter()
+            .map(|(path, branch)| {
+                format!("worktree {path}\nHEAD 0123456789abcdef\nbranch refs/heads/{branch}\n\n")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn worktree_discovery_select_prefers_exact_in_either_order() {
+        let legacy_first = porcelain(&[
+            ("/r", "main"),
+            ("/w/legacy", "ws-foo-abcdef12"),
+            ("/w/foo", "foo"),
+        ]);
+        let exact_first = porcelain(&[
+            ("/r", "main"),
+            ("/w/foo", "foo"),
+            ("/w/legacy", "ws-foo-abcdef12"),
+        ]);
+        assert_eq!(
+            select_worktree_for_change(&legacy_first, "foo"),
+            Some(PathBuf::from("/w/foo"))
+        );
+        assert_eq!(
+            select_worktree_for_change(&exact_first, "foo"),
+            Some(PathBuf::from("/w/foo"))
+        );
+    }
+
+    #[test]
+    fn worktree_discovery_select_uses_sole_legacy_candidate() {
+        let text = porcelain(&[
+            ("/r", "main"),
+            ("/w/legacy", "ws-foo-abcdef12"),
+            ("/w/bar", "bar"),
+        ]);
+        assert_eq!(
+            select_worktree_for_change(&text, "foo"),
+            Some(PathBuf::from("/w/legacy"))
+        );
+    }
+
+    #[test]
+    fn worktree_discovery_select_refuses_ambiguous_legacy_candidates() {
+        let text = porcelain(&[
+            ("/r", "main"),
+            ("/w/a", "ws-foo-abcdef12"),
+            ("/w/b", "ws-foo-1234567"),
+        ]);
+        assert_eq!(select_worktree_for_change(&text, "foo"), None);
+    }
+
+    async fn git(cwd: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?}: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    async fn branch_exists_in(repo: &Path, branch: &str) -> bool {
+        commands::branch_ref_oid(repo, branch)
+            .await
+            .unwrap()
+            .is_some()
+    }
+
+    /// Temp repo on `main` with one commit, plus a manager rooted there.
+    async fn discovery_repo() -> (GitWorkspaceManager, TempDir) {
+        let temp_dir = TempDir::new().unwrap();
+        let repo = temp_dir.path();
+        git(repo, &["init", "-b", "main"]).await;
+        git(repo, &["config", "user.email", "test@example.com"]).await;
+        git(repo, &["config", "user.name", "Test User"]).await;
+        std::fs::write(repo.join("README.md"), "test").unwrap();
+        git(repo, &["add", "."]).await;
+        git(repo, &["commit", "-m", "Initial commit"]).await;
+        let manager = GitWorkspaceManager::new(
+            repo.join("worktrees"),
+            repo.to_path_buf(),
+            3,
+            OrchestratorConfig::default(),
+        );
+        (manager, temp_dir)
+    }
+
+    /// Add a worktree on new branch `branch` and commit one file in it.
+    async fn add_worktree_with_commit(repo: &Path, branch: &str) -> PathBuf {
+        let path = repo.join("worktrees").join(branch);
+        git(
+            repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                branch,
+                path.to_str().unwrap(),
+                "main",
+            ],
+        )
+        .await;
+        std::fs::write(path.join(format!("{branch}.txt")), branch).unwrap();
+        git(&path, &["add", "."]).await;
+        git(&path, &["commit", "-m", branch]).await;
+        path
+    }
+
+    #[tokio::test]
+    async fn worktree_discovery_keeps_other_change_with_ws_prefix() {
+        let (mut manager, temp) = discovery_repo().await;
+        let repo = temp.path();
+        let reconnect = add_worktree_with_commit(repo, "reconnect").await;
+        let ws_reconnect = add_worktree_with_commit(repo, "ws-reconnect").await;
+        // Make ws-reconnect the most recently modified directory.
+        std::fs::write(ws_reconnect.join("newer.txt"), "newer").unwrap();
+        git(&ws_reconnect, &["add", "."]).await;
+        git(&ws_reconnect, &["commit", "-m", "newer"]).await;
+
+        let found = manager.find_existing_workspace("reconnect").await.unwrap();
+        assert_eq!(
+            found.map(|w| w.workspace_name),
+            Some("reconnect".to_string())
+        );
+        assert!(reconnect.exists() && ws_reconnect.exists());
+        assert!(branch_exists_in(repo, "reconnect").await);
+        assert!(branch_exists_in(repo, "ws-reconnect").await);
+    }
+
+    #[tokio::test]
+    async fn worktree_discovery_finds_ws_prefixed_change() {
+        let (mut manager, temp) = discovery_repo().await;
+        let path = add_worktree_with_commit(temp.path(), "ws-x").await;
+
+        let found = manager
+            .find_existing_workspace("ws-x")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.workspace_name, "ws-x");
+        assert_eq!(found.path, path);
+    }
+
+    #[tokio::test]
+    async fn worktree_discovery_leaves_legacy_worktree_in_place() {
+        let (mut manager, temp) = discovery_repo().await;
+        let repo = temp.path();
+        add_worktree_with_commit(repo, "foo").await;
+        let legacy = add_worktree_with_commit(repo, "ws-foo-abcdef12").await;
+        std::fs::write(legacy.join("untracked.txt"), "work").unwrap();
+
+        let found = manager.find_existing_workspace("foo").await.unwrap();
+        assert_eq!(found.map(|w| w.workspace_name), Some("foo".to_string()));
+        assert!(legacy.join("untracked.txt").exists());
+        assert!(branch_exists_in(repo, "ws-foo-abcdef12").await);
+    }
+
+    fn missing_workspace(repo: &Path, branch: &str) -> WorkspaceInfo {
+        WorkspaceInfo {
+            path: repo.join("worktrees").join("does-not-exist"),
+            change_id: branch.to_string(),
+            workspace_name: branch.to_string(),
+            last_modified: SystemTime::UNIX_EPOCH,
+        }
+    }
+
+    /// Create branch `branch` from main carrying one commit base does not contain (not checked out).
+    async fn branch_with_unmerged_commit(repo: &Path, branch: &str) {
+        let path = add_worktree_with_commit(repo, branch).await;
+        git(
+            repo,
+            &["worktree", "remove", "--force", path.to_str().unwrap()],
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn worktree_discovery_cleanup_keeps_branch_not_in_base() {
+        let (manager, temp) = discovery_repo().await;
+        let repo = temp.path();
+        branch_with_unmerged_commit(repo, "orphan").await;
+
+        manager
+            .cleanup_inconsistent_worktree(&missing_workspace(repo, "orphan"))
+            .await
+            .unwrap();
+        assert!(branch_exists_in(repo, "orphan").await);
+    }
+
+    #[tokio::test]
+    async fn worktree_discovery_cleanup_keeps_branch_merged_only_into_upstream() {
+        let (manager, temp) = discovery_repo().await;
+        let repo = temp.path();
+        let remote = temp.path().join("remote.git");
+        git(repo, &["init", "--bare", remote.to_str().unwrap()]).await;
+        git(repo, &["remote", "add", "origin", remote.to_str().unwrap()]).await;
+        branch_with_unmerged_commit(repo, "pushed").await;
+        git(repo, &["push", "-u", "origin", "pushed"]).await;
+
+        manager
+            .cleanup_inconsistent_worktree(&missing_workspace(repo, "pushed"))
+            .await
+            .unwrap();
+        assert!(branch_exists_in(repo, "pushed").await);
+    }
+
+    #[tokio::test]
+    async fn worktree_discovery_cleanup_deletes_branch_contained_in_base() {
+        let (manager, temp) = discovery_repo().await;
+        let repo = temp.path();
+        git(repo, &["branch", "merged", "main"]).await;
+
+        manager
+            .cleanup_inconsistent_worktree(&missing_workspace(repo, "merged"))
+            .await
+            .unwrap();
+        assert!(!branch_exists_in(repo, "merged").await);
+    }
+
+    #[tokio::test]
+    async fn worktree_discovery_cleanup_keeps_uncommitted_changes() {
+        let (manager, temp) = discovery_repo().await;
+        let repo = temp.path();
+        // One modified tracked file, one untracked file.
+        for (branch, file) in [("tracked", "README.md"), ("untracked", "new.txt")] {
+            let path = repo.join("worktrees").join(branch);
+            git(
+                repo,
+                &[
+                    "worktree",
+                    "add",
+                    "-b",
+                    branch,
+                    path.to_str().unwrap(),
+                    "main",
+                ],
+            )
+            .await;
+            std::fs::write(path.join(file), "changed").unwrap();
+
+            let info = WorkspaceInfo {
+                path: path.clone(),
+                change_id: branch.to_string(),
+                workspace_name: branch.to_string(),
+                last_modified: SystemTime::UNIX_EPOCH,
+            };
+            manager.cleanup_inconsistent_worktree(&info).await.unwrap();
+            assert_eq!(std::fs::read_to_string(path.join(file)).unwrap(), "changed");
+        }
     }
 }

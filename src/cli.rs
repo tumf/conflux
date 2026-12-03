@@ -1179,6 +1179,8 @@ EXAMPLES:
   cflx client subscribe set alpha beta --instance-id <owner-instance> --json -- /absolute/callback --flag value
   cflx client subscribe get alpha --instance-id <owner-instance> --json
   cflx client subscribe clear alpha beta --instance-id <owner-instance> --json
+  cflx client refresh-proposal alpha --source-ref develop --dry-run --json
+  cflx client refresh-proposal alpha --source-ref develop --expected-source <commit> --expected-head <commit> --json
   cflx client mcp
   cflx client --unix-socket /tmp/cflx-api.sock status"
 )]
@@ -1303,6 +1305,39 @@ pub enum ClientCommands {
     ///   cflx client force-stop-change add-my-change --json
     ForceStopChange(ClientForceStopChangeArgs),
 
+    /// Refresh one candidate's proposal.md from an explicitly named source ref
+    ///
+    /// Carries a corrected `openspec/changes/<id>/proposal.md` from the source
+    /// commit into the change's managed candidate worktree as exactly one
+    /// commit on top of the candidate's current HEAD, with repository hooks
+    /// enabled. Only that one file is read and written: no other proposal
+    /// artifact, no implementation file, no merge or rebase.
+    ///
+    /// Two forms. `--dry-run` reads the owner's preview resource — source
+    /// commit, candidate HEAD, both blob identities, and a unified patch — and
+    /// submits nothing (operation `refresh_proposal_preview`, outcome
+    /// `previewed`). The apply form takes the two full commit IDs that preview
+    /// reported as `--expected-source` and `--expected-head` and submits the
+    /// shared `refresh_proposal` command (operation `control_refresh_proposal`,
+    /// outcomes `refreshed` or `unchanged`). `--source-ref` is required in both:
+    /// there is no default branch.
+    ///
+    /// It is not a retry. Nothing is started, retried, queued, marked, stopped,
+    /// or merged; the row keeps its status, and the next explicit retry reads
+    /// the corrected candidate through ordinary resume routing. A row the owner
+    /// cannot refresh is `target_ineligible`. A refusal the repository itself
+    /// produced — a moved ref, a dirty candidate, a rejecting hook — is
+    /// `refresh_refused` (exit 28) with `detail.reason` and `detail.effects`.
+    /// Nothing is ever reset or cleaned: after a hook rejection the corrected
+    /// file stays written and staged, and `effects` says so. This client runs no
+    /// Git itself, and the command is not exposed over `cflx client mcp`.
+    ///
+    /// EXAMPLES:
+    ///   cflx client refresh-proposal alpha --source-ref develop --dry-run --json
+    ///   cflx client refresh-proposal alpha --source-ref develop \
+    ///     --expected-source <source_commit> --expected-head <candidate_head> --json
+    RefreshProposal(ClientRefreshProposalArgs),
+
     /// Observe one change until verified completion or a typed failure
     ///
     /// Observation only: it submits no start, retry, queue, resolve, archive,
@@ -1418,14 +1453,86 @@ pub enum ClientCommands {
     ///
     /// stdout carries JSON-RPC frames and nothing else; diagnostics go to stderr.
     Mcp(ClientMcpArgs),
+
+    /// Look up one command record by its ID on one expected owner incarnation
+    ///
+    /// Read-only: a bounded sequence of GET requests and nothing else. It
+    /// submits no command, changes no mark, waits for nothing, and follows no
+    /// other ID or owner.
+    ///
+    /// Both identifiers are required and must be the ones you kept from the
+    /// original submission, for example from `command_evidence`: the command
+    /// ID and the `issued_by` incarnation, each exactly 32 lowercase
+    /// hexadecimal digits. Nothing is inferred from the owner that happens to
+    /// be running now.
+    ///
+    /// The result is its own versioned document, not the shared envelope.
+    /// `lookup` says what the lookup established, and `record` — present only
+    /// when `lookup` is `found` — says what that record's `state` and `effect`
+    /// are. They are separate answers: a found record that is `running` or
+    /// `failed` is an observation, not the success of the original command.
+    ///
+    /// `record_unavailable` and `owner_mismatch` never mean the command was
+    /// not submitted, had no effect, or may be sent again. Command records are
+    /// process-local and bounded: an owner restart or eviction removes them.
+    ///
+    /// Exit status: 0 only for a found record that settled as succeeded or
+    /// no_op; 30 found but still running; 31 found and failed; 32
+    /// record_unavailable; 33 foreign_record; 8 owner_mismatch; 5
+    /// authentication_failed; 6 incompatible_response; 4 owner_not_running; 21
+    /// transport_error; 3 not_in_repository; 2 usage_error.
+    ///
+    /// EXAMPLES:
+    ///   cflx client command-result COMMAND_ID --instance-id INSTANCE_ID --json
+    ///   cflx client --project-dir /absolute/repo command-result COMMAND_ID --instance-id INSTANCE_ID --json
+    CommandResult(ClientCommandResultArgs),
+}
+
+/// Arguments for `cflx client command-result`.
+///
+/// Both identifiers are plain optional strings here on purpose: the lookup
+/// validates them itself, before anything is contacted, so a missing or
+/// malformed one is answered with the lookup's own `usage_error` document
+/// rather than with a message that quotes the rejected value.
+#[derive(Parser, Debug)]
+pub struct ClientCommandResultArgs {
+    /// The command ID to look up: exactly 32 lowercase hexadecimal digits
+    pub command_id: Option<String>,
+
+    /// The owner incarnation that issued it: exactly 32 lowercase hexadecimal digits
+    #[arg(long, value_name = "EXPECTED")]
+    pub instance_id: Option<String>,
+
+    /// Emit one versioned `command_result` JSON document on stdout
+    #[arg(long)]
+    pub json: bool,
 }
 
 /// Arguments for `cflx client mcp`.
 ///
-/// Empty on purpose: the connection options are the namespace's globals, and a
-/// protocol server has no per-invocation output mode to select.
+/// The connection options are the namespace's globals, and a protocol server
+/// has no per-invocation output mode to select. The one option is fixed for
+/// the life of the process.
 #[derive(Parser, Debug)]
-pub struct ClientMcpArgs {}
+pub struct ClientMcpArgs {
+    /// Return `command_evidence` version 1 with every `cflx_control` result
+    ///
+    /// A startup opt-in: tool names and input schemas do not change, and
+    /// nothing is stored between calls. An `unknown` effect never authorizes
+    /// resubmission.
+    #[arg(long)]
+    pub command_evidence: bool,
+
+    /// Also serve the read-only `cflx_command_result` tool
+    ///
+    /// A startup opt-in, independent of --command-evidence: without it the
+    /// tool is neither listed nor callable, and the three existing tools are
+    /// unchanged either way. The tool looks one command record up by its ID on
+    /// one expected owner incarnation; it submits nothing, and an unavailable
+    /// record never authorizes resubmission.
+    #[arg(long)]
+    pub command_results: bool,
+}
 
 /// Arguments for `cflx client status`.
 #[derive(Parser, Debug)]
@@ -1448,6 +1555,15 @@ pub struct ClientMarkArgs {
     /// Emit one versioned JSON envelope on stdout
     #[arg(long)]
     pub json: bool,
+
+    /// Add `command_evidence` version 1 to the JSON result (requires --json)
+    ///
+    /// Opt-in: every submission attempt of this invocation with its
+    /// owner-issued command ID and what is known about its effect. The default
+    /// keys, stderr, and the exit status are unchanged; an `unknown` effect
+    /// never authorizes resubmission.
+    #[arg(long, requires = "json")]
+    pub command_evidence: bool,
 }
 
 /// Arguments for `cflx client force-stop-change`.
@@ -1464,6 +1580,80 @@ pub struct ClientForceStopChangeArgs {
     /// Emit one versioned JSON envelope on stdout
     #[arg(long)]
     pub json: bool,
+
+    /// Add `command_evidence` version 1 to the JSON result (requires --json)
+    ///
+    /// Opt-in: every submission attempt of this invocation with its
+    /// owner-issued command ID and what is known about its effect. The default
+    /// keys, stderr, and the exit status are unchanged; an `unknown` effect
+    /// never authorizes resubmission.
+    #[arg(long, requires = "json")]
+    pub command_evidence: bool,
+}
+
+/// Arguments for `cflx client refresh-proposal`.
+///
+/// Exactly one of the two forms: `--dry-run`, or both expectations. Clap
+/// enforces the shape so a malformed invocation is a `usage_error` before any
+/// owner is contacted.
+#[derive(Parser, Debug)]
+#[command(group(
+    clap::ArgGroup::new("refresh_form")
+        .required(true)
+        .args(["dry_run", "expected_source"])
+))]
+pub struct ClientRefreshProposalArgs {
+    /// The one proposal whose candidate to refresh
+    #[arg(value_parser = parse_change_id)]
+    pub change_id: String,
+
+    /// Source ref the corrected proposal.md is read from (required; no default)
+    #[arg(long, value_name = "REF", required = true)]
+    pub source_ref: String,
+
+    /// Read the preview only; submit nothing
+    #[arg(long, conflicts_with_all = ["expected_source", "expected_head"])]
+    pub dry_run: bool,
+
+    /// Full 40-hex source commit a preview reported
+    #[arg(long, value_name = "COMMIT", requires = "expected_head", value_parser = parse_full_commit_id)]
+    pub expected_source: Option<String>,
+
+    /// Full 40-hex candidate HEAD a preview reported
+    #[arg(long, value_name = "COMMIT", requires = "expected_source", value_parser = parse_full_commit_id)]
+    pub expected_head: Option<String>,
+
+    /// Emit one versioned JSON envelope on stdout
+    #[arg(long)]
+    pub json: bool,
+
+    /// Add `command_evidence` version 1 to the JSON result (requires --json)
+    ///
+    /// Opt-in: every submission attempt of this invocation with its
+    /// owner-issued command ID and what is known about its effect. The default
+    /// keys, stderr, and the exit status are unchanged; an `unknown` effect
+    /// never authorizes resubmission.
+    #[arg(long, requires = "json", conflicts_with = "dry_run")]
+    pub command_evidence: bool,
+}
+
+/// Parse a full-length 40-hex commit ID.
+///
+/// Abbreviations are refused: an expectation exists to name exactly the commit
+/// a preview saw, and a prefix could name a different one later.
+pub fn parse_full_commit_id(value: &str) -> std::result::Result<String, String> {
+    if value.len() == 40
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        Ok(value.to_string())
+    } else {
+        Err(format!(
+            "'{value}' is not a full-length commit ID: expected exactly 40 lowercase hexadecimal \
+             characters"
+        ))
+    }
 }
 
 /// Arguments for `cflx client start`, `stop`, and `force-stop`.
@@ -1476,6 +1666,15 @@ pub struct ClientLifecycleArgs {
     /// Emit one versioned JSON envelope on stdout
     #[arg(long)]
     pub json: bool,
+
+    /// Add `command_evidence` version 1 to the JSON result (requires --json)
+    ///
+    /// Opt-in: every submission attempt of this invocation with its
+    /// owner-issued command ID and what is known about its effect. The default
+    /// keys, stderr, and the exit status are unchanged; an `unknown` effect
+    /// never authorizes resubmission.
+    #[arg(long, requires = "json")]
+    pub command_evidence: bool,
 }
 
 /// Arguments for `cflx client wait`.

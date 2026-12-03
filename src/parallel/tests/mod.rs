@@ -5,9 +5,13 @@ mod acceptance_execution_boundary;
 #[cfg(test)]
 mod acceptance_runtime_limit;
 #[cfg(test)]
+mod analysis_activity_completion;
+#[cfg(test)]
 mod analysis_liveness_loop;
 #[cfg(test)]
 mod auto_resolve;
+#[cfg(test)]
+mod blocked_idle_graceful_stop;
 #[cfg(test)]
 mod capacity_gated_reanalysis;
 #[cfg(test)]
@@ -33,9 +37,13 @@ mod manual_resolve_continuation;
 #[cfg(test)]
 mod per_change_upstream;
 #[cfg(test)]
+mod queued_proposal_diagnostic;
+#[cfg(test)]
 mod reanalysis_trigger_lifetime;
 #[cfg(test)]
 mod reducer_snapshot_contention;
+#[cfg(test)]
+mod requeue_contract;
 
 mod run_command_scope;
 #[cfg(test)]

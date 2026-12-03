@@ -115,6 +115,8 @@ pub struct ErrorDetailsPopup {
     pub change_id: String,
     /// Complete, untruncated final diagnostic.
     pub error: String,
+    /// Provenance of the latest Acceptance settlement, when one was observed.
+    pub provenance: Option<crate::orchestration::acceptance::provenance::AcceptanceProvenance>,
     /// Popup-local scroll offset; it never moves the Changes list or Logs panel.
     pub scroll: u16,
     /// Result of the last copy attempt, if one has been made.
@@ -124,10 +126,23 @@ pub struct ErrorDetailsPopup {
 impl ErrorDetailsPopup {
     /// The exact plain text `c` places on the clipboard.
     ///
-    /// Stable by contract: `Change: <id>` and `Error: <diagnostic>` on two
-    /// lines, so a pasted report is the same shape every time.
+    /// Stable by contract: `Change: <id>` and `Error: <diagnostic>` on the
+    /// first two lines, so a pasted report is the same shape every time. The
+    /// provenance lines, when present, follow in their fixed order.
     pub fn clipboard_text(&self) -> String {
-        format!("Change: {}\nError: {}", self.change_id, self.error)
+        let mut text = format!("Change: {}\nError: {}", self.change_id, self.error);
+        for (label, value) in self.provenance_lines() {
+            text.push_str(&format!("\n{label}: {value}"));
+        }
+        text
+    }
+
+    /// The provenance lines shared by the popup body and the copy text.
+    pub fn provenance_lines(&self) -> Vec<(&'static str, String)> {
+        self.provenance
+            .as_ref()
+            .map(|provenance| provenance.display_lines())
+            .unwrap_or_default()
     }
 }
 
@@ -154,6 +169,12 @@ pub struct ChangeState {
     pub display_color_cache: Color,
     /// Error message cache for error status
     pub error_message_cache: Option<String>,
+    /// Reducer-derived provenance of the latest Acceptance settlement.
+    ///
+    /// Presentation only: rendered in the details popup and its copy text, never
+    /// read by any workflow decision.
+    pub acceptance_provenance_cache:
+        Option<crate::orchestration::acceptance::provenance::AcceptanceProvenance>,
     /// Whether this change is selected
     pub selected: bool,
     /// Whether this is a newly detected change
@@ -456,6 +477,7 @@ impl ChangeState {
             blocker_detail_cache: None,
             display_color_cache: Color::DarkGray,
             error_message_cache: None,
+            acceptance_provenance_cache: None,
             parallel_eligibility: ParallelEligibility::Eligible,
             has_worktree: false,
             started_at: None,
@@ -504,14 +526,15 @@ impl ChangeState {
     /// Idempotent by construction: repeated active updates — the same active
     /// status re-applied, or one active status following another — must keep
     /// the original start boundary rather than restarting the interval.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn start_active_interval(&mut self) {
         self.start_active_interval_at(Instant::now());
     }
 
     pub(crate) fn start_active_interval_at(&mut self, now: Instant) {
-        if self.started_at.is_none() {
-            self.started_at = Some(now);
-        }
+        // The shared net-active rule the `/api/v2` projection also applies, so
+        // the two frontends cannot open intervals differently.
+        crate::orchestration::net_active_clock::open_parts(&mut self.started_at, now);
     }
 
     /// Close the current active interval exactly once and add it to the total.
@@ -520,16 +543,17 @@ impl ChangeState {
     /// boundary order-independent: whichever of the stop event and the reducer's
     /// `not queued` synchronization arrives second finds no open interval and
     /// adds nothing.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn pause_active_interval(&mut self) {
         self.pause_active_interval_at(Instant::now());
     }
 
     pub(crate) fn pause_active_interval_at(&mut self, now: Instant) {
-        let Some(started) = self.started_at.take() else {
-            return;
-        };
-        let interval = now.saturating_duration_since(started);
-        self.elapsed_time = Some(self.elapsed_time.unwrap_or_default() + interval);
+        crate::orchestration::net_active_clock::close_parts(
+            &mut self.started_at,
+            &mut self.elapsed_time,
+            now,
+        );
     }
 
     /// Net execution time to display: closed intervals plus the open one.
@@ -542,15 +566,7 @@ impl ChangeState {
     }
 
     pub(crate) fn current_total_elapsed_at(&self, now: Instant) -> Option<Duration> {
-        match (self.elapsed_time, self.started_at) {
-            (None, None) => None,
-            (accumulated, open) => Some(
-                accumulated.unwrap_or_default()
-                    + open
-                        .map(|started| now.saturating_duration_since(started))
-                        .unwrap_or_default(),
-            ),
-        }
+        crate::orchestration::net_active_clock::total_parts(self.started_at, self.elapsed_time, now)
     }
 
     /// Whether this row proves execution history — an open interval or a
@@ -562,16 +578,24 @@ impl ChangeState {
         self.started_at.is_some() || self.elapsed_time.is_some()
     }
 
+    /// Open or close the net-active interval for one observed display status.
+    ///
+    /// The same decision [`crate::orchestration::net_active_clock::NetActiveClock::observe_status_at`]
+    /// makes for the `/api/v2` projection, at an injected instant.
+    pub(crate) fn observe_active_status_at(&mut self, status: &str, now: Instant) {
+        if crate::orchestration::operator_command::is_active_status(status) {
+            self.start_active_interval_at(now);
+        } else {
+            self.pause_active_interval_at(now);
+        }
+    }
+
     pub fn set_display_status_cache(&mut self, status: &str) {
         // Net execution timing is centralized here so every status transition —
         // reducer synchronization, event handler, or refresh-derived repaint —
         // accumulates against the one shared active vocabulary instead of a
         // second hand-written list that could fall behind it.
-        if crate::orchestration::operator_command::is_active_status(status) {
-            self.start_active_interval();
-        } else {
-            self.pause_active_interval();
-        }
+        self.observe_active_status_at(status, Instant::now());
         self.display_status_cache = status.to_string();
         self.display_color_cache = match status {
             "not queued" => Color::DarkGray,
@@ -628,6 +652,23 @@ impl ChangeState {
                 self.blocker_kind_cache = crate::orchestration::state::BlockerKind::None;
                 self.blocker_detail_cache = None;
             }
+        }
+    }
+
+    /// Whether this row can open the details popup: an `error` row, a
+    /// `stalled` row, or a `blocked` row whose blocker is external.
+    ///
+    /// The native pre-reviewer Acceptance stops settle as `stalled` (holds) and
+    /// external `blocked` (`tool_unavailable`) rather than `error`, and those
+    /// are exactly the rows the provenance lines exist to explain. A dependency
+    /// wait clears itself and has nothing to explain.
+    pub fn can_open_details(&self) -> bool {
+        match self.display_status_cache.as_str() {
+            "error" | "stalled" => true,
+            "blocked" => {
+                self.blocker_kind_cache == crate::orchestration::state::BlockerKind::External
+            }
+            _ => false,
         }
     }
 
@@ -1092,9 +1133,10 @@ impl AppState {
 
     /// Open the Error Details popup for the change under the Changes cursor.
     ///
-    /// Only an `error` row can open it: every other row keeps whatever `Enter`
-    /// already did. Returns whether the popup was opened, so the caller can fall
-    /// through to the pre-existing behavior when it was not.
+    /// Only an `error`, `stalled`, or externally `blocked` row can open it:
+    /// every other row keeps whatever `Enter` already did. Returns whether the
+    /// popup was opened, so the caller can fall through to the pre-existing
+    /// behavior when it was not.
     ///
     /// Opening is presentation only — no workflow-control state changes.
     pub fn open_error_details_popup(&mut self) -> bool {
@@ -1105,16 +1147,24 @@ impl AppState {
         let Some(change) = self.changes.get(self.cursor_index) else {
             return false;
         };
-        if change.display_status_cache != "error" {
+        if !change.can_open_details() {
             return false;
         }
 
-        self.error_details_popup = Some(ErrorDetailsPopup {
-            change_id: change.id.clone(),
-            error: change
+        // A held row has no change-local error; its blocker line is the
+        // operator-facing explanation the row already shows.
+        let error = if change.display_status_cache == "error" {
+            change.error_message_cache.clone()
+        } else {
+            change
                 .error_message_cache
                 .clone()
-                .unwrap_or_else(|| ERROR_DETAILS_UNAVAILABLE.to_string()),
+                .or_else(|| change.blocker_detail_cache.clone())
+        };
+        self.error_details_popup = Some(ErrorDetailsPopup {
+            change_id: change.id.clone(),
+            error: error.unwrap_or_else(|| ERROR_DETAILS_UNAVAILABLE.to_string()),
+            provenance: change.acceptance_provenance_cache.clone(),
             scroll: 0,
             copy_feedback: None,
         });
@@ -1700,6 +1750,111 @@ impl AppState {
         }
     }
 
+    /// Whether the shared refresh table allows `p` on the focused Changes row.
+    pub fn focused_row_refreshable(&self) -> bool {
+        self.view_mode == ViewMode::Changes
+            && self
+                .changes
+                .get(self.cursor_index)
+                .is_some_and(|change| modal_logic::refresh_admission_for_row(change).is_allowed())
+    }
+
+    /// Request the shared refresh preview for the focused row.
+    ///
+    /// Returns `None` — and opens nothing — on an ineligible row, or when no
+    /// base branch was captured to name as the explicit source.
+    pub fn request_proposal_refresh(&mut self) -> Option<TuiCommand> {
+        if self.modal.is_some() || !self.focused_row_refreshable() {
+            return None;
+        }
+        let change_id = self.changes[self.cursor_index].id.clone();
+        let Some(source_ref) = self.base_branch().map(str::to_string) else {
+            let message = format!(
+                "Proposal refresh for '{change_id}' needs a configured base branch to name as \
+                 the source"
+            );
+            self.warning_message = Some(message.clone());
+            self.add_log(LogEntry::warn(message));
+            return None;
+        };
+        Some(TuiCommand::PreviewProposalRefresh {
+            change_id,
+            source_ref,
+        })
+    }
+
+    /// Open the refresh confirmation for a settled preview.
+    ///
+    /// Ignored when another overlay is up or the row stopped being eligible
+    /// while the preview ran.
+    pub fn open_proposal_refresh_confirmation(
+        &mut self,
+        preview: crate::orchestration::proposal_refresh::RefreshPreview,
+    ) {
+        if self.modal.is_some() {
+            return;
+        }
+        if modal_logic::evaluate_proposal_refresh(
+            &preview.change_id,
+            &self.modal_validity_context(),
+        )
+        .is_err()
+        {
+            return;
+        }
+        self.modal = Some(ModalState::ConfirmProposalRefresh {
+            preview: Box::new(preview),
+        });
+    }
+
+    /// Confirm the refresh popup.
+    ///
+    /// Submits the apply with the previewed expectations only when the preview
+    /// itself was eligible; a refused preview just closes. The transaction
+    /// revalidates everything either way.
+    pub fn confirm_proposal_refresh(&mut self) -> Option<TuiCommand> {
+        let Some(ModalState::ConfirmProposalRefresh { preview }) = self.modal.clone() else {
+            return None;
+        };
+        if let Err(invalidation) = modal_logic::evaluate_proposal_refresh(
+            &preview.change_id,
+            &self.modal_validity_context(),
+        ) {
+            self.invalidate_modal_with_report(invalidation, "Proposal refresh");
+            return None;
+        }
+        self.modal = None;
+        let (true, Some(expected_source), Some(expected_head)) = (
+            preview.eligible,
+            preview.source_commit.clone(),
+            preview.candidate_head.clone(),
+        ) else {
+            self.add_log(LogEntry::info(format!(
+                "Proposal refresh closed for '{}' without submitting",
+                preview.change_id
+            )));
+            return None;
+        };
+        self.add_log(LogEntry::info(format!(
+            "Proposal refresh confirmed: {}",
+            preview.change_id
+        )));
+        Some(TuiCommand::RefreshProposal {
+            change_id: preview.change_id.clone(),
+            source_ref: preview.source_ref.clone(),
+            expected_source,
+            expected_head,
+        })
+    }
+
+    /// Close the refresh popup without submitting anything.
+    pub fn cancel_proposal_refresh(&mut self) {
+        if matches!(self.modal, Some(ModalState::ConfirmProposalRefresh { .. })) {
+            self.modal = None;
+            self.add_log(LogEntry::info("Proposal refresh canceled".to_string()));
+        }
+    }
+
     /// Dismiss the focused `merged` row immediately, with no confirmation.
     ///
     /// Presentation only: it hides a reviewed row from this process's Changes
@@ -2001,7 +2156,7 @@ impl AppState {
         self.prune_stale_error_details_popup();
     }
 
-    /// Close an Error Details popup whose change has left `error`.
+    /// Close an Error Details popup whose change can no longer open it.
     ///
     /// A retry is the common case: once the row is queued again, the popup would
     /// otherwise keep presenting a diagnostic that no longer describes the
@@ -2014,7 +2169,7 @@ impl AppState {
         let still_failed = self
             .changes
             .iter()
-            .any(|change| change.id == popup.change_id && change.display_status_cache == "error");
+            .any(|change| change.id == popup.change_id && change.can_open_details());
         if !still_failed {
             self.error_details_popup = None;
         }
@@ -2047,6 +2202,25 @@ impl AppState {
         }
     }
 
+    /// Sync the latest Acceptance provenance per change from the reducer.
+    ///
+    /// Presentation only: it feeds the details popup and its copy text and is
+    /// never read by scheduling, retry, acceptance, archive, or merge.
+    pub fn apply_acceptance_provenance_from_reducer(
+        &mut self,
+        provenance: &HashMap<
+            String,
+            crate::orchestration::acceptance::provenance::AcceptanceProvenance,
+        >,
+    ) {
+        for change in &mut self.changes {
+            change.acceptance_provenance_cache = provenance.get(&change.id).cloned();
+        }
+        if let Some(popup) = self.error_details_popup.as_mut() {
+            popup.provenance = provenance.get(&popup.change_id).cloned();
+        }
+    }
+
     /// Sync blocker views from the reducer.
     ///
     /// Kept separate from the display-status sync so a row's `blocked` versus
@@ -2074,12 +2248,32 @@ impl AppState {
 impl AppState {
     /// Reset stop/cancel state before a new run
     pub fn reset_for_run(&mut self) {
+        self.reset_for_run_at(Instant::now());
+    }
+
+    /// [`AppState::reset_for_run`] at an injected instant.
+    pub(crate) fn reset_for_run_at(&mut self, now: Instant) {
         self.stop_mode = StopMode::None;
         self.current_change = None;
         self.error_change_id = None;
-        self.orchestration_started_at = Some(Instant::now());
-        self.orchestration_elapsed = None;
+        crate::orchestration::run_clock::open_parts(
+            &mut self.orchestration_started_at,
+            &mut self.orchestration_elapsed,
+            now,
+        );
         self.reset_analysis_log_dedupe();
+    }
+
+    /// Freeze the run `Elapsed` value at `now` through the shared run-clock rule.
+    ///
+    /// Overwrites any earlier frozen value whenever a run was started — exactly
+    /// what `started.elapsed()` did inline — and is a no-op before any Start.
+    pub(crate) fn freeze_run_elapsed_at(&mut self, now: Instant) {
+        crate::orchestration::run_clock::freeze_parts(
+            self.orchestration_started_at,
+            &mut self.orchestration_elapsed,
+            now,
+        );
     }
 
     pub(crate) fn reset_analysis_log_dedupe(&mut self) {
@@ -2846,6 +3040,119 @@ mod tests {
         );
     }
 
+    /// The row delegates to the shared net-active rule: a row and a standalone
+    /// clock fed the same status sequence at the same instants report equal
+    /// totals and the same open state at every step.
+    #[test]
+    fn remote_progress_timing_tui_row_delegates_without_behavior_change() {
+        use crate::orchestration::net_active_clock::NetActiveClock;
+
+        let base = Instant::now();
+        let wall = chrono::Utc::now();
+        let mut row = timing_row();
+        let mut clock = NetActiveClock::default();
+        let sequence = [
+            (0, "queued"),
+            (2, "applying"),
+            (5, "accepting"),
+            (9, "not queued"),
+            (30, "applying"),
+            (31, "applying"),
+            (40, "error"),
+            (41, "error"),
+            (50, "resolving"),
+            (60, "merged"),
+        ];
+        for (offset, status) in sequence {
+            let now = base + Duration::from_secs(offset);
+            row.observe_active_status_at(status, now);
+            clock.observe_status_at(status, now, wall);
+            assert_eq!(
+                row.current_total_elapsed_at(now + Duration::from_secs(1)),
+                clock.total_at(now + Duration::from_secs(1)),
+                "totals diverged after '{status}' at +{offset}s"
+            );
+            assert_eq!(row.started_at.is_some(), clock.active_since().is_some());
+            assert_eq!(row.has_execution_history(), clock.has_history());
+        }
+        assert_eq!(row.elapsed_time, Some(clock.accumulated()));
+        assert_eq!(clock.accumulated(), Duration::from_secs(7 + 10 + 10));
+    }
+
+    /// The `_at` run-clock entry points apply the shared rule, and the default
+    /// paths still sample a real instant.
+    #[test]
+    fn remote_progress_timing_run_clock_delegates_without_behavior_change() {
+        use crate::orchestration::run_clock::RunClock;
+        use crate::tui::types::AppExecutionMode;
+
+        let t0 = Instant::now();
+        let wall = chrono::Utc::now();
+        let mut app = AppState::new(vec![create_test_change("change-a", 0, 1)]);
+        let mut clock = RunClock::default();
+
+        app.freeze_run_elapsed_at(t0);
+        clock.freeze_at(t0, wall);
+        assert_eq!(app.orchestration_elapsed, None);
+        assert_eq!(clock.frozen(), None);
+
+        app.reset_for_run_at(t0);
+        clock.open_at(t0, wall);
+        assert_eq!(
+            app.orchestration_started_at,
+            clock.started().map(|(i, _)| i)
+        );
+        assert_eq!(app.orchestration_elapsed, None);
+
+        app.execution_mode = AppExecutionMode::Running;
+        app.handle_stopped_at(t0 + Duration::from_secs(4));
+        clock.freeze_at(t0 + Duration::from_secs(4), wall);
+        assert_eq!(app.orchestration_elapsed, clock.frozen().map(|(d, _)| d));
+
+        app.handle_all_completed_at(t0 + Duration::from_secs(6));
+        clock.freeze_at(t0 + Duration::from_secs(6), wall);
+        assert_eq!(app.orchestration_elapsed, Some(Duration::from_secs(6)));
+        assert_eq!(app.orchestration_elapsed, clock.frozen().map(|(d, _)| d));
+
+        app.reset_for_run_at(t0 + Duration::from_secs(10));
+        clock.open_at(t0 + Duration::from_secs(10), wall);
+        app.execution_mode = AppExecutionMode::Running;
+        app.try_transition_to_select_at(t0 + Duration::from_secs(13));
+        clock.freeze_at(t0 + Duration::from_secs(13), wall);
+        assert_eq!(app.orchestration_elapsed, Some(Duration::from_secs(3)));
+        assert_eq!(app.orchestration_elapsed, clock.frozen().map(|(d, _)| d));
+
+        // Default paths: unchanged behavior, still `Some` started/elapsed.
+        let mut app = AppState::new(vec![create_test_change("change-a", 0, 1)]);
+        app.reset_for_run();
+        assert!(app.orchestration_started_at.is_some());
+        assert!(app.orchestration_elapsed.is_none());
+        app.handle_stopped();
+        assert!(app.orchestration_elapsed.is_some());
+        app.reset_for_run();
+        app.handle_all_completed();
+        assert!(app.orchestration_elapsed.is_some());
+        app.reset_for_run();
+        app.execution_mode = AppExecutionMode::Running;
+        app.try_transition_to_select();
+        assert!(app.orchestration_elapsed.is_some());
+    }
+
+    /// A fatal process error does not freeze the run clock (existing behavior,
+    /// now pinned): the `Elapsed` line keeps counting live in Error.
+    #[test]
+    fn remote_progress_timing_tui_error_leaves_elapsed_open() {
+        let t0 = Instant::now();
+        let mut app = AppState::new(vec![create_test_change("change-a", 0, 1)]);
+        app.reset_for_run_at(t0);
+        app.execution_mode = crate::tui::types::AppExecutionMode::Running;
+
+        app.handle_error("boom".to_string());
+
+        assert_eq!(app.orchestration_started_at, Some(t0));
+        assert_eq!(app.orchestration_elapsed, None);
+    }
+
     fn visible_filtered_messages(app: &AppState) -> Vec<String> {
         app.logs
             .iter()
@@ -3595,6 +3902,7 @@ mod tests {
             blocker_detail_cache: None,
             display_color_cache: Color::DarkGray,
             error_message_cache: None,
+            acceptance_provenance_cache: None,
             selected: false,
             is_new: false,
             parallel_eligibility: ParallelEligibility::Eligible,
@@ -4753,12 +5061,89 @@ mod tests {
         );
     }
 
+    /// The details popup opens on exactly the rows provenance explains:
+    /// `error`, `stalled`, and externally `blocked`. A dependency wait does not.
+    #[test]
+    fn acceptance_provenance_details_popup_opens_on_explainable_rows_only() {
+        use crate::orchestration::state::BlockerKind;
+
+        let mut app = AppState::new(vec![create_test_change("test-change", 0, 1)]);
+        for (status, kind, opens) in [
+            ("error", BlockerKind::None, true),
+            ("stalled", BlockerKind::None, true),
+            ("blocked", BlockerKind::External, true),
+            ("blocked", BlockerKind::Dependency, false),
+            ("applying", BlockerKind::None, false),
+            ("not queued", BlockerKind::None, false),
+        ] {
+            app.close_error_details_popup();
+            app.changes[0].set_display_status_cache(status);
+            app.changes[0].blocker_kind_cache = kind;
+            assert_eq!(
+                app.changes[0].can_open_details(),
+                opens,
+                "{status} {kind:?}"
+            );
+            assert_eq!(app.open_error_details_popup(), opens, "{status} {kind:?}");
+            assert_eq!(app.error_details_popup.is_some(), opens);
+        }
+    }
+
+    /// A held row has no change-local error; the popup shows its blocker line
+    /// and the reducer's provenance, and the copy text appends the provenance
+    /// after the two stable lines.
+    #[test]
+    fn acceptance_provenance_popup_carries_the_record_into_the_copy_text() {
+        use crate::orchestration::state::BlockerKind;
+
+        let record = crate::orchestration::acceptance::provenance::native_tool_unavailable_for_test(
+            "test-change",
+        );
+        let mut app = AppState::new(vec![create_test_change("test-change", 0, 1)]);
+        app.changes[0].set_display_status_cache("blocked");
+        app.changes[0].blocker_kind_cache = BlockerKind::External;
+        app.changes[0].blocker_detail_cache = Some("missing-tool is absent".to_string());
+        app.apply_acceptance_provenance_from_reducer(&HashMap::from([(
+            "test-change".to_string(),
+            record.clone(),
+        )]));
+
+        assert!(app.open_error_details_popup());
+        let popup = app.error_details_popup.as_ref().expect("popup");
+        assert_eq!(popup.error, "missing-tool is absent");
+        assert_eq!(popup.provenance.as_ref(), Some(&record));
+
+        let copy = popup.clipboard_text();
+        let lines: Vec<&str> = copy.lines().collect();
+        assert_eq!(lines[0], "Change: test-change");
+        assert_eq!(lines[1], "Error: missing-tool is absent");
+        assert_eq!(
+            &lines[2..],
+            &[
+                "Decision: native_verification (reviewer not started)",
+                "Reason: tool_unavailable",
+                "Verification: focused-gate in openspec/changes/test-change/proposal.md",
+                "Candidate: 0123456789ab proposal fedcba987654",
+                "Command: missing-tool, 2 arguments, env: API_TOKEN, RUST_LOG",
+                "Next: satisfy_environment",
+                "Source proposal: diverged from main@abcdefabcdef",
+            ]
+        );
+
+        // A later reducer sync reaches the open popup too, and an absent
+        // record leaves the two-line shape untouched.
+        app.apply_acceptance_provenance_from_reducer(&HashMap::new());
+        let popup = app.error_details_popup.as_ref().expect("popup");
+        assert_eq!(popup.clipboard_text().lines().count(), 2);
+    }
+
     /// The copied text is stable by contract.
     #[test]
     fn error_details_clipboard_text_is_stable_plain_text() {
         let popup = ErrorDetailsPopup {
             change_id: "alpha".to_string(),
             error: "Apply failed: stalled".to_string(),
+            provenance: None,
             scroll: 0,
             copy_feedback: None,
         };
@@ -4782,6 +5167,7 @@ mod tests {
             blocker_detail_cache: None,
             display_color_cache: Color::Cyan,
             error_message_cache: None,
+            acceptance_provenance_cache: None,
             selected: false,
             is_new: false,
             parallel_eligibility: ParallelEligibility::Eligible,
@@ -4813,6 +5199,7 @@ mod tests {
             blocker_detail_cache: None,
             display_color_cache: Color::Cyan,
             error_message_cache: None,
+            acceptance_provenance_cache: None,
             selected: false,
             is_new: false,
             parallel_eligibility: ParallelEligibility::Eligible,
@@ -4848,6 +5235,7 @@ mod tests {
             blocker_detail_cache: None,
             display_color_cache: Color::Cyan,
             error_message_cache: None,
+            acceptance_provenance_cache: None,
             selected: false,
             is_new: false,
             parallel_eligibility: ParallelEligibility::Eligible,

@@ -1124,7 +1124,7 @@ The TUI archive phase SHALL NOT send redundant status transition events for chan
 
 ### Requirement: Apply Context History
 
-The orchestrator MUST use one history-injection loop for every managed-worktree apply attempt. Each attempt summary and one-shot acceptance failure tail MUST retain their existing bounded injection semantics.
+The orchestrator MUST use one history-injection loop for every managed-worktree apply attempt. Each attempt summary and one-shot acceptance failure tail MUST retain their existing bounded injection semantics. The apply history component injected into a prompt MUST be at most 16 384 bytes: when the rendered history is larger, the oldest entries MUST be omitted first and the newest entry MUST always be kept, and a newest entry that alone exceeds the limit MUST be truncated on a UTF-8 boundary with the existing truncation marker. A history within the limit MUST be injected unchanged, in chronological order. This bound and the newest-first selection MUST apply to fresh prompts (attempt history and feedback) and to resumed prompts (feedback-only history) alike. The byte limit is a guarantee on the injected component, not on intermediate history rendering.
 
 #### Scenario: second apply includes history
 
@@ -1132,6 +1132,30 @@ The orchestrator MUST use one history-injection loop for every managed-worktree 
 - **WHEN** its second apply starts
 - **THEN** the prompt includes `<last_apply attempt="1">`
 - **AND** the block contains the first summary
+
+#### Scenario: long retry history keeps the newest attempts within the byte bound
+
+- **GIVEN** a change has 60 recorded apply attempts whose rendered history exceeds 16 384 bytes
+- **WHEN** the next apply prompt is built
+- **THEN** the injected history is at most 16 384 bytes
+- **AND** it contains the block for attempt 60
+- **AND** it omits the block for attempt 1
+
+#### Scenario: one oversized attempt cannot exceed the argument limit
+
+- **GIVEN** the newest apply attempt recorded a single stdout line of 200 KiB
+- **AND** the user prompt and the other prompt inputs are empty
+- **WHEN** the next apply prompt is built
+- **THEN** the injected history ends with the truncation marker
+- **AND** the whole prompt is shorter than 131 072 bytes
+
+#### Scenario: resumed apply keeps the newest feedback within the byte bound
+
+- **GIVEN** a change has 60 recorded orchestration feedback entries whose rendered feedback history exceeds 16 384 bytes
+- **WHEN** a resumed apply prompt is built
+- **THEN** the injected history is at most 16 384 bytes
+- **AND** it contains the newest feedback entry
+- **AND** it omits the oldest feedback entry
 
 ### Requirement: Apply History Context Format
 
@@ -3068,3 +3092,149 @@ The process-level `Stopped` event SHALL close every open interval through the sa
 - **AND** restarting the process may discard that presentation state without changing the next action
 
 <!-- Expected canonical result after archive: `cli` will define active-interval-only elapsed timing and retained elapsed rendering for inactive and terminal TUI change rows. -->
+
+### Requirement: Client refresh-proposal verb
+
+`cflx client refresh-proposal <change-id> --source-ref REF` MUST be a client verb that delegates to the owner's refresh-proposal command and preview resource. `--source-ref` is required. `--dry-run` selects the preview (operation `refresh_proposal_preview`, outcome `previewed`, exit `0`); `--expected-source COMMIT --expected-head COMMIT` selects the apply (operation `control_refresh_proposal`, outcomes `refreshed` and `unchanged`, exit `0`); exactly one of the two forms MUST be chosen, both expectations MUST be present together, and each MUST be a full-length 40-hex commit ID, otherwise the verb exits `usage_error` before contacting the owner. `--json` prints exactly one versioned envelope on stdout with `change_id` set; diagnostics go to stderr. A successful preview read is `previewed` even when it reports a refusal; `detail.eligible` and `detail.refusal` say whether an apply would proceed, and `detail.commands_submitted` is `0`. Lifecycle refusals are `target_ineligible`; command-time refusals are `refresh_refused` (exit `28`) with `detail.reason` and `detail.effects`; owner, transport, revision, and not-found outcomes keep their existing tokens and exit statuses. The verb never runs Git, never takes the orchestration lock, and never submits start, retry, queue, mark, or stop intent.
+
+#### Scenario: Preview then apply
+
+- **GIVEN** a running command-capable owner with an eligible `error` candidate `alpha`
+- **WHEN** the operator runs `cflx client refresh-proposal alpha --source-ref develop --dry-run --json` and then the apply form with the previewed `source_commit` and `candidate_head`
+- **THEN** the first envelope has operation `refresh_proposal_preview` and outcome `previewed`
+- **AND** the second has operation `control_refresh_proposal` and outcome `refreshed` with `detail.candidate_head_after`
+- **AND** each invocation printed exactly one JSON object
+
+#### Scenario: Malformed invocation is refused locally
+
+- **WHEN** the verb is invoked without `--source-ref`, with `--dry-run` plus an expectation, with one expectation, or with a short commit ID
+- **THEN** it exits `2` with `usage_error`
+- **AND** no owner request is made
+
+#### Scenario: Headless owner cannot refresh
+
+- **GIVEN** the owner is a headless `cflx run` with no command executor
+- **WHEN** the apply form is invoked
+- **THEN** the outcome is `owner_not_command_capable`
+- **AND** the preview form still answers from the read resource
+
+### Requirement: Finite run reports the scheduler terminal result
+
+`cflx run` SHALL announce success and exit 0 only when the scheduler reports that every eligible change completed, with exactly one stated exception: a run in which every requested change is rejected by the start-time eligibility filter, so that no work is admitted, SHALL keep its existing `ERROR: No changes started` diagnostic, success announcement, `on_finish` status `completed`, and exit 0. That exception is retained existing behaviour, not a completed run, and this requirement does not endorse it. For a stopped run it SHALL withhold the success announcement, print one terminal line naming the status `cancelled`, and exit 0. For a run that drained with unresolved change-local failures, or that ended with blocked or stalled work, it SHALL withhold the success announcement, print one terminal line naming the status `completed_with_errors` or `blocked`, and exit 1 without an error diagnostic. A scheduler or infrastructure error SHALL keep its error diagnostic and exit 1. Every outcome SHALL exit only after the shared lifecycle and endpoint cleanup. A strict `on_finish` failure SHALL be an error that outranks the report; a tolerated `on_finish` failure SHALL NOT change the outcome.
+
+#### Scenario: Incomplete run exits non-zero without a success announcement
+
+- **GIVEN** an isolated repository whose only agent command is a non-AI script that fails
+- **WHEN** the compiled `cflx run` drains with unresolved change-local failures, or ends with blocked work
+- **THEN** the process exits 1 and prints `Run finished without completing: status=completed_with_errors` or `Run finished without completing: status=blocked` on standard error
+- **AND** `on_finish` runs exactly once with status `completed_with_errors` or `blocked` respectively when no Apply iteration limit was recorded
+- **AND** `Orchestrator completed successfully` is not printed and no `Error:` diagnostic is printed
+- **AND** owned endpoints and the repository lock are released
+
+#### Scenario: Stopped run is neither success nor error
+
+- **GIVEN** an isolated managed non-AI workload that has started
+- **WHEN** SIGTERM cancels the run
+- **THEN** the process exits 0 and prints `Run finished without completing: status=cancelled` on standard error
+- **AND** `Orchestrator completed successfully` is not printed and no blocked lifecycle state is published
+
+#### Scenario: Strict finish-hook failure outranks the report
+
+- **GIVEN** a run that ends incomplete with an `on_finish` hook that fails and is not tolerated
+- **WHEN** the process ends
+- **THEN** the terminal status line is still printed, an error diagnostic follows, and the process exits 1
+
+#### Scenario: Completed run is unchanged
+
+- **GIVEN** a run with no remaining work
+- **WHEN** the process ends
+- **THEN** it prints `Orchestrator completed successfully`, prints no terminal status line, and exits 0
+
+#### Scenario: Run completed by the real scheduler announces success
+
+- **GIVEN** an isolated repository with one committed change and finite non-AI apply, acceptance, archive, and resolve commands that all succeed
+- **WHEN** the compiled `cflx run` applies, archives, and merges that change
+- **THEN** the process exits 0, prints `Orchestrator completed successfully`, and prints no terminal status line and no `Error:` diagnostic
+- **AND** `on_finish` runs exactly once with status `completed`
+- **AND** owned endpoints and the repository lock are released
+
+#### Scenario: All-rejected-at-start run is an explicit exception
+
+- **GIVEN** every requested change is rejected by the start-time eligibility filter before any work is admitted
+- **WHEN** the process ends
+- **THEN** it prints `ERROR: No changes started`, still prints `Orchestrator completed successfully`, reports `completed` to `on_finish`, and exits 0, exactly as before this requirement
+- **AND** this outcome is documented as a retained exception to the success rule and as a separate issue candidate, not as a completed run
+
+### Requirement: Client wait event-stream reading never splits a character
+
+While `cflx client wait` reads the owner's event stream to decide when to
+re-observe, it MUST bound the text it retains between reads without ever
+cutting inside a UTF-8 character. Non-ASCII event content of any length MUST
+NOT terminate the wait; the wait MUST still recognize the state and gap
+activity markers after any amount of preceding non-ASCII content and MUST still
+end with exactly one typed result envelope.
+
+#### Scenario: Long non-ASCII event content before activity
+
+- **GIVEN** the owner's event stream delivers more than 64 KiB of multi-byte UTF-8 text
+- **AND** then publishes a state event
+- **WHEN** the waiting client reads the stream
+- **THEN** the client reports activity and re-observes the owner
+- **AND** the process does not panic
+
+#### Scenario: Long non-ASCII event content before a gap
+
+- **GIVEN** the owner's event stream delivers more than 64 KiB of multi-byte UTF-8 text
+- **AND** then reports an event gap
+- **WHEN** the waiting client reads the stream
+- **THEN** the client reports the gap and rehydrates every resource
+
+### Requirement: Client wait does not finalize transient observation or certification failures
+
+`cflx client wait` MUST treat three conditions as transient and keep observing
+instead of returning them as its answer: an incoherent observation, including
+the first one; a remote ref lookup that fails because the remote could not be
+reached (name resolution, refused, reset, or timed-out connection); and the
+expiry of the finite per-invocation budget an unbounded wait places on a Git
+child. A transient certification result MUST NOT count toward the single
+re-observation allowance of a settled success row and MUST NOT turn a first
+observation of an absent target into `change_not_found`. A positive
+`--timeout` MUST still end the wait with `timeout` at its deadline, reporting
+the stage that was in progress. Authentication failures, a remote that does not
+exist, contradictory or missing evidence, unsupported terminal modes, and owner
+replacement MUST keep their existing outcomes. Wait MUST still submit no
+command. Reachability failures are recognized from the C-locale wording of Git,
+curl, and ssh: every Git child the wait starts MUST run with `LC_ALL=C` so the
+classification does not depend on the operator's locale, and a transport
+failure whose message is not recognized MUST keep its existing `evidence_error`
+outcome.
+
+#### Scenario: Incoherent first observation is retried
+
+- **GIVEN** the owner's revision advances while the client takes its first observation
+- **AND** the change is archived and integrated
+- **WHEN** a caller runs `cflx client wait alpha --json`
+- **THEN** the client re-observes instead of returning `observation_conflict`
+- **AND** the wait returns `completed`
+
+#### Scenario: Refused remote lookup does not become evidence_error
+
+- **GIVEN** the owner declared `base_published` and the row is `merged`
+- **AND** the first remote lookup is refused
+- **WHEN** the remote later becomes reachable and matches the local base tip
+- **THEN** the wait returns `completed` rather than `evidence_error`
+
+#### Scenario: Per-child budget expiry is not an uncertified claim
+
+- **GIVEN** an unbounded wait on a settled `merged` row
+- **AND** two consecutive remote lookups exceed the per-invocation Git budget and are terminated
+- **WHEN** the next lookup succeeds and matches
+- **THEN** the wait returns `completed` rather than `change_requires_action`
+- **AND** the outcome is never `timeout`
+
+#### Scenario: Positive deadline still ends a transient loop
+
+- **GIVEN** a wait with `--timeout 2s` whose remote stays unreachable
+- **WHEN** the deadline passes
+- **THEN** the wait returns `timeout` with a stable `timeout_stage`
+- **AND** it never returns `evidence_error`

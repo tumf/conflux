@@ -682,6 +682,12 @@ mod enabled {
         /// *repository* change between two of the client's own verification
         /// rounds without racing a clock against a `git commit`.
         before_state: Mutex<Vec<Box<dyn Fn() + Send + Sync>>>,
+        /// Advances applied just before each `GET /api/v2/execution-status`
+        /// reaches the handler, popped in order; an exhausted script injects
+        /// nothing. Unlike `/state`, this resource is read again when an
+        /// observation reconciles a revision mismatch, which is what lets a test
+        /// make one observation incoherent on purpose.
+        before_execution_status: Mutex<Vec<Box<dyn Fn() + Send + Sync>>>,
     }
 
     impl ApiSpy {
@@ -695,6 +701,10 @@ mod enabled {
 
         fn inject_before_state_reads(&self, script: Vec<Box<dyn Fn() + Send + Sync>>) {
             *self.before_state.lock().unwrap() = script;
+        }
+
+        fn inject_before_execution_status_reads(&self, script: Vec<Box<dyn Fn() + Send + Sync>>) {
+            *self.before_execution_status.lock().unwrap() = script;
         }
 
         fn requests(&self) -> Vec<String> {
@@ -717,9 +727,14 @@ mod enabled {
                 .unwrap()
                 .push(format!("{method} {path}"));
 
-            if method == "GET" && path == "/api/v2/state" {
+            let script = match (method.as_str(), path.as_str()) {
+                ("GET", "/api/v2/state") => Some(&self.before_state),
+                ("GET", "/api/v2/execution-status") => Some(&self.before_execution_status),
+                _ => None,
+            };
+            if let Some(script) = script {
                 let advance = {
-                    let mut script = self.before_state.lock().unwrap();
+                    let mut script = script.lock().unwrap();
                     (!script.is_empty()).then(|| script.remove(0))
                 };
                 if let Some(advance) = advance {
@@ -794,6 +809,9 @@ mod enabled {
     struct OwnerExtras {
         /// Bind an execution-sink registry and publish the capability.
         sinks: bool,
+        /// Serve the production router's answers reshaped to an older wire
+        /// contract. `None` serves this build's own shape.
+        legacy: Option<LegacyShape>,
         /// The transport marker the router labels every request with.
         ///
         /// Production attaches this per listener. This fixture serves exactly
@@ -810,8 +828,138 @@ mod enabled {
             Self {
                 sinks: true,
                 transport: Some(conflux::web::remote_control_api::ApiTransport::Unix),
+                legacy: None,
             }
         }
+    }
+
+    /// An older owner's wire contract, reproduced from the production router.
+    ///
+    /// The responses are the real handlers' own, with exactly the members an
+    /// older build never published removed — and the removal asserts each
+    /// member was present, so a server that stops publishing one fails the
+    /// test loudly instead of letting the "legacy" owner silently become the
+    /// current one. The fields are the ones the DTO history shows were added
+    /// after that owner was built, which is what makes the shape that owner's
+    /// rather than an invented one.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum LegacyShape {
+        /// An owner built before candidate proposal refresh (v0.6.328-rc.1 is
+        /// the deployed instance): `actions` lacks `refresh_proposal`,
+        /// capabilities lack the `proposal_refresh` block and the
+        /// `refresh_proposal` command, and the preview route does not exist.
+        PreRefresh,
+        /// Not an owner that ever existed: a `state` payload that drops a
+        /// member every build has required. Decoding must refuse it, so the
+        /// tolerance for additive members is proven not to be tolerance for
+        /// malformed ones.
+        MissingForceStopEligibility,
+    }
+
+    /// Counts the members a legacy layer actually removed, so a test can prove
+    /// the reshaping happened rather than that the client merely succeeded.
+    #[derive(Default)]
+    struct LegacyStrips(AtomicUsize);
+
+    impl LegacyStrips {
+        fn count(&self) -> usize {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    async fn reshape_as_legacy(
+        shape: LegacyShape,
+        strips: Arc<LegacyStrips>,
+        request: axum::extract::Request,
+        next: axum::middleware::Next,
+    ) -> axum::response::Response {
+        use axum::response::IntoResponse;
+
+        let method = request.method().clone();
+        let path = request.uri().path().to_string();
+
+        // An owner without the route answers the router's bare 404: no typed
+        // body, because no handler exists to write one.
+        if shape == LegacyShape::PreRefresh
+            && path.starts_with("/api/v2/proposals/")
+            && path.ends_with("/refresh-preview")
+        {
+            return axum::http::StatusCode::NOT_FOUND.into_response();
+        }
+
+        let response = next.run(request).await;
+        let target = match (method.as_str(), path.as_str()) {
+            ("GET", "/api/v2/state") | ("GET", "/api/v2/capabilities") => path.as_str(),
+            // Everything else is forwarded untouched, streams included.
+            _ => return response,
+        };
+        if response.status() != axum::http::StatusCode::OK {
+            return response;
+        }
+
+        let (mut parts, body) = response.into_parts();
+        let bytes = axum::body::to_bytes(body, usize::MAX)
+            .await
+            .expect("the read response body is readable");
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&bytes).expect("the read response is JSON");
+
+        let mut removed = 0usize;
+        match (shape, target) {
+            (LegacyShape::PreRefresh, "/api/v2/state") => {
+                for change in value["snapshot"]["changes"]
+                    .as_array_mut()
+                    .expect("state publishes a change list")
+                {
+                    change["actions"]
+                        .as_object_mut()
+                        .expect("a change publishes actions")
+                        .remove("refresh_proposal")
+                        .expect("this build publishes `actions.refresh_proposal`");
+                    removed += 1;
+                }
+            }
+            (LegacyShape::PreRefresh, "/api/v2/capabilities") => {
+                value
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("proposal_refresh")
+                    .expect("this build publishes `proposal_refresh` capabilities");
+                removed += 1;
+                let commands = value["commands"]
+                    .as_array_mut()
+                    .expect("capabilities publish the closed command set");
+                let before = commands.len();
+                commands.retain(|command| command != "refresh_proposal");
+                assert_eq!(
+                    commands.len() + 1,
+                    before,
+                    "this build advertises the `refresh_proposal` command"
+                );
+                removed += 1;
+            }
+            (LegacyShape::MissingForceStopEligibility, "/api/v2/state") => {
+                for change in value["snapshot"]["changes"]
+                    .as_array_mut()
+                    .expect("state publishes a change list")
+                {
+                    change["actions"]
+                        .as_object_mut()
+                        .expect("a change publishes actions")
+                        .remove("force_stop_change")
+                        .expect("this build publishes `actions.force_stop_change`");
+                    removed += 1;
+                }
+            }
+            (LegacyShape::MissingForceStopEligibility, _) => {}
+            (LegacyShape::PreRefresh, _) => unreachable!("only the two read paths are reshaped"),
+        }
+        strips.0.fetch_add(removed, Ordering::SeqCst);
+
+        let bytes = serde_json::to_vec(&value).expect("the reshaped body serializes");
+        // The body length changed; let the server recompute the header.
+        parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+        axum::response::Response::from_parts(parts, axum::body::Body::from(bytes))
     }
 
     /// A real `/api/v2` router on a real Unix socket, plus the handles a test
@@ -823,6 +971,8 @@ mod enabled {
         boundary: Arc<Boundary>,
         facts: Arc<ExecutionFactsStore>,
         sinks: Option<Arc<conflux::web::completion_sink::CompletionSinkRegistry>>,
+        /// Members the legacy layer removed; zero without one.
+        strips: Arc<LegacyStrips>,
         /// Monotonic dispatch identity for the facts store's absorption check.
         dispatch: AtomicUsize,
         shutdown: tokio_util::sync::CancellationToken,
@@ -871,6 +1021,25 @@ mod enabled {
             let mut owner =
                 Self::start_layered(socket, executor, token, Some(api), OwnerExtras::default())
                     .await;
+            owner._dir = Some(dir);
+            owner
+        }
+
+        /// Start an owner whose real router is both reshaped and recorded.
+        ///
+        /// The recording layer is outermost, so it sees exactly what the client
+        /// sent — including a request a legacy owner would answer with a bare
+        /// 404 — and the reshaping layer sits inside it, over the production
+        /// handlers.
+        async fn start_intercepted_with(
+            executor: Option<Arc<dyn RemoteControlExecutor>>,
+            token: Option<&str>,
+            api: Arc<ApiSpy>,
+            extras: OwnerExtras,
+        ) -> Self {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let socket = dir.path().join("cflx-api.sock");
+            let mut owner = Self::start_layered(socket, executor, token, Some(api), extras).await;
             owner._dir = Some(dir);
             owner
         }
@@ -924,6 +1093,19 @@ mod enabled {
                     .with_execution_contract(runtime.execution_contract())
                     .with_completion_sinks(runtime.completion_sinks()),
             );
+            let strips = Arc::new(LegacyStrips::default());
+            let app = match extras.legacy {
+                Some(shape) => {
+                    let strips = strips.clone();
+                    app.layer(axum::middleware::from_fn(
+                        move |request: axum::extract::Request, next: axum::middleware::Next| {
+                            let strips = strips.clone();
+                            async move { reshape_as_legacy(shape, strips, request, next).await }
+                        },
+                    ))
+                }
+                None => app,
+            };
             let app = match api {
                 Some(api) => app.layer(axum::middleware::from_fn(
                     move |request: axum::extract::Request, next: axum::middleware::Next| {
@@ -954,6 +1136,7 @@ mod enabled {
                 boundary,
                 facts,
                 sinks,
+                strips,
                 dispatch: AtomicUsize::new(0),
                 shutdown,
                 task,
@@ -1075,6 +1258,9 @@ mod enabled {
             timing: ChangeTiming::default(),
             latest_activity: None,
             worktree: None,
+            acceptance_provenance: None,
+            archive_complete: None,
+            net_active: None,
         }
     }
 
@@ -1139,6 +1325,7 @@ mod enabled {
                 in_progress: 0,
                 pending: total,
             },
+            run_clock: None,
         }
     }
 
@@ -3364,11 +3551,14 @@ mod enabled {
         ));
 
         // Locally integrated but not published: that is not the owner's terminal
-        // success, so the wait must expire instead of succeeding.
-        let unpublished = wait_for(&owner, repo.path(), "alpha", "300ms").await;
+        // success. A settled `merged` row whose certification still fails after
+        // its one bounded re-observation releases the caller with
+        // `change_requires_action` instead of succeeding or holding forever.
+        let unpublished = wait_for(&owner, repo.path(), "alpha", "30s").await;
         let parsed = envelope(&unpublished);
-        assert_eq!(parsed["outcome"], "timeout");
-        assert_eq!(unpublished.status.code(), Some(19));
+        assert_eq!(parsed["outcome"], "change_requires_action");
+        assert_eq!(unpublished.status.code(), Some(27));
+        assert_eq!(parsed["detail"]["commands_submitted"], 0);
 
         repo.git(&["push", "upstream", "main"]);
         let published = wait_for(&owner, repo.path(), "alpha", "30s").await;
@@ -3440,6 +3630,145 @@ mod enabled {
             "the wait must have observed the disappearance and kept going rather than \
              concluding at it: {state_reads} state reads"
         );
+        assert_eq!(spy.call_count(), 0);
+        owner.stop().await;
+    }
+
+    // ------------------------------------------------------------------------
+    // wait_transient
+    // ------------------------------------------------------------------------
+    //
+    // Conditions that prove nothing either way — an incoherent read, an
+    // unreachable remote — are retried rather than returned as the answer.
+
+    /// The owner's revision moves during the very first observation.
+    ///
+    /// `/state` is read last, so publishing just before it leaves the earlier
+    /// resources one revision behind; publishing again just before the
+    /// reconciliation re-read of `/execution-status` leaves that resource ahead.
+    /// That one observation is incoherent, and the next one is not.
+    #[tokio::test]
+    async fn wait_transient_incoherent_first_observation_is_retried() {
+        let repo = Fixture::new();
+        repo.stage_active("alpha");
+        repo.archive("alpha");
+
+        let api = ApiSpy::new();
+        let spy = SpyExecutor::new();
+        let owner = Owner::start_intercepted(Some(spy.clone()), None, api.clone()).await;
+        owner.publish(snapshot(
+            "select",
+            vec![change("alpha", "select", "merged")],
+        ));
+        owner.contract(merged_contract("main"));
+
+        // Each publish carries a distinct bystander row: an identical snapshot
+        // would not advance the revision at all.
+        let publish =
+            |projection: Arc<Projection>, other: &'static str| -> Box<dyn Fn() + Send + Sync> {
+                Box::new(move || {
+                    projection.apply_state(
+                        "test_snapshot",
+                        None,
+                        serde_json::json!({}),
+                        snapshot(
+                            "select",
+                            vec![
+                                change("alpha", "select", "merged"),
+                                change(other, "select", "not queued"),
+                            ],
+                        ),
+                    );
+                })
+            };
+        api.inject_before_state_reads(vec![publish(owner.projection.clone(), "beta")]);
+        api.inject_before_execution_status_reads(vec![
+            Box::new(|| {}),
+            publish(owner.projection.clone(), "gamma"),
+        ]);
+
+        let output = spawn_wait(&owner, repo.path(), "alpha", None)
+            .await
+            .unwrap();
+        let parsed = envelope(&output);
+        assert_eq!(
+            parsed["outcome"],
+            "completed",
+            "an incoherent first observation must be re-read, stderr={}",
+            stderr_of(&output)
+        );
+        assert_eq!(output.status.code(), Some(0));
+        assert_eq!(parsed["detail"]["commands_submitted"], 0);
+        assert_eq!(spy.call_count(), 0);
+        owner.stop().await;
+    }
+
+    /// A refused remote lookup keeps the wait observing instead of ending it.
+    ///
+    /// No TCP: the remote is a local bare repository whose upload-pack is a
+    /// script that prints ssh's refusal until a marker file appears, and the
+    /// marker is created just before the second `/state` read.
+    #[tokio::test]
+    async fn wait_transient_refused_remote_lookup_keeps_observing() {
+        let repo = Fixture::new();
+        repo.stage_active("alpha");
+        repo.archive("alpha");
+
+        let remote = tempfile::tempdir().expect("temp dir");
+        let remote_path = remote.path().join("upstream.git");
+        let init = std::process::Command::new("git")
+            .args(["init", "-q", "--bare", remote_path.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(init.status.success());
+        repo.git(&["remote", "add", "upstream", remote_path.to_str().unwrap()]);
+        repo.git(&["push", "-q", "upstream", "main"]);
+
+        let ready = remote.path().join("ready");
+        let script = remote.path().join("flaky-pack.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "if [ -f '{}' ]; then exec git-upload-pack \"$@\"; fi\n\
+                 echo 'ssh: connect to host example port 22: Connection refused' >&2\n\
+                 exit 128\n",
+                ready.display()
+            ),
+        )
+        .unwrap();
+        repo.git(&[
+            "config",
+            "remote.upstream.uploadpack",
+            &format!("sh {}", script.display()),
+        ]);
+
+        let api = ApiSpy::new();
+        let spy = SpyExecutor::new();
+        let owner = Owner::start_intercepted(Some(spy.clone()), None, api.clone()).await;
+        owner.publish(snapshot(
+            "select",
+            vec![change("alpha", "select", "merged")],
+        ));
+        owner.contract(OwnerExecutionContract::resolve(
+            "main",
+            None,
+            Some("upstream"),
+        ));
+        api.inject_before_state_reads(vec![
+            Box::new(|| {}),
+            Box::new(move || std::fs::write(&ready, "").unwrap()),
+        ]);
+
+        let output = wait_for(&owner, repo.path(), "alpha", "30s").await;
+        let parsed = envelope(&output);
+        assert_eq!(
+            parsed["outcome"],
+            "completed",
+            "a refused lookup must be retried, stderr={}",
+            stderr_of(&output)
+        );
+        assert_eq!(output.status.code(), Some(0));
+        assert_eq!(parsed["detail"]["commands_submitted"], 0);
         assert_eq!(spy.call_count(), 0);
         owner.stop().await;
     }
@@ -4691,7 +5020,14 @@ mod enabled {
     /// A stalled `git://` endpoint has to outlive the per-subprocess budget, and
     /// that budget is deliberately generous — it mirrors the transport's own 30s
     /// valve, because being *shorter* than a slow-but-healthy `ls-remote` is the
-    /// only way it could hurt. So this one is heavy by construction.
+    /// only way it could hurt. Two expiries are needed, so this one is heavy by
+    /// construction.
+    ///
+    /// Two per-child expiries on a settled `merged` row must not be counted as
+    /// uncertified claims: each one proved nothing, so the wait keeps observing
+    /// and completes once the remote answers. The loopback listener (local only)
+    /// stays because each connection's EOF is what proves the stalled child was
+    /// reaped.
     #[tokio::test]
     #[cfg_attr(not(feature = "heavy-tests"), ignore)]
     async fn wait_unbounded_terminates_a_stalled_remote_lookup_without_reporting_timeout() {
@@ -4699,6 +5035,16 @@ mod enabled {
         repo.stage_active("alpha");
         repo.archive("alpha");
         let head_before = repo.git(&["rev-parse", "HEAD"]);
+
+        // A reachable remote that already holds `main`, swapped in later.
+        let remote = tempfile::tempdir().expect("temp dir");
+        let remote_path = remote.path().join("upstream.git");
+        let init = std::process::Command::new("git")
+            .args(["init", "-q", "--bare", remote_path.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(init.status.success());
+        repo.git(&["push", "-q", remote_path.to_str().unwrap(), "main"]);
 
         // Accepts and then says nothing, so `git ls-remote` blocks on the ref
         // advertisement. With no operation deadline above it, the only thing
@@ -4708,29 +5054,6 @@ mod enabled {
             .await
             .expect("binds a loopback port");
         let port = listener.local_addr().unwrap().port();
-        let (connected_tx, connected_rx) = tokio::sync::oneshot::channel();
-        let shutdown = tokio_util::sync::CancellationToken::new();
-        let task = tokio::spawn({
-            let stop = shutdown.clone();
-            async move {
-                let mut connected_tx = Some(connected_tx);
-                let mut held = Vec::new();
-                loop {
-                    tokio::select! {
-                        _ = stop.cancelled() => break,
-                        incoming = listener.accept() => {
-                            let Ok((stream, _)) = incoming else { break };
-                            if let Some(tx) = connected_tx.take() {
-                                let _ = tx.send(());
-                            }
-                            held.push(stream);
-                        }
-                    }
-                }
-                held
-            }
-        });
-
         repo.git(&[
             "remote",
             "add",
@@ -4754,41 +5077,52 @@ mod enabled {
 
         let waiting = spawn_wait(&owner, repo.path(), "alpha", None);
 
-        tokio::time::timeout(UNBOUNDED_SUBPROCESS_GUARD, connected_rx)
-            .await
-            .expect("git must have reached the stalled remote")
-            .expect("the fixture must report the connection");
-
-        // The child hit its own budget and was reaped: its socket reaches EOF. A
-        // `git` still running would hold the connection open and this read would
-        // never return.
-        shutdown.cancel();
-        let mut held = task.await.unwrap();
-        let mut stream = held.pop().expect("one accepted connection");
-        tokio::time::timeout(UNBOUNDED_SUBPROCESS_GUARD, async {
-            let mut sink = [0u8; 64];
-            loop {
-                let read = tokio::io::AsyncReadExt::read(&mut stream, &mut sink)
+        async fn accept(listener: &tokio::net::TcpListener, which: &str) -> tokio::net::TcpStream {
+            tokio::time::timeout(UNBOUNDED_SUBPROCESS_GUARD, listener.accept())
+                .await
+                .unwrap_or_else(|_| panic!("git must reach the stalled remote ({which})"))
+                .expect("accepting the fixture connection")
+                .0
+        }
+        // A `git` still running holds its connection open, so reaching EOF
+        // proves the child was terminated and reaped at its own budget.
+        async fn read_to_eof(mut stream: tokio::net::TcpStream, which: &str) {
+            tokio::time::timeout(UNBOUNDED_SUBPROCESS_GUARD, async {
+                let mut sink = [0u8; 64];
+                while tokio::io::AsyncReadExt::read(&mut stream, &mut sink)
                     .await
-                    .expect("reading the fixture connection");
-                if read == 0 {
-                    break;
-                }
-            }
-        })
-        .await
-        .expect("the stalled git child must be terminated and reaped at its own budget");
+                    .expect("reading the fixture connection")
+                    != 0
+                {}
+            })
+            .await
+            .unwrap_or_else(|_| panic!("the stalled git child must be reaped ({which})"));
+        }
 
-        // The remote is gone with the fixture, so the next lookup fails fast and
-        // the wait settles on evidence rather than on a clock. Whatever it says,
-        // it must not be the operation-level timeout: no deadline was ever asked
-        // for, so none could expire.
-        let output = waiting.await.unwrap();
+        let first = accept(&listener, "first lookup").await;
+        read_to_eof(first, "first lookup").await;
+        let second = accept(&listener, "second lookup").await;
+        // Child 2 already read the old URL, so the next lookup is guaranteed to
+        // read the reachable one.
+        repo.git(&[
+            "remote",
+            "set-url",
+            "upstream",
+            remote_path.to_str().unwrap(),
+        ]);
+        read_to_eof(second, "second lookup").await;
+        drop(listener);
+
+        let output = tokio::time::timeout(UNBOUNDED_SUBPROCESS_GUARD, waiting)
+            .await
+            .expect("the wait must settle once the remote answers")
+            .unwrap();
         let parsed = envelope(&output);
-        assert_ne!(
+        assert_eq!(
             parsed["outcome"],
-            "timeout",
-            "a per-subprocess expiry must never become the operation's timeout, stderr={}",
+            "completed",
+            "per-subprocess expiries must neither become a timeout nor an uncertified claim, \
+             stderr={}",
             stderr_of(&output)
         );
         assert_eq!(parsed["detail"]["commands_submitted"], 0);
@@ -5789,6 +6123,7 @@ mod enabled {
             OwnerExtras {
                 sinks: true,
                 transport: Some(conflux::web::remote_control_api::ApiTransport::Tcp),
+                legacy: None,
             },
         )
         .await;
@@ -6096,6 +6431,18 @@ mod enabled {
     // documentation
     // ========================================================================
 
+    /// `AGENTS.md` plus the reference it delegates to: the summary stays small
+    /// enough to load into every session, the contract lives one link away.
+    fn agent_guidance(repo_root: &Path) -> String {
+        let read = |p: &str| std::fs::read_to_string(repo_root.join(p)).expect(p);
+        let agents = read("AGENTS.md");
+        assert!(
+            agents.contains("docs/client-delegation.md"),
+            "AGENTS.md must point at the full client contract"
+        );
+        agents + &read("docs/client-delegation.md")
+    }
+
     /// The rule a caller cannot infer from an envelope it has never seen.
     ///
     /// Named `wait_*` so it runs under the same filter the wait behaviour does:
@@ -6103,7 +6450,7 @@ mod enabled {
     #[test]
     fn wait_documentation_states_which_statuses_hold_and_which_release() {
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let agents = std::fs::read_to_string(repo_root.join("AGENTS.md")).expect("AGENTS.md");
+        let agents = agent_guidance(repo_root);
         let readme = std::fs::read_to_string(repo_root.join("README.md")).expect("README.md");
 
         for (document, name) in [(&agents, "AGENTS.md"), (&readme, "README.md")] {
@@ -6178,7 +6525,7 @@ mod enabled {
     #[test]
     fn wait_documentation_describes_the_machine_readable_timeout_detail() {
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let agents = std::fs::read_to_string(repo_root.join("AGENTS.md")).expect("AGENTS.md");
+        let agents = agent_guidance(repo_root);
         let readme = std::fs::read_to_string(repo_root.join("README.md")).expect("README.md");
         let cwd = neutral_cwd();
         let help = stdout_of(&run_cli(cwd.path(), &["client", "wait", "--help"], &[]));
@@ -6233,7 +6580,7 @@ mod enabled {
     #[test]
     fn documentation_recommends_the_client_for_existing_owner_delegation() {
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let agents = std::fs::read_to_string(repo_root.join("AGENTS.md")).expect("AGENTS.md");
+        let agents = agent_guidance(repo_root);
 
         assert!(
             agents.contains("cflx client"),
@@ -6283,7 +6630,7 @@ mod enabled {
     #[test]
     fn documentation_separates_marking_from_starting_from_admission() {
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let agents = std::fs::read_to_string(repo_root.join("AGENTS.md")).expect("AGENTS.md");
+        let agents = agent_guidance(repo_root);
         let readme = std::fs::read_to_string(repo_root.join("README.md")).expect("README.md");
 
         for (document, name) in [(&agents, "AGENTS.md"), (&readme, "README.md")] {
@@ -6320,7 +6667,7 @@ mod enabled {
     #[test]
     fn documentation_states_the_mcp_and_subscription_contract() {
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let agents = std::fs::read_to_string(repo_root.join("AGENTS.md")).expect("AGENTS.md");
+        let agents = agent_guidance(repo_root);
         let readme = std::fs::read_to_string(repo_root.join("README.md")).expect("README.md");
 
         for document in [&agents, &readme] {
@@ -6661,7 +7008,7 @@ mod enabled {
     #[test]
     fn force_stop_change_documentation_states_the_one_target_contract() {
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let agents = std::fs::read_to_string(repo_root.join("AGENTS.md")).expect("AGENTS.md");
+        let agents = agent_guidance(repo_root);
         let readme = std::fs::read_to_string(repo_root.join("README.md")).expect("README.md");
         let skill = std::fs::read_to_string(repo_root.join("skills/cflx-run/SKILL.md"))
             .expect("the bundled client skill");
@@ -6713,5 +7060,3516 @@ mod enabled {
                 "{name} must say the graceful control is unchanged"
             );
         }
+    }
+
+    // ────────────────────────────────────────────────────────────────────────
+    // acceptance_provenance
+    // ────────────────────────────────────────────────────────────────────────
+
+    /// An owner whose snapshot comes from the production `WebState` projection
+    /// of a real reducer, served on a real socket.
+    struct ProvenanceOwner {
+        reducer: Arc<tokio::sync::RwLock<conflux::orchestration::state::OrchestratorState>>,
+        web_state: Arc<conflux::web::state::WebState>,
+        socket: PathBuf,
+        shutdown: tokio_util::sync::CancellationToken,
+        serve: tokio::task::JoinHandle<()>,
+        _dir: tempfile::TempDir,
+    }
+
+    impl ProvenanceOwner {
+        async fn start(change_ids: &[&str]) -> Self {
+            use conflux::orchestration::state::OrchestratorState;
+            use conflux::web::state::WebState;
+
+            let reducer = Arc::new(tokio::sync::RwLock::new(OrchestratorState::new(
+                change_ids.iter().map(|id| id.to_string()).collect(),
+                0,
+            )));
+            let listings: Vec<conflux::openspec::Change> = change_ids
+                .iter()
+                .map(|id| conflux::openspec::Change {
+                    id: id.to_string(),
+                    completed_tasks: 1,
+                    total_tasks: 1,
+                    last_modified: "now".to_string(),
+                    dependencies: Vec::new(),
+                    metadata: Default::default(),
+                })
+                .collect();
+            let web_state = Arc::new(WebState::new(&listings));
+            web_state.set_shared_state(reducer.clone()).await;
+            web_state
+                .seed_workspace_observation_for_tests(&listings, "select")
+                .await;
+            web_state.sync_remote_control_projection().await;
+
+            let runtime = web_state.remote_control();
+            let dir = tempfile::tempdir().expect("temp dir");
+            let socket = dir.path().join("cflx-api.sock");
+            let auth = RemoteControlAuth::new(None, &[]).expect("auth policy is valid");
+            let app = router(
+                RemoteControlState::new(runtime.projection(), Arc::new(auth), runtime.clone())
+                    .with_gate(runtime.gate())
+                    .with_execution_facts(runtime.execution_facts())
+                    .with_execution_contract(runtime.execution_contract()),
+            );
+            let listener = tokio::net::UnixListener::bind(&socket).expect("binds");
+            let shutdown = tokio_util::sync::CancellationToken::new();
+            let serve = tokio::spawn({
+                let shutdown = shutdown.clone();
+                async move {
+                    let _ = axum::serve(listener, app)
+                        .with_graceful_shutdown(async move { shutdown.cancelled().await })
+                        .await;
+                }
+            });
+            Self {
+                reducer,
+                web_state,
+                socket,
+                shutdown,
+                serve,
+                _dir: dir,
+            }
+        }
+
+        /// Reduce one event and publish, the way the owner's dispatch does.
+        async fn event(&self, event: conflux::events::ExecutionEvent) {
+            self.reducer.write().await.apply_execution_event(&event);
+            self.web_state.apply_execution_event(&event).await;
+            self.web_state.sync_remote_control_projection().await;
+        }
+
+        async fn status(&self) -> serde_json::Value {
+            let socket = self.socket.display().to_string();
+            let output = tokio::task::spawn_blocking(move || {
+                let cwd = tempfile::tempdir().expect("temp dir");
+                run_cli(
+                    cwd.path(),
+                    &["client", "--unix-socket", &socket, "status", "--json"],
+                    &[],
+                )
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(0),
+                "stderr={}",
+                stderr_of(&output)
+            );
+            let parsed = envelope(&output);
+            assert_eq!(parsed["outcome"], "observed");
+            parsed
+        }
+
+        async fn stop(self) {
+            self.shutdown.cancel();
+            let _ = self.serve.await;
+        }
+    }
+
+    fn provenance_row<'a>(status: &'a serde_json::Value, id: &str) -> &'a serde_json::Value {
+        status["detail"]["changes"]
+            .as_array()
+            .expect("changes")
+            .iter()
+            .find(|row| row["id"] == id)
+            .unwrap_or_else(|| panic!("{id} must be published"))
+    }
+
+    fn native_declaration_invalid(
+    ) -> conflux::orchestration::acceptance::provenance::AcceptanceProvenance {
+        use conflux::orchestration::acceptance::provenance::*;
+        AcceptanceProvenance {
+            decision_source: DecisionSource::NativeVerification,
+            reviewer_started: false,
+            reason_code: ReasonCode::DeclarationInvalid,
+            defect_code: Some("declaration_shell_syntax".to_string()),
+            verification_id: Some("shell-gate".to_string()),
+            declaration_path: Some("openspec/changes/native/proposal.md".to_string()),
+            candidate_commit: Some("a".repeat(40)),
+            proposal_content_id: Some("b".repeat(40)),
+            change_input_digest: Some("c".repeat(64)),
+            program: None,
+            argument_count: None,
+            env_names: Vec::new(),
+            remediation: remediation_for(
+                ReasonCode::DeclarationInvalid,
+                DivergenceStatus::Identical,
+            ),
+            candidate_divergence: CandidateDivergence {
+                status: DivergenceStatus::Identical,
+                source_ref: Some("main".to_string()),
+                source_commit: Some("d".repeat(40)),
+                source_blob: Some("b".repeat(40)),
+                candidate_blob: Some("b".repeat(40)),
+                reason: None,
+            },
+        }
+    }
+
+    fn reviewer_pass() -> conflux::orchestration::acceptance::provenance::AcceptanceProvenance {
+        use conflux::orchestration::acceptance::provenance::*;
+        AcceptanceProvenance {
+            decision_source: DecisionSource::Reviewer,
+            reviewer_started: true,
+            reason_code: ReasonCode::ReviewerPass,
+            defect_code: None,
+            verification_id: None,
+            declaration_path: None,
+            remediation: remediation_for(ReasonCode::ReviewerPass, DivergenceStatus::Identical),
+            ..native_declaration_invalid()
+        }
+    }
+
+    /// The real client reads the published record off the owner: a native
+    /// pre-reviewer stop and a reviewer verdict carry their frozen tokens, and a
+    /// change without a settlement publishes `null`.
+    #[tokio::test]
+    async fn acceptance_provenance_client_status_publishes_native_and_reviewer_settlements() {
+        use conflux::events::ExecutionEvent;
+
+        let owner = ProvenanceOwner::start(&["native", "reviewed", "untouched"]).await;
+        owner
+            .event(ExecutionEvent::AcceptanceFailed {
+                change_id: "native".to_string(),
+                error: "Acceptance failed: 1 invalid required verification declaration(s)"
+                    .to_string(),
+            })
+            .await;
+        owner
+            .event(ExecutionEvent::AcceptanceSettled {
+                change_id: "native".to_string(),
+                provenance: Box::new(native_declaration_invalid()),
+            })
+            .await;
+        owner
+            .event(ExecutionEvent::AcceptanceSettled {
+                change_id: "reviewed".to_string(),
+                provenance: Box::new(reviewer_pass()),
+            })
+            .await;
+
+        let status = owner.status().await;
+
+        let native = &provenance_row(&status, "native")["acceptance_provenance"];
+        assert_eq!(native["decision_source"], "native_verification");
+        assert_eq!(native["reviewer_started"], false);
+        assert_eq!(native["reason_code"], "declaration_invalid");
+        assert_eq!(native["defect_code"], "declaration_shell_syntax");
+        assert_eq!(native["verification_id"], "shell-gate");
+        assert_eq!(
+            native["declaration_path"],
+            "openspec/changes/native/proposal.md"
+        );
+        assert_eq!(native["remediation"], "fix_declaration");
+        assert_eq!(native["candidate_divergence"]["status"], "identical");
+
+        let reviewed = &provenance_row(&status, "reviewed")["acceptance_provenance"];
+        assert_eq!(reviewed["decision_source"], "reviewer");
+        assert_eq!(reviewed["reviewer_started"], true);
+        assert_eq!(reviewed["reason_code"], "reviewer_pass");
+        assert!(reviewed["verification_id"].is_null());
+        assert_eq!(reviewed["remediation"], "none");
+
+        let untouched = provenance_row(&status, "untouched");
+        assert!(
+            untouched
+                .as_object()
+                .expect("row")
+                .contains_key("acceptance_provenance"),
+            "the field is always present on the client row"
+        );
+        assert!(untouched["acceptance_provenance"].is_null());
+
+        owner.stop().await;
+    }
+
+    /// `cflx openapi` documents the nullable field and every frozen token.
+    #[test]
+    fn acceptance_provenance_openapi_documents_the_field_and_every_token() {
+        use conflux::orchestration::acceptance::provenance::{ReasonCode, Remediation};
+
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let output = run_cli(tmp.path(), &["openapi"], &[]);
+        assert!(output.status.success(), "{}", stderr_of(&output));
+        let document = stdout_of(&output);
+        for needle in [
+            "acceptance_provenance",
+            "AcceptanceProvenance",
+            "CandidateDivergence",
+        ] {
+            assert!(document.contains(needle), "{needle} must be documented");
+        }
+        let mut tokens: Vec<&str> = ReasonCode::ALL.iter().map(|code| code.as_str()).collect();
+        tokens.extend(
+            Remediation::ALL
+                .iter()
+                .map(|remediation| remediation.as_str()),
+        );
+        tokens.extend([
+            "native_verification",
+            "reviewer",
+            "identical",
+            "diverged",
+            "unknown",
+            "no_manifest",
+            "base_unresolvable",
+            "source_proposal_missing",
+            "candidate_proposal_missing",
+        ]);
+        for token in tokens {
+            assert!(
+                document.contains(token),
+                "token '{token}' must be documented"
+            );
+        }
+    }
+
+    // ========================================================================
+    // legacy_owner: a client built with candidate refresh against an owner
+    // built without it
+    // ========================================================================
+    //
+    // The regression these guard: a client whose DTO gained a required member
+    // refused every operation — `status` included — against a running owner
+    // that predates the member, while the older client kept working against the
+    // same unchanged owner. Restarting the owner is not a remedy; decoding its
+    // real shape is.
+
+    fn legacy_owner_extras() -> OwnerExtras {
+        OwnerExtras {
+            legacy: Some(LegacyShape::PreRefresh),
+            ..OwnerExtras::default()
+        }
+    }
+
+    async fn refresh(owner: &Owner, cwd: &Path, tail: &[&str]) -> Output {
+        let mut args = vec!["refresh-proposal", "alpha", "--source-ref", "develop"];
+        args.extend_from_slice(tail);
+        args.push("--json");
+        run_client(&owner.socket(), cwd, &args).await
+    }
+
+    fn posted_commands(api: &ApiSpy) -> Vec<String> {
+        api.requests()
+            .into_iter()
+            .filter(|request| request.starts_with("POST "))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn legacy_owner_status_mark_and_wait_decode_the_pre_refresh_state_shape() {
+        let repo = Fixture::new();
+        let spy = SpyExecutor::new();
+        let api = ApiSpy::new();
+        let owner = Owner::start_intercepted_with(
+            Some(spy.clone()),
+            None,
+            api.clone(),
+            legacy_owner_extras(),
+        )
+        .await;
+        let mut failed = change("beta", "select", "error");
+        failed.error_detail = Some("the apply phase exited non-zero".to_string());
+        owner.publish(snapshot(
+            "select",
+            vec![change("alpha", "select", "not queued"), failed],
+        ));
+        owner.contract(merged_contract("main"));
+
+        // status: the whole observation decodes, and reports the owner's rows.
+        let output = control(&owner, &["status"]).await;
+        let parsed = envelope(&output);
+        assert_eq!(parsed["outcome"], "observed", "{}", stderr_of(&output));
+        assert_eq!(output.status.code(), Some(0));
+        assert_eq!(parsed["instance_id"], owner.instance_id());
+        assert_eq!(parsed["detail"]["changes"].as_array().unwrap().len(), 2);
+        assert!(
+            owner.strips.count() > 0,
+            "the owner really served the pre-refresh shape"
+        );
+
+        // mark: a control that reads the table decodes the same shape and
+        // submits exactly its own command.
+        let output = control(&owner, &["mark", "alpha"]).await;
+        let parsed = envelope(&output);
+        assert_eq!(parsed["outcome"], "marked", "{}", stderr_of(&output));
+        assert_eq!(output.status.code(), Some(0));
+        assert_eq!(
+            spy.calls(),
+            vec![CommandSpec::SetExecutionMark {
+                change_id: "alpha".to_string(),
+                marked: true,
+            }]
+        );
+
+        // wait: the observation-only oracle classifies a parked row from the
+        // same shape and releases without submitting anything.
+        let output = wait_for(&owner, repo.path(), "beta", "30s").await;
+        let parsed = envelope(&output);
+        assert_eq!(
+            parsed["outcome"],
+            "change_requires_action",
+            "{}",
+            stderr_of(&output)
+        );
+        assert_eq!(output.status.code(), Some(27));
+        assert_eq!(parsed["detail"]["observed_status"], "error");
+        assert_eq!(parsed["detail"]["commands_submitted"], 0);
+        assert_eq!(
+            posted_commands(&api).len(),
+            1,
+            "the mark was the only command on the wire"
+        );
+        owner.stop().await;
+    }
+
+    #[tokio::test]
+    async fn legacy_owner_refresh_preview_and_apply_are_unsupported_and_submit_nothing() {
+        let spy = SpyExecutor::new();
+        let api = ApiSpy::new();
+        let owner = Owner::start_intercepted_with(
+            Some(spy.clone()),
+            None,
+            api.clone(),
+            legacy_owner_extras(),
+        )
+        .await;
+        owner.publish(snapshot("select", vec![change("alpha", "select", "error")]));
+        let cwd = neutral_cwd();
+
+        // Preview: the owner's capabilities say the surface is not served, so
+        // the route is never asked for and no 404 is ever interpreted.
+        let output = refresh(&owner, cwd.path(), &["--dry-run"]).await;
+        let parsed = envelope(&output);
+        assert_eq!(
+            parsed["outcome"],
+            "unsupported_owner",
+            "{}",
+            stderr_of(&output)
+        );
+        assert_eq!(parsed["operation"], "refresh_proposal_preview");
+        assert_eq!(output.status.code(), Some(26));
+        assert_eq!(parsed["ok"], false);
+        assert_eq!(parsed["instance_id"], owner.instance_id());
+        assert_eq!(parsed["detail"]["commands_submitted"], 0);
+        assert!(
+            !api.requests()
+                .iter()
+                .any(|request| request.contains("refresh-preview")),
+            "the preview route is not probed on an owner that does not serve it: {:?}",
+            api.requests()
+        );
+
+        // Apply: the same owner fact, read from the full observation, refuses
+        // before any command exists. The expectations are well-formed, so the
+        // refusal is the owner's and not the parser's.
+        let output = refresh(
+            &owner,
+            cwd.path(),
+            &[
+                "--expected-source",
+                &"a".repeat(40),
+                "--expected-head",
+                &"b".repeat(40),
+            ],
+        )
+        .await;
+        let parsed = envelope(&output);
+        assert_eq!(
+            parsed["outcome"],
+            "unsupported_owner",
+            "{}",
+            stderr_of(&output)
+        );
+        assert_eq!(parsed["operation"], "control_refresh_proposal");
+        assert_eq!(output.status.code(), Some(26));
+        assert_eq!(parsed["instance_id"], owner.instance_id());
+        assert_eq!(parsed["detail"]["commands_submitted"], 0);
+        assert_eq!(spy.call_count(), 0, "nothing reached the executor");
+        assert!(
+            posted_commands(&api).is_empty(),
+            "nothing was posted: {:?}",
+            api.requests()
+        );
+        assert!(api.exchanges().is_empty());
+
+        // The owner is still fully usable for everything else.
+        let output = control(&owner, &["status"]).await;
+        assert_eq!(envelope(&output)["outcome"], "observed");
+        owner.stop().await;
+    }
+
+    #[tokio::test]
+    async fn current_owner_refresh_reads_the_published_table_and_names_an_unknown_proposal() {
+        let spy = SpyExecutor::new();
+        let api = ApiSpy::new();
+        let owner = Owner::start_intercepted(Some(spy.clone()), None, api.clone()).await;
+        // An `error` row with no registered worktree: the owner's own table
+        // refuses refresh as `no_candidate_worktree`, which is a published
+        // refusal and not an absent one.
+        owner.publish(snapshot("select", vec![change("alpha", "select", "error")]));
+        let cwd = neutral_cwd();
+
+        // Preview on a served surface reaches the real preview handler.
+        let output = refresh(&owner, cwd.path(), &["--dry-run"]).await;
+        let parsed = envelope(&output);
+        assert_eq!(parsed["outcome"], "previewed", "{}", stderr_of(&output));
+        assert_eq!(output.status.code(), Some(0));
+        assert_eq!(parsed["detail"]["eligible"], false);
+        assert_eq!(parsed["detail"]["refusal"], "no_candidate_worktree");
+        assert_eq!(parsed["detail"]["commands_submitted"], 0);
+        assert!(
+            api.requests()
+                .iter()
+                .any(|request| request == "GET /api/v2/proposals/alpha/refresh-preview"),
+            "{:?}",
+            api.requests()
+        );
+
+        // A typed 404 from the served route names the proposal, which is a
+        // different answer from a route that does not exist.
+        let output = run_client(
+            &owner.socket(),
+            cwd.path(),
+            &[
+                "refresh-proposal",
+                "ghost",
+                "--source-ref",
+                "develop",
+                "--dry-run",
+                "--json",
+            ],
+        )
+        .await;
+        let parsed = envelope(&output);
+        assert_eq!(
+            parsed["outcome"],
+            "change_not_found",
+            "{}",
+            stderr_of(&output)
+        );
+        assert_eq!(output.status.code(), Some(9));
+
+        // Apply on a served surface is refused by the owner's published table,
+        // with the published reason, before any record exists.
+        let output = refresh(
+            &owner,
+            cwd.path(),
+            &[
+                "--expected-source",
+                &"a".repeat(40),
+                "--expected-head",
+                &"b".repeat(40),
+            ],
+        )
+        .await;
+        let parsed = envelope(&output);
+        assert_eq!(
+            parsed["outcome"],
+            "target_ineligible",
+            "{}",
+            stderr_of(&output)
+        );
+        assert_eq!(output.status.code(), Some(10));
+        assert_eq!(parsed["detail"]["blocked_reason"], "no_candidate_worktree");
+        assert_eq!(spy.call_count(), 0);
+        assert!(posted_commands(&api).is_empty(), "{:?}", api.requests());
+        owner.stop().await;
+    }
+
+    #[tokio::test]
+    async fn an_owner_omitting_a_pre_existing_required_member_is_still_incompatible() {
+        let spy = SpyExecutor::new();
+        let owner = Owner::start_with(
+            Some(spy.clone()),
+            None,
+            OwnerExtras {
+                legacy: Some(LegacyShape::MissingForceStopEligibility),
+                ..OwnerExtras::default()
+            },
+        )
+        .await;
+        owner.publish(snapshot(
+            "select",
+            vec![change("alpha", "select", "not queued")],
+        ));
+
+        let output = control(&owner, &["status"]).await;
+        let parsed = envelope(&output);
+        assert_eq!(
+            parsed["outcome"],
+            "incompatible_owner",
+            "{}",
+            stderr_of(&output)
+        );
+        assert_eq!(output.status.code(), Some(6));
+        assert!(
+            parsed["message"]
+                .as_str()
+                .unwrap()
+                .contains("force_stop_change"),
+            "the refusal names the missing member: {parsed}"
+        );
+        assert!(owner.strips.count() > 0);
+
+        // A control over the same payload is refused the same way, before any
+        // command exists.
+        let output = control(&owner, &["mark", "alpha"]).await;
+        assert_eq!(envelope(&output)["outcome"], "incompatible_owner");
+        assert_eq!(spy.call_count(), 0);
+        owner.stop().await;
+    }
+
+    // ------------------------------------------------------------------------
+    // client_foreign_id_process
+    // ------------------------------------------------------------------------
+    //
+    // The foreign-command readback rows at the process boundary: the real built
+    // `cflx client start --json` against a row-owned scripted Unix socket.
+
+    // ========================================================================
+    // client_submit_cli: real-CLI baseline rows Q1–Q6 (acceptance-matrix
+    // section 7; gate Q)
+    // ========================================================================
+    //
+    // The built binary as a child process against a row-owned in-process owner
+    // router or scripted peer on a Unix socket in a private temporary
+    // directory. No row contacts an installed or running owner, and none passes
+    // `--command-evidence`.
+
+    /// Every client-generated idempotency key of a row's exchanges is distinct.
+    fn assert_distinct_keys(row: &str, exchanges: &[CommandExchange]) {
+        let keys: std::collections::BTreeSet<&str> = exchanges
+            .iter()
+            .map(|exchange| exchange.idempotency_key.as_str())
+            .collect();
+        assert_eq!(
+            keys.len(),
+            exchanges.len(),
+            "{row}: distinct idempotency keys"
+        );
+        assert!(
+            exchanges
+                .iter()
+                .all(|exchange| exchange.idempotency_key.starts_with("cflx-client-")),
+            "{row}: client-generated keys"
+        );
+    }
+
+    /// Stop a row's owner and prove its socket root is gone.
+    async fn retire(row: &str, owner: Owner) {
+        let root = owner
+            .socket
+            .parent()
+            .expect("the socket has a private root")
+            .to_path_buf();
+        owner.stop().await;
+        assert!(!root.exists(), "{row}: the socket root must be removed");
+    }
+
+    /// Q1: `client start` with the revision advanced before each of three
+    /// POSTs is `revision_conflict` 12 with an empty detail.
+    #[tokio::test]
+    #[cfg_attr(not(feature = "heavy-tests"), ignore)]
+    async fn client_submit_cli_q1_lifecycle_pre_admission_stale_exhaustion() {
+        let spy = SpyExecutor::new();
+        let api = ApiSpy::new();
+        let owner = Owner::start_intercepted(Some(spy.clone()), None, api.clone()).await;
+        owner.publish(snapshot("select", Vec::new()));
+        // Each advance publishes a routing-irrelevant change the request never
+        // names, so the revision really moves between observation and POST.
+        let advance =
+            |projection: Arc<Projection>, unrelated: &'static str| -> Box<dyn Fn() + Send + Sync> {
+                Box::new(move || {
+                    projection.apply_state(
+                        "test_snapshot",
+                        None,
+                        serde_json::json!({}),
+                        snapshot("select", vec![change(unrelated, "select", "not queued")]),
+                    );
+                })
+            };
+        api.inject_before_commands(vec![
+            advance(owner.projection.clone(), "unrelated-1"),
+            advance(owner.projection.clone(), "unrelated-2"),
+            advance(owner.projection.clone(), "unrelated-3"),
+        ]);
+
+        let output = control(&owner, &["start"]).await;
+        let parsed = envelope(&output);
+        assert_eq!(output.status.code(), Some(12), "Q1: measured exit");
+        assert_eq!(parsed["outcome"], "revision_conflict", "Q1: {parsed}");
+        assert_eq!(parsed["detail"], serde_json::json!({}), "Q1: detail");
+        assert_eq!(
+            stderr_of(&output),
+            format!(
+                "cflx client: revision_conflict: {}\n",
+                parsed["message"].as_str().unwrap()
+            ),
+            "Q1: stderr"
+        );
+        let exchanges = api.exchanges();
+        assert_eq!(exchanges.len(), 3, "Q1: three POSTs: {exchanges:#?}");
+        assert!(
+            exchanges.iter().all(|exchange| exchange.status == 409
+                && exchange.error_code.as_deref() == Some("stale_revision")
+                && exchange.record_id.is_none()),
+            "Q1: every POST refused before admission: {exchanges:#?}"
+        );
+        assert_distinct_keys("Q1", &exchanges);
+        assert_eq!(spy.call_count(), 0, "Q1: nothing was executed");
+        retire("Q1", owner).await;
+    }
+
+    /// Q2: `client force-stop-change alpha` after one advance, then success.
+    #[tokio::test]
+    #[cfg_attr(not(feature = "heavy-tests"), ignore)]
+    async fn client_submit_cli_q2_single_recomputes_once_then_stops() {
+        let spy = SpyExecutor::new();
+        let api = ApiSpy::new();
+        let owner = Owner::start_intercepted(Some(spy.clone()), None, api.clone()).await;
+        let rows = || vec![killable("alpha", "running", "applying")];
+        owner.publish(snapshot("running", rows()));
+        let projection = owner.projection.clone();
+        api.inject_before_commands(vec![Box::new(move || {
+            projection.apply_state(
+                "test_snapshot",
+                None,
+                serde_json::json!({}),
+                snapshot(
+                    "running",
+                    vec![
+                        killable("alpha", "running", "applying"),
+                        change("unrelated", "running", "not queued"),
+                    ],
+                ),
+            );
+        })]);
+
+        let output = control(&owner, &["force-stop-change", "alpha"]).await;
+        let parsed = envelope(&output);
+        assert_eq!(output.status.code(), Some(0), "Q2: measured exit");
+        assert_eq!(parsed["outcome"], "stopped", "Q2: {parsed}");
+        assert_eq!(parsed["change_id"], "alpha");
+        assert_eq!(stderr_of(&output), "", "Q2: stderr");
+        let exchanges = api.exchanges();
+        assert_eq!(exchanges.len(), 2, "Q2: two POSTs: {exchanges:#?}");
+        assert_eq!(exchanges[0].error_code.as_deref(), Some("stale_revision"));
+        assert!(
+            exchanges[0].record_id.is_none(),
+            "Q2: the first was refused"
+        );
+        let commands = parsed["detail"]["commands_submitted"].as_array().unwrap();
+        assert_eq!(commands.len(), 1, "Q2: audit 1: {parsed}");
+        assert_eq!(
+            commands[0]["command_id"].as_str(),
+            exchanges[1].record_id.as_deref(),
+            "Q2: the audit names the admitted record"
+        );
+        assert_eq!(commands[0]["change_id"], "alpha");
+        assert_distinct_keys("Q2", &exchanges);
+        assert_eq!(spy.call_count(), 1, "Q2: one execution");
+        retire("Q2", owner).await;
+    }
+
+    /// Q3: `client mark alpha beta gamma` with the executor failing beta.
+    #[tokio::test]
+    #[cfg_attr(not(feature = "heavy-tests"), ignore)]
+    async fn client_submit_cli_q3_marks_partial_intent_after_a_failed_target() {
+        let spy = SpyExecutor::new();
+        spy.script(vec![
+            Ok(ExecutionSummary::changed("marked alpha")),
+            Err(CommandFailure::new(
+                ErrorCode::TargetIneligible,
+                "beta cannot be marked right now",
+            )),
+        ]);
+        let api = ApiSpy::new();
+        let owner = Owner::start_intercepted(Some(spy.clone()), None, api.clone()).await;
+        owner.publish(snapshot(
+            "select",
+            vec![
+                change("alpha", "select", "not queued"),
+                change("beta", "select", "not queued"),
+                change("gamma", "select", "not queued"),
+            ],
+        ));
+
+        let output = control(&owner, &["mark", "alpha", "beta", "gamma"]).await;
+        let parsed = envelope(&output);
+        assert_eq!(output.status.code(), Some(15), "Q3: measured exit");
+        assert_eq!(parsed["outcome"], "partial_intent", "Q3: {parsed}");
+        assert_eq!(parsed["detail"]["rolled_back"], false);
+        assert_eq!(
+            stderr_of(&output),
+            format!(
+                "cflx client: partial_intent: {}\n",
+                parsed["message"].as_str().unwrap()
+            ),
+            "Q3: stderr"
+        );
+        let exchanges = api.exchanges();
+        assert_eq!(
+            exchanges.len(),
+            2,
+            "Q3: two POSTs, none for gamma: {exchanges:#?}"
+        );
+        let commands = parsed["detail"]["commands_submitted"].as_array().unwrap();
+        assert_eq!(commands.len(), 2, "Q3: audit 2: {parsed}");
+        for (index, change_id) in ["alpha", "beta"].iter().enumerate() {
+            assert_eq!(commands[index]["change_id"], *change_id);
+            assert_eq!(
+                commands[index]["command_id"].as_str(),
+                exchanges[index].record_id.as_deref()
+            );
+        }
+        assert_eq!(
+            spy.calls(),
+            vec![
+                CommandSpec::SetExecutionMark {
+                    change_id: "alpha".to_string(),
+                    marked: true
+                },
+                CommandSpec::SetExecutionMark {
+                    change_id: "beta".to_string(),
+                    marked: true
+                },
+            ],
+            "Q3: gamma was never submitted"
+        );
+        assert_distinct_keys("Q3", &exchanges);
+        retire("Q3", owner).await;
+    }
+
+    /// A scripted peer for the real-CLI rows that need bytes no owner produces.
+    mod scripted_submit_peer {
+        use super::*;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        /// How the peer answers the request at one position.
+        pub(super) enum Answer {
+            Respond(u16, String),
+            /// Read the complete request, then close without answering.
+            Drop,
+        }
+
+        /// One captured request.
+        #[derive(Debug, Clone)]
+        pub(super) struct Seen {
+            pub method: String,
+            pub path: String,
+            pub body: String,
+        }
+
+        pub(super) const CAPABILITIES: &str = r#"{"api_version":"v2","instance_id":"i-test","commands":[],"transports":[],"error_codes":[],"limits":{"max_events":0,"max_logs":0,"max_commands":0,"max_idempotency_records":0,"command_record_ttl_secs":0,"max_correlation_id_len":0},"authentication_required":false,"command_execution":{"available":true},"execution_sinks":{"available":false,"max_command_args":0,"max_command_arg_len":0,"callback_timeout_ms":0,"max_callback_output_bytes":0},"proposal_subscriptions":{"available":true,"max_targets":64},"worktrees":{"operations":["list","detail","create","delete","merge","merge_abort","delete_confirmed","text","session"],"merge_conflict_recovery":"local_or_tui_required","merge_conflict_preserves_state":true,"delete_requires_teardown":true,"merge_abort":{"available":true,"command":"merge_worktree_abort_on_conflict","predicted_conflict_refused":true,"restore_verification":["head_equals_premerge","no_merge_head","root_clean"],"reasons":["predicted_conflict","conflict_aborted","abort_failed","restore_unknown","merge_failed","merged_hook_failed"]},"confirmed_delete":{"available":true,"command":"delete_worktree_confirmed","preview_route":"/api/v2/worktrees/{worktree_id}/delete-preview","permissions":["skip_teardown","discard_known_dirty","discard_commits_ahead"],"consent_fields":["branch","head","dirty","has_commits_ahead","has_ignored_content","merge_base","discardable_content_id","ignored_content_id"],"content_id_algorithm":"sha256","binds_ignored_content":true,"reasons":["branch_changed","identity_changed","head_moved","base_moved","dirty_changed","ahead_changed","ignored_changed","content_changed","dirty_unknown","ahead_unknown","content_unobservable","content_unbounded","nested_repository","main_worktree","root_busy","commits_ahead","dirty","ignored_content","teardown_failed","detached_head"]}},"parallel":{"max_concurrent":1,"vcs_backend":"git","blocked_reasons":[]},"proposal_refresh":{"preview_available":false,"preview_route":"","command":"","reasons":[]},"text_edit":{"available":false,"read_routes":[],"commands":[],"max_bytes":0,"max_path_bytes":0,"content_id_algorithm":"","excluded":[],"reasons":[]},"worktree_sessions":{"available":false,"commands":[],"routes":[],"max_running":0,"max_retained":0,"max_output_bytes":0,"max_runner_notices":null,"stdin":"","reasons":[],"event_types":[]},"completed_change_retention":{"available":false,"retained_statuses":[],"settling_statuses":[],"scope":""}}"#;
+        pub(super) const INSTANCE: &str =
+            r#"{"instance_id":"i-test","started_at":"","pid":0,"version":"","api_version":"v2"}"#;
+        pub(super) const CONTRACT: &str =
+            r#"{"instance_id":"i-test","state_revision":1,"contract":null}"#;
+        pub(super) const EXECUTION: &str = r#"{"instance_id":"i-test","state_revision":1,"event_sequence":1,"observed_at":"","process":{"app_mode":"select","scheduler_running":false,"has_active_work":false,"active_activities":[],"latest_log":null,"worktree_sessions_running":0},"changes":[]}"#;
+        pub(super) const A: &str = "c0ffee00000000000000000000000e01";
+
+        /// The state resource for `changes`, at revision 1 on `i-test`.
+        pub(super) fn state(changes: Vec<ChangeResource>) -> String {
+            serde_json::json!({
+                "instance_id": "i-test",
+                "state_revision": 1,
+                "event_sequence": 1,
+                "snapshot": snapshot("select", changes),
+            })
+            .to_string()
+        }
+
+        /// A record of `command_type` in `state` under ID `A` on `i-test`.
+        pub(super) fn record(command_type: &str, state: &str) -> String {
+            serde_json::json!({
+                "command_id": A,
+                "instance_id": "i-test",
+                "type": command_type,
+                "state": state,
+                "expected_revision": 1,
+                "correlation_id": "corr-scripted",
+                "idempotency_key": "key-scripted",
+                "created_at": "2026-11-21T00:00:00Z",
+            })
+            .to_string()
+        }
+
+        /// One observation's five answers on `instance`, serving `state`.
+        pub(super) fn observe(instance: &str, state: &str) -> Vec<(&'static str, String, Answer)> {
+            let on = |json: &str| json.replace("i-test", instance);
+            vec![
+                (
+                    "GET",
+                    "/api/v2/capabilities".to_string(),
+                    Answer::Respond(200, on(CAPABILITIES)),
+                ),
+                (
+                    "GET",
+                    "/api/v2/instance".to_string(),
+                    Answer::Respond(200, on(INSTANCE)),
+                ),
+                (
+                    "GET",
+                    "/api/v2/execution-contract".to_string(),
+                    Answer::Respond(200, on(CONTRACT)),
+                ),
+                (
+                    "GET",
+                    "/api/v2/execution-status".to_string(),
+                    Answer::Respond(200, on(EXECUTION)),
+                ),
+                (
+                    "GET",
+                    "/api/v2/state".to_string(),
+                    Answer::Respond(200, on(state)),
+                ),
+            ]
+        }
+
+        /// A record with an explicit ID, incarnation, state, and code.
+        pub(super) fn record_full(
+            command_id: &str,
+            instance: &str,
+            command_type: &str,
+            state: &str,
+            error_code: Option<&str>,
+        ) -> String {
+            let mut value = serde_json::json!({
+                "command_id": command_id,
+                "instance_id": instance,
+                "type": command_type,
+                "state": state,
+                "expected_revision": 1,
+                "correlation_id": "corr-scripted",
+                "idempotency_key": "key-scripted",
+                "created_at": "2026-11-21T00:00:00Z",
+            });
+            if let Some(code) = error_code {
+                value["error_code"] = serde_json::json!(code);
+                value["detail"] = serde_json::json!("scripted failure detail");
+            }
+            if state == "succeeded" {
+                value["result_revision"] = serde_json::json!(2);
+            }
+            value.to_string()
+        }
+
+        /// The observation answers, then `rest` by request position.
+        pub(super) fn script(
+            state: String,
+            rest: Vec<(&'static str, String, Answer)>,
+        ) -> Vec<(&'static str, String, Answer)> {
+            let mut steps = vec![
+                (
+                    "GET",
+                    "/api/v2/capabilities".to_string(),
+                    Answer::Respond(200, CAPABILITIES.to_string()),
+                ),
+                (
+                    "GET",
+                    "/api/v2/instance".to_string(),
+                    Answer::Respond(200, INSTANCE.to_string()),
+                ),
+                (
+                    "GET",
+                    "/api/v2/execution-contract".to_string(),
+                    Answer::Respond(200, CONTRACT.to_string()),
+                ),
+                (
+                    "GET",
+                    "/api/v2/execution-status".to_string(),
+                    Answer::Respond(200, EXECUTION.to_string()),
+                ),
+                (
+                    "GET",
+                    "/api/v2/state".to_string(),
+                    Answer::Respond(200, state),
+                ),
+            ];
+            steps.extend(rest);
+            steps
+        }
+
+        async fn read_request(stream: &mut tokio::net::UnixStream) -> Option<Seen> {
+            const LIMIT: usize = 1024 * 1024;
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let head_end = loop {
+                if let Some(at) = raw.windows(4).position(|w: &[u8]| w == b"\r\n\r\n") {
+                    break at;
+                }
+                let read = stream.read(&mut chunk).await.ok()?;
+                if read == 0 || raw.len() + read > LIMIT {
+                    return None;
+                }
+                raw.extend_from_slice(&chunk[..read]);
+            };
+            let head = String::from_utf8(raw[..head_end].to_vec()).ok()?;
+            let mut lines = head.split("\r\n");
+            let mut request_line = lines.next()?.split(' ');
+            let method = request_line.next()?.to_string();
+            let path = request_line.next()?.to_string();
+            let length = lines
+                .filter_map(|line| line.split_once(':'))
+                .find(|(name, _)| name.trim().eq_ignore_ascii_case("content-length"))
+                .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            let mut body = raw[head_end + 4..].to_vec();
+            while body.len() < length {
+                let read = stream.read(&mut chunk).await.ok()?;
+                if read == 0 || body.len() + read > LIMIT {
+                    return None;
+                }
+                body.extend_from_slice(&chunk[..read]);
+            }
+            Some(Seen {
+                method,
+                path,
+                body: String::from_utf8(body).ok()?,
+            })
+        }
+
+        /// Run `cflx client --unix-socket <row socket> <tail>` against a
+        /// row-owned peer serving `steps`, then retire the peer and its root.
+        pub(super) async fn run(
+            steps: Vec<(&'static str, String, Answer)>,
+            tail: &[&str],
+        ) -> (Output, Vec<Seen>) {
+            let (mut outputs, captured) = run_many(
+                steps,
+                vec![tail.iter().map(|a| a.to_string()).collect()],
+                &[],
+            )
+            .await;
+            (outputs.remove(0), captured)
+        }
+
+        /// Run several `cflx client --unix-socket <row socket> <tail>`
+        /// invocations, in order, against one row-owned peer serving `steps`
+        /// by global request position, with `remove_env` removed from each
+        /// child's environment; then retire the peer and its root.
+        pub(super) async fn run_many(
+            steps: Vec<(&'static str, String, Answer)>,
+            invocations: Vec<Vec<String>>,
+            remove_env: &[&str],
+        ) -> (Vec<Output>, Vec<Seen>) {
+            let root = tempfile::Builder::new()
+                .prefix("cflx-sub-proc-")
+                .tempdir()
+                .expect("a private socket root");
+            let socket = root.path().join("owner.sock");
+            let listener = tokio::net::UnixListener::bind(&socket).expect("binds the row socket");
+            let captured = Arc::new(Mutex::new(Vec::<Seen>::new()));
+            let log = Arc::clone(&captured);
+            let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+            let steps = Arc::new(steps);
+            let peer = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = &mut stop_rx => break,
+                        accepted = listener.accept() => {
+                            let Ok((mut stream, _)) = accepted else { break };
+                            let Some(request) = read_request(&mut stream).await else {
+                                continue;
+                            };
+                            let index = {
+                                let mut log = log.lock().unwrap();
+                                log.push(request.clone());
+                                log.len() - 1
+                            };
+                            let answer = match steps.get(index) {
+                                Some((method, path, answer))
+                                    if *method == request.method && *path == request.path =>
+                                {
+                                    answer
+                                }
+                                _ => &Answer::Respond(
+                                    500,
+                                    r#"{"scripted_peer":"unscripted request"}"#.to_string(),
+                                ),
+                            };
+                            match answer {
+                                Answer::Respond(status, body) => {
+                                    let raw = format!(
+                                        "HTTP/1.1 {status} Scripted\r\nContent-Type: \
+                                         application/json\r\nContent-Length: {}\r\n\
+                                         Connection: close\r\n\r\n{body}",
+                                        body.len()
+                                    );
+                                    let _ = stream.write_all(raw.as_bytes()).await;
+                                    let _ = stream.shutdown().await;
+                                }
+                                Answer::Drop => drop(stream),
+                            }
+                        }
+                    }
+                }
+            });
+
+            let cwd = tempfile::tempdir().expect("temp dir");
+            let path = socket.display().to_string();
+            let mut outputs = Vec::new();
+            for tail in invocations {
+                let remove: Vec<String> = remove_env.iter().map(|name| name.to_string()).collect();
+                let child = tokio::task::spawn_blocking({
+                    let cwd = cwd.path().to_path_buf();
+                    let path = path.clone();
+                    move || {
+                        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_cflx"));
+                        command
+                            .args(["client", "--unix-socket", &path])
+                            .args(&tail)
+                            .current_dir(&cwd)
+                            .env_remove("CFLX_CLIENT_TEST_TOKEN");
+                        for name in &remove {
+                            command.env_remove(name);
+                        }
+                        command
+                            .output()
+                            .expect("the compiled cflx binary must be runnable")
+                    }
+                });
+                // `Command::output` waits for and reaps the child.
+                let output = tokio::time::timeout(Duration::from_secs(30), child)
+                    .await
+                    .expect("the client child must finish within its bound")
+                    .expect("the client invocation must not panic");
+                outputs.push(output);
+            }
+            let _ = stop_tx.send(());
+            tokio::time::timeout(Duration::from_secs(5), peer)
+                .await
+                .expect("the scripted peer must stop within its bound")
+                .expect("the scripted peer task joins cleanly");
+            drop(cwd);
+            let root_path = root.path().to_path_buf();
+            drop(root);
+            assert!(!root_path.exists(), "the socket root must be removed");
+            let captured = captured.lock().unwrap().clone();
+            (outputs, captured)
+        }
+
+        /// Start `cflx client [route] mcp [startup]` against a row-owned peer
+        /// serving `steps`, write `frames` to its stdin, close stdin, and
+        /// return the child's output and every request the peer captured.
+        pub(super) async fn run_mcp(
+            steps: Vec<(&'static str, String, Answer)>,
+            route: Vec<String>,
+            startup: &[&str],
+            frames: Vec<serde_json::Value>,
+            remove_env: &[&str],
+        ) -> (Output, Vec<Seen>) {
+            let root = tempfile::Builder::new()
+                .prefix("cflx-sub-mcp-")
+                .tempdir()
+                .expect("a private socket root");
+            let socket = root.path().join("owner.sock");
+            let listener = tokio::net::UnixListener::bind(&socket).expect("binds the row socket");
+            let captured = Arc::new(Mutex::new(Vec::<Seen>::new()));
+            let log = Arc::clone(&captured);
+            let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+            let steps = Arc::new(steps);
+            let peer = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = &mut stop_rx => break,
+                        accepted = listener.accept() => {
+                            let Ok((mut stream, _)) = accepted else { break };
+                            let Some(request) = read_request(&mut stream).await else { continue };
+                            let index = {
+                                let mut log = log.lock().unwrap();
+                                log.push(request.clone());
+                                log.len() - 1
+                            };
+                            let answer = match steps.get(index) {
+                                Some((method, path, answer)) if *method == request.method && *path == request.path => answer,
+                                _ => &Answer::Respond(500, r#"{"scripted_peer":"unscripted request"}"#.to_string()),
+                            };
+                            match answer {
+                                Answer::Respond(status, body) => {
+                                    let raw = format!("HTTP/1.1 {status} Scripted\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                                    let _ = stream.write_all(raw.as_bytes()).await;
+                                    let _ = stream.shutdown().await;
+                                }
+                                Answer::Drop => drop(stream),
+                            }
+                        }
+                    }
+                }
+            });
+            let cwd = tempfile::tempdir().expect("temp dir");
+            let path = socket.display().to_string();
+            let startup: Vec<String> = startup.iter().map(|arg| arg.to_string()).collect();
+            let remove: Vec<String> = remove_env.iter().map(|name| name.to_string()).collect();
+            let child = tokio::task::spawn_blocking({
+                let cwd = cwd.path().to_path_buf();
+                move || {
+                    use std::io::Write;
+                    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_cflx"));
+                    command.arg("client");
+                    if route.is_empty() {
+                        command.args(["--unix-socket", &path]);
+                    } else {
+                        command.args(&route);
+                    }
+                    command
+                        .arg("mcp")
+                        .args(&startup)
+                        .current_dir(&cwd)
+                        .env_remove("CFLX_CLIENT_TEST_TOKEN")
+                        .stdin(std::process::Stdio::piped())
+                        .stdout(std::process::Stdio::piped())
+                        .stderr(std::process::Stdio::piped());
+                    for name in &remove {
+                        command.env_remove(name);
+                    }
+                    let mut child = command
+                        .spawn()
+                        .expect("the compiled cflx binary must be runnable");
+                    {
+                        let mut stdin = child.stdin.take().expect("a piped stdin");
+                        for frame in frames {
+                            writeln!(stdin, "{frame}").expect("the MCP child reads its stdin");
+                        }
+                    }
+                    // stdin is closed here; the session ends at EOF and the
+                    // child is waited for and reaped.
+                    child.wait_with_output().expect("the MCP child exits")
+                }
+            });
+            let output = tokio::time::timeout(Duration::from_secs(60), child)
+                .await
+                .expect("the MCP child must finish within its bound")
+                .expect("the MCP invocation must not panic");
+            let _ = stop_tx.send(());
+            tokio::time::timeout(Duration::from_secs(5), peer)
+                .await
+                .expect("the scripted peer must stop within its bound")
+                .expect("the scripted peer task joins cleanly");
+            drop(cwd);
+            let root_path = root.path().to_path_buf();
+            drop(root);
+            assert!(!root_path.exists(), "the socket root must be removed");
+            let captured = captured.lock().unwrap().clone();
+            (output, captured)
+        }
+
+        /// `METHOD path` for every captured request.
+        pub(super) fn trace(captured: &[Seen]) -> Vec<String> {
+            captured
+                .iter()
+                .map(|request| format!("{} {}", request.method, request.path))
+                .collect()
+        }
+    }
+
+    const OBSERVE_TRACE: [&str; 5] = [
+        "GET /api/v2/capabilities",
+        "GET /api/v2/instance",
+        "GET /api/v2/execution-contract",
+        "GET /api/v2/execution-status",
+        "GET /api/v2/state",
+    ];
+
+    /// Q5: `client start`; the POST is read completely, then the socket is
+    /// closed without an answer (case e).
+    #[tokio::test]
+    #[cfg_attr(not(feature = "heavy-tests"), ignore)]
+    async fn client_submit_cli_q5_lifecycle_post_lost() {
+        use scripted_submit_peer::*;
+        let steps = script(
+            state(Vec::new()),
+            vec![("POST", "/api/v2/commands".to_string(), Answer::Drop)],
+        );
+        let (output, captured) = run(steps, &["start", "--json"]).await;
+        assert_eq!(output.status.code(), Some(21), "Q5: measured exit");
+        assert_eq!(
+            stdout_of(&output),
+            "{\"schema_version\":1,\"ok\":false,\"operation\":\"control_start\",\"outcome\":\"transport_error\",\"instance_id\":\"i-test\",\"message\":\"the owner's response was not usable: the owner closed the connection without answering\",\"detail\":{\"action\":\"start\",\"commands_submitted\":[]}}\n",
+            "Q5: stdout"
+        );
+        assert_eq!(
+            stderr_of(&output),
+            "cflx client: transport_error: the owner's response was not usable: the owner closed the connection without answering\n",
+            "Q5: stderr"
+        );
+        let mut expected: Vec<String> = OBSERVE_TRACE.iter().map(|s| s.to_string()).collect();
+        expected.push("POST /api/v2/commands".to_string());
+        assert_eq!(trace(&captured), expected, "Q5: requests");
+        let body: serde_json::Value = serde_json::from_str(&captured[5].body).unwrap();
+        assert_eq!(body["type"], "start", "Q5: the shared start intent");
+    }
+
+    /// Q6: `client mark alpha`; POST Running, the one readback answers 404
+    /// (case b).
+    #[tokio::test]
+    #[cfg_attr(not(feature = "heavy-tests"), ignore)]
+    async fn client_submit_cli_q6_marks_readback_404() {
+        use scripted_submit_peer::*;
+        let steps = script(
+            state(vec![change("alpha", "select", "not queued")]),
+            vec![
+                (
+                    "POST",
+                    "/api/v2/commands".to_string(),
+                    Answer::Respond(202, record("set_execution_mark", "running")),
+                ),
+                (
+                    "GET",
+                    format!("/api/v2/commands/{A}"),
+                    Answer::Respond(
+                        404,
+                        r#"{"error_code":"not_found","message":"no such command","correlation_id":"corr-scripted"}"#.to_string(),
+                    ),
+                ),
+            ],
+        );
+        let (output, captured) = run(steps, &["mark", "alpha", "--json"]).await;
+        assert_eq!(output.status.code(), Some(14), "Q6: measured exit");
+        let stdout = stdout_of(&output);
+        let parsed: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+        assert_eq!(parsed["outcome"], "command_failed", "Q6: {stdout}");
+        assert_eq!(
+            parsed["detail"]["commands_submitted"],
+            serde_json::json!([{"change_id": "alpha", "command": "set_execution_mark", "command_id": A}]),
+            "Q6: audit 1"
+        );
+        assert_eq!(stdout, format!("{}\n", Q6_STDOUT), "Q6: stdout");
+        assert_eq!(
+            stderr_of(&output),
+            format!(
+                "cflx client: command_failed: {}\n",
+                parsed["message"].as_str().unwrap()
+            ),
+            "Q6: stderr"
+        );
+        let mut expected: Vec<String> = OBSERVE_TRACE.iter().map(|s| s.to_string()).collect();
+        expected.push("POST /api/v2/commands".to_string());
+        expected.push(format!("GET /api/v2/commands/{A}"));
+        assert_eq!(trace(&captured), expected, "Q6: exactly one command GET");
+        let body: serde_json::Value = serde_json::from_str(&captured[5].body).unwrap();
+        assert_eq!(body["type"], "set_execution_mark", "Q6: one mark POST");
+        assert_eq!(body["change_id"], "alpha");
+    }
+
+    // ========================================================================
+    // client_submit_evidence_cli: real-CLI evidence rows PC1–PC10
+    // (acceptance-matrix section 12.1; gate PC)
+    // ========================================================================
+
+    /// The off stdout and the on stdout minus its last key are identical.
+    fn assert_off_on(row: &str, off: &Output, on: &Output) -> serde_json::Value {
+        let off_stdout = stdout_of(off);
+        let on_stdout = stdout_of(on);
+        assert!(
+            !off_stdout.contains("command_evidence"),
+            "{row}: off has no evidence"
+        );
+        let marker = ",\"command_evidence\":";
+        let at = on_stdout
+            .rfind(marker)
+            .expect("the on stdout carries command_evidence");
+        let tail = on_stdout[at + marker.len()..]
+            .strip_suffix("}\n")
+            .expect("the object ends after the evidence");
+        let evidence: serde_json::Value =
+            serde_json::from_str(tail).expect("command_evidence is the last member, whole");
+        assert_eq!(
+            format!("{}}}\n", &on_stdout[..at]),
+            off_stdout,
+            "{row}: on minus the key equals off byte for byte"
+        );
+        assert_eq!(off.status.code(), on.status.code(), "{row}: same exit");
+        assert_eq!(stderr_of(off), stderr_of(on), "{row}: same stderr");
+        evidence
+    }
+
+    /// PC1: case e, off then on, against two fresh peers.
+    #[tokio::test]
+    #[cfg_attr(not(feature = "heavy-tests"), ignore)]
+    async fn client_submit_evidence_cli_pc1_post_lost() {
+        use scripted_submit_peer::*;
+        let script = || {
+            script(
+                state(Vec::new()),
+                vec![("POST", "/api/v2/commands".to_string(), Answer::Drop)],
+            )
+        };
+        let (off, off_seen) = run(script(), &["start", "--json"]).await;
+        let (on, on_seen) = run(script(), &["start", "--json", "--command-evidence"]).await;
+        assert_eq!(off.status.code(), Some(21), "PC1: exit");
+        let evidence = assert_off_on("PC1", &off, &on);
+        for seen in [&off_seen, &on_seen] {
+            assert_eq!(
+                seen.iter().filter(|r| r.method == "POST").count(),
+                1,
+                "PC1: one POST"
+            );
+            assert!(
+                seen.iter()
+                    .all(|r| !r.path.starts_with("/api/v2/commands/")),
+                "PC1: no command GET"
+            );
+        }
+        let attempts = evidence["attempts"].as_array().unwrap();
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0]["post"], "no_usable_answer");
+        assert_eq!(attempts[0]["certainty"], "unknown");
+        assert_eq!(attempts[0]["unknown_reason"], "post_no_usable_answer");
+        assert_eq!(attempts[0]["command_id"], serde_json::Value::Null);
+    }
+
+    /// PC2: case b for `mark alpha` with the flag.
+    #[tokio::test]
+    #[cfg_attr(not(feature = "heavy-tests"), ignore)]
+    async fn client_submit_evidence_cli_pc2_marks_readback_404() {
+        use scripted_submit_peer::*;
+        let script = || {
+            script(
+                state(vec![change("alpha", "select", "not queued")]),
+                vec![
+                    ("POST", "/api/v2/commands".to_string(), Answer::Respond(202, record("set_execution_mark", "running"))),
+                    ("GET", format!("/api/v2/commands/{A}"), Answer::Respond(404, r#"{"error_code":"not_found","message":"no such command","correlation_id":"corr-scripted"}"#.to_string())),
+                ],
+            )
+        };
+        let (off, _) = run(script(), &["mark", "alpha", "--json"]).await;
+        let (on, seen) = run(script(), &["mark", "alpha", "--json", "--command-evidence"]).await;
+        assert_eq!(on.status.code(), Some(14), "PC2: exit");
+        let evidence = assert_off_on("PC2", &off, &on);
+        assert_eq!(
+            stdout_of(&off),
+            format!("{Q6_STDOUT}\n"),
+            "PC2: off equals Q6"
+        );
+        let attempt = &evidence["attempts"][0];
+        assert_eq!(attempt["command_id"], A);
+        assert_eq!(attempt["unknown_reason"], "readback_status");
+        assert_eq!(attempt["readback_status"], 404);
+        assert_eq!(
+            evidence["targets"],
+            serde_json::json!([{"change_id": "alpha", "status": "unknown", "attempts": [0]}])
+        );
+        assert_eq!(
+            seen.iter()
+                .filter(|r| r.path.starts_with("/api/v2/commands/"))
+                .count(),
+            1,
+            "PC2: one command GET"
+        );
+    }
+
+    /// PC3: Q1's arrangement with the flag.
+    #[tokio::test]
+    #[cfg_attr(not(feature = "heavy-tests"), ignore)]
+    async fn client_submit_evidence_cli_pc3_lifecycle_pre_admission_stale_exhaustion() {
+        let spy = SpyExecutor::new();
+        let api = ApiSpy::new();
+        let owner = Owner::start_intercepted(Some(spy.clone()), None, api.clone()).await;
+        owner.publish(snapshot("select", Vec::new()));
+        let advance =
+            |projection: Arc<Projection>, unrelated: &'static str| -> Box<dyn Fn() + Send + Sync> {
+                Box::new(move || {
+                    projection.apply_state(
+                        "test_snapshot",
+                        None,
+                        serde_json::json!({}),
+                        snapshot("select", vec![change(unrelated, "select", "not queued")]),
+                    );
+                })
+            };
+        api.inject_before_commands(vec![
+            advance(owner.projection.clone(), "unrelated-1"),
+            advance(owner.projection.clone(), "unrelated-2"),
+            advance(owner.projection.clone(), "unrelated-3"),
+        ]);
+        let output = control(&owner, &["start", "--command-evidence"]).await;
+        let parsed = envelope(&output);
+        assert_eq!(output.status.code(), Some(12), "PC3: exit");
+        assert_eq!(parsed["outcome"], "revision_conflict");
+        assert_eq!(parsed["detail"], serde_json::json!({}));
+        let attempts = parsed["command_evidence"]["attempts"].as_array().unwrap();
+        assert_eq!(attempts.len(), 3, "PC3: three attempts");
+        for attempt in attempts {
+            assert_eq!(attempt["certainty"], "refused_before_admission");
+            assert_eq!(attempt["code"], "stale_revision");
+            assert_eq!(attempt["command_id"], serde_json::Value::Null);
+        }
+        let exchanges = api.exchanges();
+        assert_eq!(exchanges.len(), 3);
+        assert_distinct_keys("PC3", &exchanges);
+        retire("PC3", owner).await;
+    }
+
+    /// PC4: Q3's arrangement with the flag.
+    #[tokio::test]
+    #[cfg_attr(not(feature = "heavy-tests"), ignore)]
+    async fn client_submit_evidence_cli_pc4_marks_partial_intent() {
+        let spy = SpyExecutor::new();
+        spy.script(vec![
+            Ok(ExecutionSummary::changed("marked alpha")),
+            Err(CommandFailure::new(
+                ErrorCode::TargetIneligible,
+                "beta cannot be marked right now",
+            )),
+        ]);
+        let api = ApiSpy::new();
+        let owner = Owner::start_intercepted(Some(spy.clone()), None, api.clone()).await;
+        owner.publish(snapshot(
+            "select",
+            vec![
+                change("alpha", "select", "not queued"),
+                change("beta", "select", "not queued"),
+                change("gamma", "select", "not queued"),
+            ],
+        ));
+        let output = control(
+            &owner,
+            &["mark", "alpha", "beta", "gamma", "--command-evidence"],
+        )
+        .await;
+        let parsed = envelope(&output);
+        assert_eq!(output.status.code(), Some(15), "PC4: exit");
+        assert_eq!(parsed["outcome"], "partial_intent");
+        let evidence = &parsed["command_evidence"];
+        let attempts = evidence["attempts"].as_array().unwrap();
+        assert_eq!(attempts.len(), 2, "PC4: two attempts");
+        let audit = parsed["detail"]["commands_submitted"].as_array().unwrap();
+        for (attempt, entry) in attempts.iter().zip(audit) {
+            assert_eq!(
+                attempt["command_id"], entry["command_id"],
+                "PC4: the owner-issued IDs"
+            );
+            assert_eq!(attempt["issued_by"], serde_json::json!(owner.instance_id()));
+        }
+        let statuses: Vec<&str> = evidence["targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["status"].as_str().unwrap())
+            .collect();
+        assert_eq!(statuses, ["settled", "not_settled", "not_attempted"]);
+        assert_eq!(api.exchanges().len(), 2, "PC4: no exchange for gamma");
+        retire("PC4", owner).await;
+    }
+
+    /// PC5: case l for `start` with the flag (scripted).
+    #[tokio::test]
+    #[cfg_attr(not(feature = "heavy-tests"), ignore)]
+    async fn client_submit_evidence_cli_pc5_admitted_stale_exhaustion() {
+        use scripted_submit_peer::*;
+        let ids = [
+            "c0ffee00000000000000000000000e11",
+            "c0ffee00000000000000000000000e12",
+            "c0ffee00000000000000000000000e13",
+        ];
+        let mut steps = Vec::new();
+        for id in ids {
+            steps.extend(observe("i-test", &state(Vec::new())));
+            steps.push((
+                "POST",
+                "/api/v2/commands".to_string(),
+                Answer::Respond(
+                    409,
+                    record_full(id, "i-test", "start", "failed", Some("stale_revision")),
+                ),
+            ));
+        }
+        let (output, seen) = run(steps, &["start", "--json", "--command-evidence"]).await;
+        let parsed: serde_json::Value = serde_json::from_str(stdout_of(&output).trim()).unwrap();
+        assert_eq!(output.status.code(), Some(12), "PC5: exit");
+        assert_eq!(parsed["detail"], serde_json::json!({}));
+        let listed: Vec<&str> = parsed["command_evidence"]["attempts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["command_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(listed, ids, "PC5: the three scripted IDs in order");
+        assert_eq!(seen.iter().filter(|r| r.method == "POST").count(), 3);
+    }
+
+    /// PC6: S-r1's script for `force-stop-change alpha` with the flag.
+    #[tokio::test]
+    #[cfg_attr(not(feature = "heavy-tests"), ignore)]
+    async fn client_submit_evidence_cli_pc6_restart_at_reobservation() {
+        use scripted_submit_peer::*;
+        let alpha = state(vec![killable("alpha", "running", "applying")]);
+        let mut steps = observe("i-test", &alpha);
+        steps.push((
+            "POST",
+            "/api/v2/commands".to_string(),
+            Answer::Respond(
+                409,
+                record_full(
+                    A,
+                    "i-test",
+                    "force_stop_change",
+                    "failed",
+                    Some("stale_revision"),
+                ),
+            ),
+        ));
+        steps.extend(observe("i-replacement", &alpha));
+        let (output, seen) = run(
+            steps,
+            &["force-stop-change", "alpha", "--json", "--command-evidence"],
+        )
+        .await;
+        let parsed: serde_json::Value = serde_json::from_str(stdout_of(&output).trim()).unwrap();
+        assert_eq!(output.status.code(), Some(8), "PC6: exit");
+        assert_eq!(parsed["outcome"], "owner_restarted");
+        assert!(
+            parsed["detail"].get("commands_submitted").is_none(),
+            "PC6: no commands_submitted"
+        );
+        assert_eq!(
+            parsed["command_evidence"]["attempts"][0]["command_id"], A,
+            "PC6: the admitted ID"
+        );
+        assert_eq!(seen.len(), 11, "PC6: nothing after the second observation");
+    }
+
+    /// PC7: the flag's usage refusals contact nothing.
+    #[tokio::test]
+    #[cfg_attr(not(feature = "heavy-tests"), ignore)]
+    async fn client_submit_evidence_cli_pc7_usage_refusals_contact_nothing() {
+        use scripted_submit_peer::*;
+        let invocations: Vec<Vec<String>> = [
+            vec!["start", "--command-evidence"],
+            vec![
+                "refresh-proposal",
+                "alpha",
+                "--source-ref",
+                "X",
+                "--dry-run",
+                "--json",
+                "--command-evidence",
+            ],
+            vec!["status", "--json", "--command-evidence"],
+            vec!["wait", "alpha", "--json", "--command-evidence"],
+            vec![
+                "subscribe",
+                "get",
+                "alpha",
+                "--instance-id",
+                "I",
+                "--json",
+                "--command-evidence",
+            ],
+            vec![
+                "subscribe",
+                "clear",
+                "alpha",
+                "--instance-id",
+                "I",
+                "--json",
+                "--command-evidence",
+            ],
+        ]
+        .into_iter()
+        .map(|tail| tail.into_iter().map(str::to_string).collect())
+        .collect();
+        let (outputs, seen) = run_many(Vec::new(), invocations, &[]).await;
+        for (index, output) in outputs.iter().enumerate() {
+            assert_eq!(
+                output.status.code(),
+                Some(2),
+                "PC7[{index}]: the usage status"
+            );
+            if index > 0 {
+                let parsed: serde_json::Value =
+                    serde_json::from_str(stdout_of(output).trim()).unwrap();
+                assert_eq!(parsed["outcome"], "usage_error", "PC7[{index}]");
+                assert!(
+                    parsed.get("command_evidence").is_none(),
+                    "PC7[{index}]: no evidence"
+                );
+            }
+        }
+        assert!(seen.is_empty(), "PC7: zero requests");
+    }
+
+    /// PC9: L-d1's script, off then on.
+    #[tokio::test]
+    #[cfg_attr(not(feature = "heavy-tests"), ignore)]
+    async fn client_submit_evidence_cli_pc9_foreign_id_readback() {
+        use scripted_submit_peer::*;
+        const A1: &str = "c0ffee00000000000000000000000a01";
+        const B1: &str = "badd0000000000000000000000000b01";
+        const GUARDED: &str = r#"{"schema_version":1,"ok":false,"operation":"control_start","outcome":"command_failed","instance_id":"i-test","message":"command 'c0ffee00000000000000000000000a01' readback named a different command; its effect is unknown and no second command was submitted","detail":{"action":"start","commands_submitted":[{"command":"start","command_id":"c0ffee00000000000000000000000a01"}]}}"#;
+        const WITHDRAWN: &str = r#"{"schema_version":1,"ok":true,"operation":"control_start","outcome":"accepted","instance_id":"i-test","message":"the owner accepted the shared 'start' intent","detail":{"action":"start","command_state":"succeeded","commands_submitted":[{"command":"start","command_id":"c0ffee00000000000000000000000a01"}],"detail":null,"result_revision":2}}"#;
+        assert_ne!((GUARDED, 14), (WITHDRAWN, 0), "PC9: columns differ");
+        let (literal, exit) = if FOREIGN_ID_GUARD_INSTALLED {
+            (GUARDED, 14)
+        } else {
+            (WITHDRAWN, 0)
+        };
+        let script = || {
+            script(
+                state(Vec::new()),
+                vec![
+                    (
+                        "POST",
+                        "/api/v2/commands".to_string(),
+                        Answer::Respond(202, record_full(A1, "i-test", "start", "running", None)),
+                    ),
+                    (
+                        "GET",
+                        format!("/api/v2/commands/{A1}"),
+                        Answer::Respond(200, record_full(B1, "i-test", "start", "succeeded", None)),
+                    ),
+                ],
+            )
+        };
+        let (off, off_seen) = run(script(), &["start", "--json"]).await;
+        let (on, on_seen) = run(script(), &["start", "--json", "--command-evidence"]).await;
+        assert_eq!(off.status.code(), Some(exit), "PC9: exit");
+        assert_eq!(stdout_of(&off), format!("{literal}\n"), "PC9: off stdout");
+        let evidence = assert_off_on("PC9", &off, &on);
+        for seen in [&off_seen, &on_seen] {
+            let gets: Vec<&str> = seen
+                .iter()
+                .filter(|r| r.path.starts_with("/api/v2/commands/"))
+                .map(|r| r.path.as_str())
+                .collect();
+            assert_eq!(
+                gets,
+                [format!("/api/v2/commands/{A1}").as_str()],
+                "PC9: one GET for A"
+            );
+        }
+        assert_eq!(
+            evidence["attempts"][0]["unknown_reason"],
+            "readback_identity_mismatch"
+        );
+        assert_eq!(evidence["attempts"][0]["command_id"], A1);
+        assert!(
+            !stdout_of(&off).contains(B1) && !stdout_of(&on).contains(B1),
+            "PC9: B absent"
+        );
+    }
+
+    /// PC10: an absent configured token is the base refusal, without evidence.
+    #[tokio::test]
+    #[cfg_attr(not(feature = "heavy-tests"), ignore)]
+    async fn client_submit_evidence_cli_pc10_connection_refusal_has_no_evidence() {
+        use scripted_submit_peer::*;
+        const VAR: &str = "CFLX_PC10_ABSENT_TOKEN";
+        let invocations: Vec<Vec<String>> = [
+            vec!["--auth-token-env", VAR, "start", "--json"],
+            vec![
+                "--auth-token-env",
+                VAR,
+                "start",
+                "--json",
+                "--command-evidence",
+            ],
+        ]
+        .into_iter()
+        .map(|tail| tail.into_iter().map(str::to_string).collect())
+        .collect();
+        let (outputs, seen) = run_many(Vec::new(), invocations, &[VAR]).await;
+        assert_eq!(
+            outputs[0].status.code(),
+            Some(5),
+            "PC10: authentication_failed"
+        );
+        assert_eq!(
+            stdout_of(&outputs[0]),
+            stdout_of(&outputs[1]),
+            "PC10: identical output"
+        );
+        assert_eq!(
+            stderr_of(&outputs[0]),
+            stderr_of(&outputs[1]),
+            "PC10: identical stderr"
+        );
+        assert_eq!(outputs[0].status.code(), outputs[1].status.code());
+        assert!(
+            !stdout_of(&outputs[1]).contains("command_evidence"),
+            "PC10: no synthetic report"
+        );
+        assert!(seen.is_empty(), "PC10: zero requests");
+    }
+
+    // ========================================================================
+    // client_guardcfg_cli: guard-configuration real-CLI rows WC1, WC2
+    // (acceptance-matrix section 13.3; gate WC)
+    // ========================================================================
+
+    const FG16_BEFORE: &str = r#"{"schema_version":1,"ok":true,"operation":"control_mark","outcome":"marked","instance_id":"i-test","message":"3 of 3 named proposals changed; the owner's own settlement may later admit stable marked work, and nothing here waited for it","detail":{"action":"mark","commands_submitted":[{"change_id":"alpha","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000a11"},{"change_id":"beta","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000a12"},{"change_id":"gamma","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000a13"}],"targets":[{"change_id":"alpha","changed":true,"reason":"the execution mark was updated"},{"change_id":"beta","changed":true,"reason":"the execution mark was updated"},{"change_id":"gamma","changed":true,"reason":"the execution mark was updated"}]}}"#;
+    const FG16_AFTER: &str = r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"partial_intent","instance_id":"i-test","message":"1 of the named proposals settled before the request stopped: command 'c0ffee00000000000000000000000a12' readback named a different command; its effect is unknown and no second command was submitted. Nothing was rolled back and the settled marks stand","detail":{"commands_submitted":[{"change_id":"alpha","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000a11"},{"change_id":"beta","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000a12"}],"rolled_back":false,"targets":[{"change_id":"alpha","changed":true,"reason":"the execution mark was updated"}]}}"#;
+    const FG13_BEFORE: &str = r#"{"schema_version":1,"ok":true,"operation":"control_start","outcome":"accepted","instance_id":"i-test","message":"the owner accepted the shared 'start' intent","detail":{"action":"start","command_state":"succeeded","commands_submitted":[{"command":"start","command_id":"c0ffee00000000000000000000000a02"}],"detail":null,"result_revision":2}}"#;
+    const FG13_AFTER: &str = r#"{"schema_version":1,"ok":false,"operation":"control_start","outcome":"command_failed","instance_id":"i-test","message":"command 'c0ffee00000000000000000000000a01' readback named a different command; its effect is unknown and no second command was submitted","detail":{"action":"start","commands_submitted":[{"command":"start","command_id":"c0ffee00000000000000000000000a01"}]}}"#;
+
+    /// FG16's exchange: alpha succeeds, beta's GET answers a foreign success,
+    /// gamma would succeed if it were ever submitted.
+    fn fg16_steps() -> Vec<(&'static str, String, scripted_submit_peer::Answer)> {
+        use scripted_submit_peer::*;
+        let mut steps = observe(
+            "i-test",
+            &state(vec![
+                change("alpha", "select", "not queued"),
+                change("beta", "select", "not queued"),
+                change("gamma", "select", "not queued"),
+            ]),
+        );
+        steps.push((
+            "POST",
+            "/api/v2/commands".to_string(),
+            Answer::Respond(
+                200,
+                record_full(
+                    "c0ffee00000000000000000000000a11",
+                    "i-test",
+                    "set_execution_mark",
+                    "succeeded",
+                    None,
+                ),
+            ),
+        ));
+        steps.push((
+            "POST",
+            "/api/v2/commands".to_string(),
+            Answer::Respond(
+                202,
+                record_full(
+                    "c0ffee00000000000000000000000a12",
+                    "i-test",
+                    "set_execution_mark",
+                    "running",
+                    None,
+                ),
+            ),
+        ));
+        steps.push((
+            "GET",
+            "/api/v2/commands/c0ffee00000000000000000000000a12".to_string(),
+            Answer::Respond(
+                200,
+                record_full(
+                    "badd0000000000000000000000000b01",
+                    "i-test",
+                    "set_execution_mark",
+                    "succeeded",
+                    None,
+                ),
+            ),
+        ));
+        steps.push((
+            "POST",
+            "/api/v2/commands".to_string(),
+            Answer::Respond(
+                200,
+                record_full(
+                    "c0ffee00000000000000000000000a13",
+                    "i-test",
+                    "set_execution_mark",
+                    "succeeded",
+                    None,
+                ),
+            ),
+        ));
+        steps
+    }
+
+    /// FG13's exchange: a foreign stale readback, then (if continued) a
+    /// second observation and a successful second POST.
+    fn fg13_steps() -> Vec<(&'static str, String, scripted_submit_peer::Answer)> {
+        use scripted_submit_peer::*;
+        let mut steps = observe("i-test", &state(Vec::new()));
+        steps.push((
+            "POST",
+            "/api/v2/commands".to_string(),
+            Answer::Respond(
+                202,
+                record_full(
+                    "c0ffee00000000000000000000000a01",
+                    "i-test",
+                    "start",
+                    "running",
+                    None,
+                ),
+            ),
+        ));
+        steps.push((
+            "GET",
+            "/api/v2/commands/c0ffee00000000000000000000000a01".to_string(),
+            Answer::Respond(
+                200,
+                record_full(
+                    "badd0000000000000000000000000b01",
+                    "i-test",
+                    "start",
+                    "failed",
+                    Some("stale_revision"),
+                ),
+            ),
+        ));
+        steps.extend(observe("i-test", &state(Vec::new())));
+        steps.push((
+            "POST",
+            "/api/v2/commands".to_string(),
+            Answer::Respond(
+                200,
+                record_full(
+                    "c0ffee00000000000000000000000a02",
+                    "i-test",
+                    "start",
+                    "succeeded",
+                    None,
+                ),
+            ),
+        ));
+        steps
+    }
+
+    #[tokio::test]
+    #[cfg_attr(not(feature = "heavy-tests"), ignore)]
+    async fn client_guardcfg_cli_wc1_marks_foreign_success() {
+        use scripted_submit_peer::*;
+        let (off, off_seen) =
+            run(fg16_steps(), &["mark", "alpha", "beta", "gamma", "--json"]).await;
+        let (on, on_seen) = run(
+            fg16_steps(),
+            &[
+                "mark",
+                "alpha",
+                "beta",
+                "gamma",
+                "--json",
+                "--command-evidence",
+            ],
+        )
+        .await;
+        let (literal, exit, posts, statuses): (&str, i32, usize, [&str; 3]) =
+            if FOREIGN_ID_GUARD_INSTALLED {
+                (FG16_AFTER, 15, 2, ["settled", "unknown", "not_attempted"])
+            } else {
+                (FG16_BEFORE, 0, 3, ["settled", "unknown", "settled"])
+            };
+        assert_ne!(FG16_AFTER, FG16_BEFORE, "WC1: columns differ");
+        assert_eq!(off.status.code(), Some(exit), "WC1: exit");
+        assert_eq!(
+            stdout_of(&off),
+            format!("{literal}\n"),
+            "WC1: default output"
+        );
+        let evidence = assert_off_on("WC1", &off, &on);
+        for seen in [&off_seen, &on_seen] {
+            assert_eq!(
+                seen.iter().filter(|r| r.method == "POST").count(),
+                posts,
+                "WC1: POSTs"
+            );
+        }
+        assert_eq!(trace(&off_seen), trace(&on_seen), "WC1: same requests");
+        let got: Vec<&str> = evidence["targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["status"].as_str().unwrap())
+            .collect();
+        assert_eq!(got, statuses, "WC1: target statuses");
+    }
+
+    #[tokio::test]
+    #[cfg_attr(not(feature = "heavy-tests"), ignore)]
+    async fn client_guardcfg_cli_wc2_lifecycle_foreign_stale() {
+        use scripted_submit_peer::*;
+        let (off, off_seen) = run(fg13_steps(), &["start", "--json"]).await;
+        let (on, on_seen) = run(fg13_steps(), &["start", "--json", "--command-evidence"]).await;
+        let (literal, exit, posts, attempts): (&str, i32, usize, usize) =
+            if FOREIGN_ID_GUARD_INSTALLED {
+                (FG13_AFTER, 14, 1, 1)
+            } else {
+                (FG13_BEFORE, 0, 2, 2)
+            };
+        assert_ne!(FG13_AFTER, FG13_BEFORE, "WC2: columns differ");
+        assert_eq!(off.status.code(), Some(exit), "WC2: exit");
+        assert_eq!(
+            stdout_of(&off),
+            format!("{literal}\n"),
+            "WC2: default output"
+        );
+        let evidence = assert_off_on("WC2", &off, &on);
+        for seen in [&off_seen, &on_seen] {
+            assert_eq!(
+                seen.iter().filter(|r| r.method == "POST").count(),
+                posts,
+                "WC2: POSTs"
+            );
+        }
+        let listed = evidence["attempts"].as_array().unwrap();
+        assert_eq!(listed.len(), attempts, "WC2: attempts");
+        assert_eq!(listed[0]["unknown_reason"], "readback_identity_mismatch");
+        assert_eq!(listed[0]["command_id"], "c0ffee00000000000000000000000a01");
+        if !FOREIGN_ID_GUARD_INSTALLED {
+            assert_eq!(listed[1]["certainty"], "settled_success");
+        }
+    }
+
+    // ========================================================================
+    // client_submit_evidence_mcp_process (PM1–PM5) and client_guardcfg_mcp
+    // (WM1, WM2): real `cflx client mcp` processes over stdio
+    // (acceptance-matrix sections 12.2 and 13.3; gates PM and WM)
+    // ========================================================================
+
+    /// The D-m1 `initialize` result; `{VERSION}` is the crate version.
+    const DM1_INITIALIZE: &str = r#"{"capabilities":{"tools":{"listChanged":false}},"instructions":"Control client of the Conflux process that already owns this repository, with the operator's own verbs. cflx_control mark selects proposals — it preserves unrelated marks and claims no admission — and cflx_control start is the F5 equivalent that consumes the owner's authoritative mark set. Neither is completion. For asynchronous completion, register a callback explicitly with cflx_subscribe set; nothing is registered for you, and delivery notifies rather than resumes. There is no wait tool: use `cflx client wait` when a bounded synchronous observation is what you need. Branch on the envelope's `outcome` field, never on prose.","protocolVersion":"2025-06-18","serverInfo":{"name":"cflx-client","version":"{VERSION}"}}"#;
+    /// The D-m1 `tools/list` result.
+    const DM1_TOOLS_LIST: &str = r#"{"tools":[{"description":"Read one coherent snapshot of the Conflux process that owns this repository: owner incarnation, application mode, scheduler and activity state, per-proposal status, execution marks, queue intent, and execution episodes. Mutates nothing and submits no command.","inputSchema":{"additionalProperties":false,"properties":{"auth_token_env":{"description":"Name of an environment variable holding the bearer token. A token value is never accepted.","type":"string"},"project_dir":{"description":"Absolute directory inside the project whose owner to talk to. The normal selector: it names the project rather than one owner incarnation's transport, so a single server process can serve several projects by passing a different directory per call. A linked worktree, a submodule, or any directory below the working-tree root resolves. The owner socket and the repository that certifies completion both come from this project. Mutually exclusive with unix_socket in one call.","type":"string"},"unix_socket":{"description":"Low-level override: path to the owner's /api/v2 Unix socket, for diagnostics, tests, and non-repository transports. Prefer project_dir. Defaults to ${GIT_COMMON_DIR}/cflx-api.sock. Mutually exclusive with project_dir in one call.","type":"string"}},"type":"object"},"name":"cflx_status","title":"Read the existing Conflux owner"},{"description":"Do one of the six things a Conflux operator does at the TUI. 'mark' and 'unmark' set or clear the named proposals' execution marks: target-scoped desired-state writes that preserve every unrelated mark, submit no queue intent, start nothing, and return without waiting for admission — the owner's own settlement decides whether stable marked work later runs. 'start', 'stop', and 'force_stop' submit the shared lifecycle intents F5/'!' and the stop controls submit; 'start' consumes the marks the owner already holds and takes no target list. 'force_stop_change' names exactly one proposal in change_ids and kills that one: the owner SIGKILLs the managed process group it owns without the graceful SIGTERM window 'stop' gives it, waits for confirmed reaping, then dequeues it and clears its execution mark, leaving every unrelated change and the process-wide run mode untouched. It is never a way to stop everything — that is 'force_stop'. Branch on the envelope's `outcome`: marked, unmarked, unchanged, stopped, and accepted are the successes.","inputSchema":{"additionalProperties":false,"properties":{"action":{"description":"Which operator control to use.","enum":["mark","unmark","start","stop","force_stop","force_stop_change"],"type":"string"},"auth_token_env":{"description":"Name of an environment variable holding the bearer token. A token value is never accepted.","type":"string"},"change_ids":{"description":"Proposals this call addresses. mark and unmark take 1 through 64 distinct proposals. force_stop_change takes exactly one — zero, several, duplicate, or blank targets are refused before anything is contacted. start, stop, and force_stop take none: they consume the owner's authoritative mark set.","items":{"type":"string"},"maxItems":64,"minItems":1,"type":"array"},"project_dir":{"description":"Absolute directory inside the project whose owner to talk to. The normal selector: it names the project rather than one owner incarnation's transport, so a single server process can serve several projects by passing a different directory per call. A linked worktree, a submodule, or any directory below the working-tree root resolves. The owner socket and the repository that certifies completion both come from this project. Mutually exclusive with unix_socket in one call.","type":"string"},"unix_socket":{"description":"Low-level override: path to the owner's /api/v2 Unix socket, for diagnostics, tests, and non-repository transports. Prefer project_dir. Defaults to ${GIT_COMMON_DIR}/cflx-api.sock. Mutually exclusive with project_dir in one call.","type":"string"}},"required":["action"],"type":"object"},"name":"cflx_control","title":"Control the owner exactly as an operator does"},{"description":"Register, read, or remove completion callbacks for named proposals. A subscription is keyed by the proposal, so it can be registered before the owner admits anything; whenever a subscribed proposal enters a new execution episode the owner binds it and delivers that episode's first terminal classification — completed, failed, or stopped — once. Re-admission after a retry is a distinct episode and a distinct notification. Registering after the latest episode already settled delivers that event immediately, and never again. Delivery is notification only: Conflux runs the registered argv and does not start, resume, or message an agent, and the callback's exit status changes no workflow outcome. Registering mutates no workflow state, creates no command record, and advances no revision. Subscriptions are process-local: an owner restart invalidates all of them.","inputSchema":{"additionalProperties":false,"properties":{"action":{"description":"Register or replace, inspect, or remove.","enum":["set","get","clear"],"type":"string"},"auth_token_env":{"description":"Name of an environment variable holding the bearer token. A token value is never accepted.","type":"string"},"change_ids":{"description":"Proposals to address: 1 through 64, all distinct. There is no list-all.","items":{"type":"string"},"maxItems":64,"minItems":1,"type":"array"},"command":{"description":"Callback argv, required by 'set' and refused by 'get' and 'clear'. Element 0 is the program; no shell interpretation is applied. Accepted only over the owner's Unix socket.","items":{"type":"string"},"type":"array"},"instance_id":{"description":"Owner incarnation cflx_status reported. Supplying it turns an owner restart into a typed owner_restarted refusal instead of a silent registration against a process that never saw your work.","type":"string"},"notify_blocked":{"description":"Also deliver the non-terminal blocked attention edge. Terminal events are always delivered and cannot be disabled.","type":"boolean"},"project_dir":{"description":"Absolute directory inside the project whose owner to talk to. The normal selector: it names the project rather than one owner incarnation's transport, so a single server process can serve several projects by passing a different directory per call. A linked worktree, a submodule, or any directory below the working-tree root resolves. The owner socket and the repository that certifies completion both come from this project. Mutually exclusive with unix_socket in one call.","type":"string"},"unix_socket":{"description":"Low-level override: path to the owner's /api/v2 Unix socket, for diagnostics, tests, and non-repository transports. Prefer project_dir. Defaults to ${GIT_COMMON_DIR}/cflx-api.sock. Mutually exclusive with project_dir in one call.","type":"string"}},"required":["action","change_ids"],"type":"object"},"name":"cflx_subscribe","title":"Ask to be told when named proposals finish"}]}"#;
+    /// The fixed advertisement sentence.
+    const ADVERTISEMENT: &str = " Command evidence version 1 is enabled in \
+                                          command_evidence; unknown effects do not authorize \
+                                          resubmission.";
+
+    fn initialize_frame() -> serde_json::Value {
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18", "capabilities": {}}})
+    }
+
+    fn control_frame(id: u64, arguments: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": "cflx_control", "arguments": arguments}})
+    }
+
+    /// The response frames, one JSON object per stdout line, by `id`.
+    fn responses(output: &Output) -> Vec<serde_json::Value> {
+        stdout_of(output)
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("stdout carries JSON-RPC frames only"))
+            .collect()
+    }
+
+    fn tool_result(frames: &[serde_json::Value], id: u64) -> serde_json::Value {
+        frames
+            .iter()
+            .find(|frame| frame["id"] == id)
+            .unwrap_or_else(|| panic!("a response for {id}: {frames:#?}"))["result"]
+            .clone()
+    }
+
+    /// Both copies of a tool result are identical; returns `structuredContent`.
+    fn both_copies(result: &serde_json::Value) -> serde_json::Value {
+        let text: serde_json::Value =
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            text, result["structuredContent"],
+            "the text copy reparses equal"
+        );
+        result["structuredContent"].clone()
+    }
+
+    /// The crate version the binary was built with.
+    fn version() -> String {
+        env!("CARGO_PKG_VERSION").to_string()
+    }
+
+    fn post_lost_steps() -> Vec<(&'static str, String, scripted_submit_peer::Answer)> {
+        use scripted_submit_peer::*;
+        script(
+            state(Vec::new()),
+            vec![("POST", "/api/v2/commands".to_string(), Answer::Drop)],
+        )
+    }
+
+    #[tokio::test]
+    #[cfg_attr(not(feature = "heavy-tests"), ignore)]
+    async fn client_submit_evidence_mcp_process_pm1_default_surface() {
+        use scripted_submit_peer::*;
+        let frames = vec![
+            initialize_frame(),
+            serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+            control_frame(3, serde_json::json!({"action": "start"})),
+        ];
+        let (output, seen) = run_mcp(post_lost_steps(), Vec::new(), &[], frames, &[]).await;
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "PM1: the session ends cleanly"
+        );
+        let frames = responses(&output);
+        assert_eq!(
+            serde_json::to_string(&frames[0]["result"]).unwrap(),
+            DM1_INITIALIZE.replace("{VERSION}", &version()),
+            "PM1: initialize"
+        );
+        assert_eq!(
+            serde_json::to_string(&frames[1]["result"]).unwrap(),
+            DM1_TOOLS_LIST,
+            "PM1: tools/list"
+        );
+        let result = tool_result(&frames, 3);
+        let content = both_copies(&result);
+        assert!(
+            content.get("command_evidence").is_none(),
+            "PM1: no evidence"
+        );
+        assert_eq!(result["isError"], true);
+        assert_eq!(content["outcome"], "transport_error");
+        assert_eq!(
+            seen.iter().filter(|r| r.method == "POST").count(),
+            1,
+            "PM1: one POST"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg_attr(not(feature = "heavy-tests"), ignore)]
+    async fn client_submit_evidence_mcp_process_pm2_startup_opt_in() {
+        use scripted_submit_peer::*;
+        let frames = vec![
+            initialize_frame(),
+            serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+            control_frame(3, serde_json::json!({"action": "start"})),
+        ];
+        let (output, seen) = run_mcp(
+            post_lost_steps(),
+            Vec::new(),
+            &["--command-evidence"],
+            frames,
+            &[],
+        )
+        .await;
+        let frames = responses(&output);
+        let base_init: serde_json::Value =
+            serde_json::from_str(&DM1_INITIALIZE.replace("{VERSION}", &version())).unwrap();
+        assert_eq!(
+            frames[0]["result"]["instructions"].as_str().unwrap(),
+            format!(
+                "{}{ADVERTISEMENT}",
+                base_init["instructions"].as_str().unwrap()
+            ),
+            "PM2: instructions"
+        );
+        let base_list: serde_json::Value = serde_json::from_str(DM1_TOOLS_LIST).unwrap();
+        for (tool, base) in frames[1]["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(base_list["tools"].as_array().unwrap())
+        {
+            assert_eq!(
+                tool["inputSchema"], base["inputSchema"],
+                "PM2: input schemas"
+            );
+            if tool["name"] == "cflx_control" {
+                assert!(
+                    tool["description"]
+                        .as_str()
+                        .unwrap()
+                        .ends_with(ADVERTISEMENT),
+                    "PM2: description"
+                );
+            }
+        }
+        let result = tool_result(&frames, 3);
+        let content = both_copies(&result);
+        assert_eq!(result["isError"], true);
+        let attempts = content["command_evidence"]["attempts"].as_array().unwrap();
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0]["unknown_reason"], "post_no_usable_answer");
+        assert_eq!(
+            seen.iter().filter(|r| r.method == "POST").count(),
+            1,
+            "PM2: no replay"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg_attr(not(feature = "heavy-tests"), ignore)]
+    async fn client_submit_evidence_mcp_process_pm3_evidence_is_per_call() {
+        use scripted_submit_peer::*;
+        let mut steps = observe("i-test", &state(Vec::new()));
+        steps.push((
+            "POST",
+            "/api/v2/commands".to_string(),
+            Answer::Respond(
+                409,
+                record_full(A, "i-test", "start", "failed", Some("stale_revision")),
+            ),
+        ));
+        steps.extend(observe("i-replacement", &state(Vec::new())));
+        steps.extend(observe(
+            "i-test",
+            &state(vec![change("alpha", "select", "not queued")]),
+        ));
+        steps.push((
+            "POST",
+            "/api/v2/commands".to_string(),
+            Answer::Respond(
+                200,
+                record_full(
+                    "c0ffee00000000000000000000000e0c",
+                    "i-test",
+                    "set_execution_mark",
+                    "succeeded",
+                    None,
+                ),
+            ),
+        ));
+        let frames = vec![
+            initialize_frame(),
+            control_frame(2, serde_json::json!({"action": "start"})),
+            control_frame(
+                3,
+                serde_json::json!({"action": "mark", "change_ids": ["alpha"]}),
+            ),
+        ];
+        let (output, _) = run_mcp(steps, Vec::new(), &["--command-evidence"], frames, &[]).await;
+        let frames = responses(&output);
+        let first = both_copies(&tool_result(&frames, 2));
+        assert_eq!(first["outcome"], "owner_restarted");
+        assert_eq!(
+            first["command_evidence"]["attempts"][0]["command_id"], A,
+            "PM3: the admitted ID"
+        );
+        let second = both_copies(&tool_result(&frames, 3));
+        let attempts = second["command_evidence"]["attempts"].as_array().unwrap();
+        assert_eq!(attempts.len(), 1, "PM3: one attempt");
+        assert_eq!(attempts[0]["seq"], 0);
+        assert_eq!(
+            attempts[0]["command_id"],
+            "c0ffee00000000000000000000000e0c"
+        );
+        assert!(
+            !second.to_string().contains(A),
+            "PM3: not the previous call's ID"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg_attr(not(feature = "heavy-tests"), ignore)]
+    async fn client_submit_evidence_mcp_process_pm4_owner_partial_intent() {
+        use scripted_submit_peer::*;
+        let spy = SpyExecutor::new();
+        spy.script(vec![
+            Ok(ExecutionSummary::changed("marked alpha")),
+            Err(CommandFailure::new(
+                ErrorCode::TargetIneligible,
+                "beta cannot be marked right now",
+            )),
+        ]);
+        let api = ApiSpy::new();
+        let owner = Owner::start_intercepted(Some(spy.clone()), None, api.clone()).await;
+        owner.publish(snapshot(
+            "select",
+            vec![
+                change("alpha", "select", "not queued"),
+                change("beta", "select", "not queued"),
+                change("gamma", "select", "not queued"),
+            ],
+        ));
+        let frames = vec![
+            initialize_frame(),
+            control_frame(
+                2,
+                serde_json::json!({"action": "mark", "change_ids": ["alpha", "beta", "gamma"]}),
+            ),
+        ];
+        let route = vec!["--unix-socket".to_string(), owner.socket()];
+        let (output, _) = run_mcp(Vec::new(), route, &["--command-evidence"], frames, &[]).await;
+        let frames = responses(&output);
+        let result = tool_result(&frames, 2);
+        let content = both_copies(&result);
+        assert_eq!(content["outcome"], "partial_intent");
+        assert_eq!(result["isError"], true);
+        let evidence = &content["command_evidence"];
+        let audit = content["detail"]["commands_submitted"].as_array().unwrap();
+        let attempts = evidence["attempts"].as_array().unwrap();
+        assert_eq!(attempts.len(), 2, "PM4: two attempts");
+        for (attempt, entry) in attempts.iter().zip(audit) {
+            assert_eq!(
+                attempt["command_id"], entry["command_id"],
+                "PM4: owner-issued IDs"
+            );
+        }
+        let statuses: Vec<&str> = evidence["targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["status"].as_str().unwrap())
+            .collect();
+        assert_eq!(statuses, ["settled", "not_settled", "not_attempted"]);
+        assert_eq!(api.exchanges().len(), 2, "PM4: no exchange for gamma");
+        retire("PM4", owner).await;
+    }
+
+    #[tokio::test]
+    #[cfg_attr(not(feature = "heavy-tests"), ignore)]
+    async fn client_submit_evidence_mcp_process_pm5_pre_operation_refusals() {
+        use scripted_submit_peer::*;
+        const VAR: &str = "CFLX_PM5_ABSENT_TOKEN";
+        let frames = || {
+            vec![
+                initialize_frame(),
+                control_frame(
+                    2,
+                    serde_json::json!({"action": "start", "auth_token_env": VAR}),
+                ),
+                control_frame(
+                    3,
+                    serde_json::json!({"action": "mark", "change_ids": ["alpha", "alpha"]}),
+                ),
+            ]
+        };
+        let (off, off_seen) = run_mcp(Vec::new(), Vec::new(), &[], frames(), &[VAR]).await;
+        let (on, on_seen) = run_mcp(
+            Vec::new(),
+            Vec::new(),
+            &["--command-evidence"],
+            frames(),
+            &[VAR],
+        )
+        .await;
+        let off_frames = responses(&off);
+        let on_frames = responses(&on);
+        for id in [2, 3] {
+            let off_result = tool_result(&off_frames, id);
+            let on_result = tool_result(&on_frames, id);
+            assert_eq!(
+                off_result, on_result,
+                "PM5 {id}: identical objects and text copies"
+            );
+            assert_eq!(on_result["isError"], true);
+            assert!(
+                !on_result.to_string().contains("command_evidence"),
+                "PM5 {id}: no evidence"
+            );
+        }
+        assert_eq!(
+            both_copies(&tool_result(&on_frames, 2))["outcome"],
+            "authentication_failed"
+        );
+        assert_eq!(
+            both_copies(&tool_result(&on_frames, 3))["outcome"],
+            "usage_error"
+        );
+        assert!(
+            off_seen.is_empty() && on_seen.is_empty(),
+            "PM5: zero requests"
+        );
+    }
+
+    fn fg16_mark_frames() -> Vec<serde_json::Value> {
+        vec![
+            initialize_frame(),
+            serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+            control_frame(
+                3,
+                serde_json::json!({"action": "mark", "change_ids": ["alpha", "beta", "gamma"]}),
+            ),
+        ]
+    }
+
+    #[tokio::test]
+    #[cfg_attr(not(feature = "heavy-tests"), ignore)]
+    async fn client_guardcfg_mcp_wm1_default_surface() {
+        use scripted_submit_peer::*;
+        let (output, seen) = run_mcp(fg16_steps(), Vec::new(), &[], fg16_mark_frames(), &[]).await;
+        let frames = responses(&output);
+        assert_eq!(
+            serde_json::to_string(&frames[0]["result"]).unwrap(),
+            DM1_INITIALIZE.replace("{VERSION}", &version()),
+            "WM1: initialize"
+        );
+        assert_eq!(
+            serde_json::to_string(&frames[1]["result"]).unwrap(),
+            DM1_TOOLS_LIST,
+            "WM1: tools/list"
+        );
+        let result = tool_result(&frames, 3);
+        let content = both_copies(&result);
+        assert!(
+            content.get("command_evidence").is_none(),
+            "WM1: no evidence"
+        );
+        let (literal, is_error, posts) = if FOREIGN_ID_GUARD_INSTALLED {
+            (FG16_AFTER, true, 2)
+        } else {
+            (FG16_BEFORE, false, 3)
+        };
+        assert_eq!(
+            content,
+            serde_json::from_str::<serde_json::Value>(literal).unwrap(),
+            "WM1: the FG16 default literal"
+        );
+        assert_eq!(result["isError"], is_error);
+        assert_eq!(
+            seen.iter().filter(|r| r.method == "POST").count(),
+            posts,
+            "WM1: POSTs"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg_attr(not(feature = "heavy-tests"), ignore)]
+    async fn client_guardcfg_mcp_wm2_startup_opt_in() {
+        use scripted_submit_peer::*;
+        let (output, _) = run_mcp(
+            fg16_steps(),
+            Vec::new(),
+            &["--command-evidence"],
+            fg16_mark_frames(),
+            &[],
+        )
+        .await;
+        let frames = responses(&output);
+        let result = tool_result(&frames, 3);
+        let mut content = both_copies(&result);
+        let evidence = content
+            .as_object_mut()
+            .unwrap()
+            .remove("command_evidence")
+            .expect("WM2: evidence");
+        let (literal, is_error, statuses) = if FOREIGN_ID_GUARD_INSTALLED {
+            (FG16_AFTER, true, ["settled", "unknown", "not_attempted"])
+        } else {
+            (FG16_BEFORE, false, ["settled", "unknown", "settled"])
+        };
+        assert_eq!(
+            content,
+            serde_json::from_str::<serde_json::Value>(literal).unwrap(),
+            "WM2: default keys equal WM1's"
+        );
+        assert_eq!(result["isError"], is_error);
+        let got: Vec<&str> = evidence["targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["status"].as_str().unwrap())
+            .collect();
+        assert_eq!(got, statuses, "WM2: evidence as WC1");
+    }
+
+    const Q6_STDOUT: &str = r#"{"schema_version":1,"ok":false,"operation":"control_mark","outcome":"command_failed","instance_id":"i-test","change_id":"alpha","message":"no such command (not_found)","detail":{"action":"mark","commands_submitted":[{"change_id":"alpha","command":"set_execution_mark","command_id":"c0ffee00000000000000000000000e01"}],"targets":[]}}"#;
+
+    /// Test-only expectation selector for this crate's foreign-ID rows: `true`
+    /// exactly when the tree contains the original-ID guard in
+    /// `client::control::settle`. Not a feature, `cfg`, environment variable or
+    /// runtime option. An integration crate cannot import the library's
+    /// `cfg(test)` constant, so it keeps its own.
+    const FOREIGN_ID_GUARD_INSTALLED: bool = true;
+
+    mod client_foreign_id_process {
+        use super::*;
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        /// One scripted exchange: the request expected next, and its reply.
+        struct Step {
+            method: &'static str,
+            path: &'static str,
+            status: u16,
+            json: &'static str,
+        }
+
+        const CAPABILITIES: &str = r#"{"api_version":"v2","instance_id":"i-test","commands":[],"transports":[],"error_codes":[],"limits":{"max_events":0,"max_logs":0,"max_commands":0,"max_idempotency_records":0,"command_record_ttl_secs":0,"max_correlation_id_len":0},"authentication_required":false,"command_execution":{"available":true},"execution_sinks":{"available":false,"max_command_args":0,"max_command_arg_len":0,"callback_timeout_ms":0,"max_callback_output_bytes":0},"proposal_subscriptions":{"available":true,"max_targets":64},"worktrees":{"operations":["list","detail","create","delete","merge","merge_abort","delete_confirmed","text","session"],"merge_conflict_recovery":"local_or_tui_required","merge_conflict_preserves_state":true,"delete_requires_teardown":true,"merge_abort":{"available":true,"command":"merge_worktree_abort_on_conflict","predicted_conflict_refused":true,"restore_verification":["head_equals_premerge","no_merge_head","root_clean"],"reasons":["predicted_conflict","conflict_aborted","abort_failed","restore_unknown","merge_failed","merged_hook_failed"]},"confirmed_delete":{"available":true,"command":"delete_worktree_confirmed","preview_route":"/api/v2/worktrees/{worktree_id}/delete-preview","permissions":["skip_teardown","discard_known_dirty","discard_commits_ahead"],"consent_fields":["branch","head","dirty","has_commits_ahead","has_ignored_content","merge_base","discardable_content_id","ignored_content_id"],"content_id_algorithm":"sha256","binds_ignored_content":true,"reasons":["branch_changed","identity_changed","head_moved","base_moved","dirty_changed","ahead_changed","ignored_changed","content_changed","dirty_unknown","ahead_unknown","content_unobservable","content_unbounded","nested_repository","main_worktree","root_busy","commits_ahead","dirty","ignored_content","teardown_failed","detached_head"]}},"parallel":{"max_concurrent":1,"vcs_backend":"git","blocked_reasons":[]},"proposal_refresh":{"preview_available":false,"preview_route":"","command":"","reasons":[]},"text_edit":{"available":false,"read_routes":[],"commands":[],"max_bytes":0,"max_path_bytes":0,"content_id_algorithm":"","excluded":[],"reasons":[]},"worktree_sessions":{"available":false,"commands":[],"routes":[],"max_running":0,"max_retained":0,"max_output_bytes":0,"max_runner_notices":null,"stdin":"","reasons":[],"event_types":[]},"completed_change_retention":{"available":false,"retained_statuses":[],"settling_statuses":[],"scope":""}}"#;
+        const INSTANCE: &str =
+            r#"{"instance_id":"i-test","started_at":"","pid":0,"version":"","api_version":"v2"}"#;
+        const CONTRACT: &str = r#"{"instance_id":"i-test","state_revision":1,"contract":null}"#;
+        const EXECUTION: &str = r#"{"instance_id":"i-test","state_revision":1,"event_sequence":1,"observed_at":"","process":{"app_mode":"select","scheduler_running":false,"has_active_work":false,"active_activities":[],"latest_log":null,"worktree_sessions_running":0},"changes":[]}"#;
+        const STATE: &str = r#"{"instance_id":"i-test","state_revision":1,"event_sequence":1,"snapshot":{"app_mode":"select","persistent_scheduler_idle":false,"is_resolving":false,"process_error":null,"parallel":{"max_concurrent":0,"vcs_backend":""},"changes":[],"totals":{"total":0,"completed":0,"in_progress":0,"pending":0},"run_clock":{"started_at":null,"ended_at":null,"elapsed_ms":null}}}"#;
+        /// POST: `start` admitted as Running under A on `i-test`.
+        const RUNNING_A: &str = r#"{"command_id":"c0ffee00000000000000000000000a01","instance_id":"i-test","type":"start","state":"running","expected_revision":1,"correlation_id":"corr-scripted","idempotency_key":"key-scripted","created_at":"2026-11-19T00:00:00Z"}"#;
+        /// Original-ID success.
+        const SUCCEEDED_A: &str = r#"{"command_id":"c0ffee00000000000000000000000a01","instance_id":"i-test","type":"start","state":"succeeded","expected_revision":1,"result_revision":2,"correlation_id":"corr-scripted","idempotency_key":"key-scripted","created_at":"2026-11-19T00:00:00Z"}"#;
+        /// Foreign-ID success on the same incarnation.
+        const SUCCEEDED_B: &str = r#"{"command_id":"badd0000000000000000000000000b01","instance_id":"i-test","type":"start","state":"succeeded","expected_revision":1,"result_revision":2,"correlation_id":"corr-scripted","idempotency_key":"key-scripted","created_at":"2026-11-19T00:00:00Z"}"#;
+        const GET_A: &str = "/api/v2/commands/c0ffee00000000000000000000000a01";
+
+        /// FP1: the original-ID GET answers a foreign-ID success.
+        const FP1: &[Step] = &[
+            Step {
+                method: "GET",
+                path: "/api/v2/capabilities",
+                status: 200,
+                json: CAPABILITIES,
+            },
+            Step {
+                method: "GET",
+                path: "/api/v2/instance",
+                status: 200,
+                json: INSTANCE,
+            },
+            Step {
+                method: "GET",
+                path: "/api/v2/execution-contract",
+                status: 200,
+                json: CONTRACT,
+            },
+            Step {
+                method: "GET",
+                path: "/api/v2/execution-status",
+                status: 200,
+                json: EXECUTION,
+            },
+            Step {
+                method: "GET",
+                path: "/api/v2/state",
+                status: 200,
+                json: STATE,
+            },
+            Step {
+                method: "POST",
+                path: "/api/v2/commands",
+                status: 202,
+                json: RUNNING_A,
+            },
+            Step {
+                method: "GET",
+                path: GET_A,
+                status: 200,
+                json: SUCCEEDED_B,
+            },
+        ];
+        /// FP2: the original-ID GET answers an original-ID success.
+        const FP2: &[Step] = &[
+            Step {
+                method: "GET",
+                path: "/api/v2/capabilities",
+                status: 200,
+                json: CAPABILITIES,
+            },
+            Step {
+                method: "GET",
+                path: "/api/v2/instance",
+                status: 200,
+                json: INSTANCE,
+            },
+            Step {
+                method: "GET",
+                path: "/api/v2/execution-contract",
+                status: 200,
+                json: CONTRACT,
+            },
+            Step {
+                method: "GET",
+                path: "/api/v2/execution-status",
+                status: 200,
+                json: EXECUTION,
+            },
+            Step {
+                method: "GET",
+                path: "/api/v2/state",
+                status: 200,
+                json: STATE,
+            },
+            Step {
+                method: "POST",
+                path: "/api/v2/commands",
+                status: 202,
+                json: RUNNING_A,
+            },
+            Step {
+                method: "GET",
+                path: GET_A,
+                status: 200,
+                json: SUCCEEDED_A,
+            },
+        ];
+
+        /// The exact requests both rows must send, in order: one observation,
+        /// one POST, one GET of the original ID — and nothing addressed to the
+        /// foreign ID, no resubmit, no second observation.
+        const TRACE: &[(&str, &str)] = &[
+            ("GET", "/api/v2/capabilities"),
+            ("GET", "/api/v2/instance"),
+            ("GET", "/api/v2/execution-contract"),
+            ("GET", "/api/v2/execution-status"),
+            ("GET", "/api/v2/state"),
+            ("POST", "/api/v2/commands"),
+            ("GET", GET_A),
+        ];
+
+        /// One expectation column: full stdout, full stderr, measured exit.
+        #[derive(Debug, PartialEq, Eq)]
+        struct Column {
+            stdout: &'static str,
+            stderr: &'static str,
+            exit: i32,
+        }
+
+        /// Base FP1 stdout; byte-identical to `envelope::foreign_id_fixture::FG12.before`.
+        const FP1_BASE_STDOUT: &str = r#"{"schema_version":1,"ok":true,"operation":"control_start","outcome":"accepted","instance_id":"i-test","message":"the owner accepted the shared 'start' intent","detail":{"action":"start","command_state":"succeeded","commands_submitted":[{"command":"start","command_id":"c0ffee00000000000000000000000a01"}],"detail":null,"result_revision":2}}
+"#;
+        /// Guarded FP1 stdout; byte-identical to `envelope::foreign_id_fixture::FG12.after`.
+        const FP1_GUARDED_STDOUT: &str = r#"{"schema_version":1,"ok":false,"operation":"control_start","outcome":"command_failed","instance_id":"i-test","message":"command 'c0ffee00000000000000000000000a01' readback named a different command; its effect is unknown and no second command was submitted","detail":{"action":"start","commands_submitted":[{"command":"start","command_id":"c0ffee00000000000000000000000a01"}]}}
+"#;
+        /// The existing, unchanged `client::emit` diagnostic for a non-ok
+        /// envelope: `cflx client: <outcome>: <message>`.
+        const FP1_GUARDED_STDERR: &str = "cflx client: command_failed: command 'c0ffee00000000000000000000000a01' readback named a different command; its effect is unknown and no second command was submitted\n";
+        /// FP2 stdout; byte-identical to `envelope::foreign_id_fixture::FP2`.
+        const FP2_STDOUT: &str = r#"{"schema_version":1,"ok":true,"operation":"control_start","outcome":"accepted","instance_id":"i-test","message":"the owner accepted the shared 'start' intent","detail":{"action":"start","command_state":"succeeded","commands_submitted":[{"command":"start","command_id":"c0ffee00000000000000000000000a01"}],"detail":null,"result_revision":2}}
+"#;
+
+        #[derive(Debug, Clone)]
+        struct Request {
+            method: String,
+            path: String,
+            body: String,
+        }
+
+        async fn read_request(stream: &mut tokio::net::UnixStream) -> Option<Request> {
+            const LIMIT: usize = 1024 * 1024;
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let head_end = loop {
+                if let Some(at) = raw.windows(4).position(|w: &[u8]| w == b"\r\n\r\n") {
+                    break at;
+                }
+                let read = stream.read(&mut chunk).await.ok()?;
+                if read == 0 || raw.len() + read > LIMIT {
+                    return None;
+                }
+                raw.extend_from_slice(&chunk[..read]);
+            };
+            let head = String::from_utf8(raw[..head_end].to_vec()).ok()?;
+            let mut lines = head.split("\r\n");
+            let mut request_line = lines.next()?.split(' ');
+            let method = request_line.next()?.to_string();
+            let path = request_line.next()?.to_string();
+            let length = lines
+                .filter_map(|line| line.split_once(':'))
+                .find(|(name, _)| name.trim().eq_ignore_ascii_case("content-length"))
+                .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            let mut body = raw[head_end + 4..].to_vec();
+            while body.len() < length {
+                let read = stream.read(&mut chunk).await.ok()?;
+                if read == 0 || body.len() + read > LIMIT {
+                    return None;
+                }
+                body.extend_from_slice(&chunk[..read]);
+            }
+            Some(Request {
+                method,
+                path,
+                body: String::from_utf8(body).ok()?,
+            })
+        }
+
+        /// Run the built `cflx client --unix-socket <row socket> start --json`
+        /// against a row-owned scripted peer, then retire the peer and its root.
+        async fn run_row(script: &'static [Step]) -> (Output, Vec<Request>) {
+            let root = tempfile::Builder::new()
+                .prefix("cflx-fid-proc-")
+                .tempdir()
+                .expect("a private socket root");
+            let socket = root.path().join("owner.sock");
+            let listener = tokio::net::UnixListener::bind(&socket).expect("binds the row socket");
+            let captured = Arc::new(Mutex::new(Vec::<Request>::new()));
+            let log = Arc::clone(&captured);
+            let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+            let peer = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = &mut stop_rx => break,
+                        accepted = listener.accept() => {
+                            let Ok((mut stream, _)) = accepted else { break };
+                            let Some(request) = read_request(&mut stream).await else {
+                                continue;
+                            };
+                            let index = {
+                                let mut log = log.lock().unwrap();
+                                log.push(request.clone());
+                                log.len() - 1
+                            };
+                            let (status, body) = match script.get(index) {
+                                Some(step)
+                                    if step.method == request.method
+                                        && step.path == request.path =>
+                                {
+                                    (step.status, step.json)
+                                }
+                                _ => (500, r#"{"scripted_peer":"unscripted request"}"#),
+                            };
+                            let raw = format!(
+                                "HTTP/1.1 {status} Scripted\r\nContent-Type: \
+                                 application/json\r\nContent-Length: {}\r\n\
+                                 Connection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(raw.as_bytes()).await;
+                            let _ = stream.shutdown().await;
+                        }
+                    }
+                }
+            });
+
+            // A neutral working directory: no repository, nothing to discover.
+            let cwd = tempfile::tempdir().expect("temp dir");
+            let path = socket.display().to_string();
+            let child = tokio::task::spawn_blocking({
+                let cwd = cwd.path().to_path_buf();
+                move || {
+                    run_cli(
+                        &cwd,
+                        &["client", "--unix-socket", &path, "start", "--json"],
+                        &[],
+                    )
+                }
+            });
+            // `Command::output` waits for and reaps the child before returning.
+            let output = tokio::time::timeout(Duration::from_secs(30), child)
+                .await
+                .expect("the client child must finish within its bound")
+                .expect("the client invocation must not panic");
+
+            let _ = stop_tx.send(());
+            tokio::time::timeout(Duration::from_secs(5), peer)
+                .await
+                .expect("the scripted peer must stop within its bound")
+                .expect("the scripted peer task joins cleanly");
+            drop(cwd);
+            let root_path = root.path().to_path_buf();
+            drop(root);
+            assert!(!root_path.exists(), "the socket root must be removed");
+            let captured = captured.lock().unwrap().clone();
+            (output, captured)
+        }
+
+        fn assert_trace(row: &str, captured: &[Request]) {
+            let trace: Vec<(&str, &str)> = captured
+                .iter()
+                .map(|request| (request.method.as_str(), request.path.as_str()))
+                .collect();
+            assert_eq!(trace, TRACE, "{row}: exact request sequence");
+            assert!(
+                captured
+                    .iter()
+                    .all(|request| !request.path.contains("badd0000000000000000000000000b01")),
+                "{row}: no request addresses the foreign ID"
+            );
+            let posts: Vec<&Request> = captured
+                .iter()
+                .filter(|request| request.method == "POST")
+                .collect();
+            assert_eq!(posts.len(), 1, "{row}: exactly one POST, no resubmit");
+            let body: serde_json::Value = serde_json::from_str(&posts[0].body).unwrap();
+            assert_eq!(body["type"], "start", "{row}: the shared start intent");
+            assert_eq!(body["expected_revision"], 1, "{row}: the observed revision");
+        }
+
+        fn measured(output: &Output) -> (String, String, i32) {
+            (
+                stdout_of(output),
+                stderr_of(output),
+                output
+                    .status
+                    .code()
+                    .expect("the child exited with a status"),
+            )
+        }
+
+        #[tokio::test]
+        async fn client_foreign_id_process_fp1_foreign_success_is_refused() {
+            let base = Column {
+                stdout: FP1_BASE_STDOUT,
+                stderr: "",
+                exit: 0,
+            };
+            let guarded = Column {
+                stdout: FP1_GUARDED_STDOUT,
+                stderr: FP1_GUARDED_STDERR,
+                exit: 14,
+            };
+            assert_ne!(base, guarded, "FP1: columns are declared different");
+            let expected = if FOREIGN_ID_GUARD_INSTALLED {
+                &guarded
+            } else {
+                &base
+            };
+
+            let (output, captured) = run_row(FP1).await;
+            let (stdout, stderr, exit) = measured(&output);
+            assert_eq!(stdout, expected.stdout, "FP1: full stdout envelope");
+            assert_eq!(stderr, expected.stderr, "FP1: stderr");
+            assert_eq!(exit, expected.exit, "FP1: measured exit status");
+            assert_trace("FP1", &captured);
+        }
+
+        #[tokio::test]
+        async fn client_foreign_id_process_fp2_original_success_is_unchanged() {
+            let base = Column {
+                stdout: FP2_STDOUT,
+                stderr: "",
+                exit: 0,
+            };
+            let guarded = Column {
+                stdout: FP2_STDOUT,
+                stderr: "",
+                exit: 0,
+            };
+            assert_eq!(base, guarded, "FP2: columns are declared identical");
+            let expected = if FOREIGN_ID_GUARD_INSTALLED {
+                &guarded
+            } else {
+                &base
+            };
+
+            let (output, captured) = run_row(FP2).await;
+            let (stdout, stderr, exit) = measured(&output);
+            assert_eq!(stdout, expected.stdout, "FP2: full stdout envelope");
+            assert_eq!(stderr, expected.stderr, "FP2: stderr");
+            assert_eq!(exit, expected.exit, "FP2: measured exit status");
+            assert_trace("FP2", &captured);
+        }
+    }
+}
+
+// ============================================================================
+// candidate_proposal_refresh
+// ============================================================================
+//
+// The compiled CLI against a real router on a real Unix socket, backed by the
+// production application transaction and a disposable real-Git candidate under
+// a temporary directory. Nothing here touches a live owner or pushes anything.
+
+#[cfg(feature = "web-monitoring")]
+mod candidate_proposal_refresh {
+    use super::*;
+
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use conflux::orchestration::operator_command::{
+        ExecutionMarkStore, NoopQueueHooks, OperatorCommandService, ParallelRuntime,
+        WorktreeBaseDirCandidates,
+    };
+    use conflux::orchestration::operator_coordinator::CoreMode;
+    use conflux::orchestration::run_control::{ResolveReservations, RunControlService};
+    use conflux::orchestration::state::OrchestratorState;
+    use conflux::web::remote_control_api::auth::RemoteControlAuth;
+    use conflux::web::remote_control_api::{router, RemoteControlState};
+    use conflux::web::state::WebState;
+
+    const CHANGE: &str = "alpha";
+    const PROPOSAL: &str = "openspec/changes/alpha/proposal.md";
+
+    fn git(cwd: &Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .output()
+            .expect("git runs");
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    fn write(root: &Path, relative: &str, contents: &str) {
+        let path = root.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, contents).unwrap();
+    }
+
+    /// `develop` with a corrected proposal; a candidate worktree with an
+    /// applied implementation commit and the stale one.
+    struct Candidate {
+        dir: tempfile::TempDir,
+        root: PathBuf,
+        worktree: PathBuf,
+    }
+
+    impl Candidate {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("repo");
+            std::fs::create_dir_all(&root).unwrap();
+            git(&root, &["init", "-q", "-b", "develop"]);
+            git(&root, &["config", "user.name", "cflx"]);
+            git(&root, &["config", "user.email", "cflx@example.com"]);
+            git(&root, &["config", "commit.gpgsign", "false"]);
+            let hooks = root.join(".git/hooks");
+            std::fs::create_dir_all(&hooks).unwrap();
+            git(
+                &root,
+                &["config", "core.hooksPath", hooks.to_str().unwrap()],
+            );
+            write(&root, PROPOSAL, "verification: stale\n");
+            write(&root, "src/lib.rs", "pub fn base() {}\n");
+            git(&root, &["add", "-A"]);
+            git(&root, &["commit", "-q", "-m", "base"]);
+            let worktree = dir.path().join("worktrees").join(CHANGE);
+            git(
+                &root,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    CHANGE,
+                    worktree.to_str().unwrap(),
+                ],
+            );
+            write(&worktree, "src/impl.rs", "pub fn applied() {}\n");
+            git(&worktree, &["add", "-A"]);
+            git(&worktree, &["commit", "-q", "-m", "Apply: alpha"]);
+            write(&root, PROPOSAL, "verification: corrected\n");
+            git(&root, &["commit", "-q", "-am", "correct proposal"]);
+            Self {
+                dir,
+                root,
+                worktree,
+            }
+        }
+
+        fn head(&self) -> String {
+            git(&self.worktree, &["rev-parse", "HEAD"])
+        }
+
+        fn hook(&self, body: &str) {
+            use std::os::unix::fs::PermissionsExt;
+            let path = self.root.join(".git/hooks/pre-commit");
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    /// An isolated owner serving the production router on a temp socket.
+    struct Owner {
+        socket: String,
+        shutdown: tokio_util::sync::CancellationToken,
+        serve: tokio::task::JoinHandle<()>,
+        reducer: Arc<tokio::sync::RwLock<OrchestratorState>>,
+        _socket_dir: tempfile::TempDir,
+    }
+
+    impl Owner {
+        /// `command_capable: false` is a headless `cflx run`: reads only.
+        async fn start(candidate: &Candidate, command_capable: bool) -> Self {
+            let reducer = Arc::new(tokio::sync::RwLock::new(OrchestratorState::new(
+                vec![CHANGE.to_string()],
+                4,
+            )));
+            reducer.write().await.apply_execution_event(
+                &conflux::events::ExecutionEvent::ProcessingError {
+                    id: CHANGE.to_string(),
+                    error: "stale verification declaration".to_string(),
+                },
+            );
+            let marks = Arc::new(ExecutionMarkStore::new());
+            let parallel = Arc::new(ParallelRuntime::new());
+            let listing = conflux::openspec::Change {
+                id: CHANGE.to_string(),
+                completed_tasks: 0,
+                total_tasks: 1,
+                last_modified: "now".to_string(),
+                dependencies: Vec::new(),
+                metadata: Default::default(),
+            };
+            let web_state = Arc::new(WebState::new(std::slice::from_ref(&listing)));
+            web_state.set_shared_state(reducer.clone()).await;
+            web_state.set_execution_marks(marks.clone()).await;
+            web_state
+                .seed_workspace_observation_for_tests(&[listing], "select")
+                .await;
+            web_state
+                .seed_worktree_paths_for_tests(
+                    candidate.root.clone(),
+                    HashMap::from([(CHANGE.to_string(), candidate.worktree.clone())]),
+                )
+                .await;
+
+            let runtime = web_state.remote_control();
+            if command_capable {
+                let service = Arc::new(
+                    OperatorCommandService::new(
+                        reducer.clone(),
+                        Arc::new(conflux::tui::queue::DynamicQueue::new()),
+                        Arc::new(NoopQueueHooks),
+                        marks.clone(),
+                    )
+                    .with_parallel(parallel.clone())
+                    .with_candidate_worktrees(Arc::new(
+                        WorktreeBaseDirCandidates::new(
+                            candidate.root.clone(),
+                            candidate.worktree.parent().unwrap().to_path_buf(),
+                        ),
+                    )),
+                );
+                let run_control = Arc::new(RunControlService::new(
+                    reducer.clone(),
+                    service,
+                    Arc::new(NoScheduler),
+                    Arc::new(ResolveReservations::new()),
+                    parallel,
+                ));
+                let (executor, application) =
+                    conflux::web::remote_control_api::executor::wired_for_test(
+                        reducer.clone(),
+                        run_control,
+                        web_state.clone(),
+                        Arc::new(CoreMode::new()),
+                    );
+                runtime.bind(Arc::new(executor)).await;
+                runtime.bind_gate(application.gate()).await;
+            }
+
+            let socket_dir = tempfile::tempdir().unwrap();
+            let socket_path = socket_dir.path().join("cflx-api.sock");
+            let auth = RemoteControlAuth::new(None, &[]).unwrap();
+            let app = router(
+                RemoteControlState::new(runtime.projection(), Arc::new(auth), runtime.clone())
+                    .with_gate(runtime.gate())
+                    .with_execution_facts(runtime.execution_facts())
+                    .with_execution_contract(runtime.execution_contract())
+                    .with_refresh_paths(web_state.clone()),
+            );
+            let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
+            let shutdown = tokio_util::sync::CancellationToken::new();
+            let serve = tokio::spawn({
+                let shutdown = shutdown.clone();
+                async move {
+                    let _ = axum::serve(listener, app)
+                        .with_graceful_shutdown(async move { shutdown.cancelled().await })
+                        .await;
+                }
+            });
+            Self {
+                socket: socket_path.display().to_string(),
+                shutdown,
+                serve,
+                reducer,
+                _socket_dir: socket_dir,
+            }
+        }
+
+        async fn cli(&self, cwd: &Path, tail: &[&str]) -> Output {
+            let mut args = vec![
+                "client".to_string(),
+                "--unix-socket".to_string(),
+                self.socket.clone(),
+            ];
+            args.extend(tail.iter().map(|arg| arg.to_string()));
+            let cwd = cwd.to_path_buf();
+            tokio::task::spawn_blocking(move || {
+                let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                run_cli(&cwd, &args, &[])
+            })
+            .await
+            .unwrap()
+        }
+
+        async fn stop(self) {
+            self.shutdown.cancel();
+            let _ = self.serve.await;
+        }
+    }
+
+    /// The one boundary this test does not cross: a refresh never launches.
+    struct NoScheduler;
+
+    #[async_trait::async_trait]
+    impl conflux::orchestration::run_control::RunSchedulerPort for NoScheduler {
+        fn is_running(&self) -> bool {
+            false
+        }
+        async fn prepare_run(
+            &self,
+            _targets: Vec<String>,
+            _explicit_retry: bool,
+        ) -> Result<conflux::orchestration::run_control::RunPermit, String> {
+            panic!("a proposal refresh must never prepare a run")
+        }
+        async fn notify_scheduler(&self) {}
+        async fn cancel_run(&self) {}
+        fn set_graceful_stop(&self, _requested: bool) {}
+        async fn stop_activity(&self) -> conflux::tui::stop_classification::StopActivitySnapshot {
+            use conflux::tui::stop_classification::{
+                ExecutionEvidence, ShutdownWorkEvidence, StopActivitySnapshot,
+            };
+            StopActivitySnapshot {
+                execution_handles: ExecutionEvidence::Known { registered: 0 },
+                reducer_agent_execution_active: false,
+                shutdown_work: ShutdownWorkEvidence::Known { pending: false },
+            }
+        }
+    }
+
+    fn envelope(output: &Output) -> serde_json::Value {
+        let stdout = stdout_of(output);
+        let trimmed = stdout.trim();
+        assert!(
+            !trimmed.contains('\n'),
+            "JSON stdout must be exactly one object, got:\n{stdout}"
+        );
+        serde_json::from_str(trimmed)
+            .unwrap_or_else(|e| panic!("stdout must be one JSON envelope, got {stdout:?}: {e}"))
+    }
+
+    #[tokio::test]
+    #[cfg_attr(not(feature = "heavy-tests"), ignore)]
+    async fn candidate_proposal_refresh_cli_previews_then_applies_against_an_isolated_owner() {
+        let candidate = Candidate::new();
+        let owner = Owner::start(&candidate, true).await;
+        let cwd = candidate.dir.path();
+        let before = candidate.head();
+
+        let preview = owner
+            .cli(
+                cwd,
+                &[
+                    "refresh-proposal",
+                    CHANGE,
+                    "--source-ref",
+                    "develop",
+                    "--dry-run",
+                    "--json",
+                ],
+            )
+            .await;
+        let previewed = envelope(&preview);
+        assert_eq!(
+            previewed["operation"],
+            "refresh_proposal_preview",
+            "{}",
+            stderr_of(&preview)
+        );
+        assert_eq!(previewed["outcome"], "previewed");
+        assert_eq!(previewed["ok"], true);
+        assert_eq!(previewed["change_id"], CHANGE);
+        assert_eq!(preview.status.code(), Some(0));
+        assert_eq!(previewed["detail"]["eligible"], true);
+        assert_eq!(previewed["detail"]["commands_submitted"], 0);
+        assert_eq!(previewed["detail"]["candidate_head"], before);
+        assert!(previewed["detail"]["patch"]
+            .as_str()
+            .unwrap()
+            .contains("+verification: corrected"));
+        assert_eq!(candidate.head(), before, "a preview writes nothing");
+
+        let source = previewed["detail"]["source_commit"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let applied = owner
+            .cli(
+                cwd,
+                &[
+                    "refresh-proposal",
+                    CHANGE,
+                    "--source-ref",
+                    "develop",
+                    "--expected-source",
+                    &source,
+                    "--expected-head",
+                    &before,
+                    "--json",
+                ],
+            )
+            .await;
+        let refreshed = envelope(&applied);
+        assert_eq!(
+            refreshed["operation"],
+            "control_refresh_proposal",
+            "{}",
+            stderr_of(&applied)
+        );
+        assert_eq!(refreshed["outcome"], "refreshed", "{refreshed}");
+        assert_eq!(applied.status.code(), Some(0));
+        assert_eq!(refreshed["detail"]["candidate_head_before"], before);
+        let after = candidate.head();
+        assert_ne!(after, before);
+        assert_eq!(refreshed["detail"]["candidate_head_after"], after);
+        assert_eq!(refreshed["detail"]["effects"]["committed"], true);
+        assert_eq!(git(&candidate.worktree, &["rev-parse", "HEAD^"]), before);
+        assert_eq!(owner.reducer.read().await.display_status(CHANGE), "error");
+
+        // Fresh expectations on an already-refreshed candidate: unchanged.
+        let again = owner
+            .cli(
+                cwd,
+                &[
+                    "refresh-proposal",
+                    CHANGE,
+                    "--source-ref",
+                    "develop",
+                    "--expected-source",
+                    &source,
+                    "--expected-head",
+                    &after,
+                    "--json",
+                ],
+            )
+            .await;
+        let unchanged = envelope(&again);
+        assert_eq!(unchanged["outcome"], "unchanged", "{unchanged}");
+        assert_eq!(again.status.code(), Some(0));
+        owner.stop().await;
+    }
+
+    #[tokio::test]
+    #[cfg_attr(not(feature = "heavy-tests"), ignore)]
+    async fn candidate_proposal_refresh_cli_reports_a_hook_refusal_with_exit_28_and_effects() {
+        let candidate = Candidate::new();
+        let owner = Owner::start(&candidate, true).await;
+        let head = candidate.head();
+        let source = git(&candidate.root, &["rev-parse", "develop"]);
+        candidate.hook("echo refused-by-hook >&2\nexit 1");
+
+        let output = owner
+            .cli(
+                candidate.dir.path(),
+                &[
+                    "refresh-proposal",
+                    CHANGE,
+                    "--source-ref",
+                    "develop",
+                    "--expected-source",
+                    &source,
+                    "--expected-head",
+                    &head,
+                    "--json",
+                ],
+            )
+            .await;
+        let refused = envelope(&output);
+        assert_eq!(refused["outcome"], "refresh_refused", "{refused}");
+        assert_eq!(refused["ok"], false);
+        assert_eq!(output.status.code(), Some(28));
+        assert_eq!(refused["detail"]["reason"], "hook_rejected");
+        assert_eq!(refused["detail"]["effects"]["file_written"], true);
+        assert_eq!(refused["detail"]["effects"]["staged"], true);
+        assert_eq!(refused["detail"]["effects"]["committed"], false);
+        assert_eq!(candidate.head(), head);
+        assert!(
+            stderr_of(&output).contains("refresh_refused"),
+            "diagnostics go to stderr"
+        );
+        owner.stop().await;
+    }
+
+    /// Q4 (acceptance-matrix section 7; gate Q): a refresh apply that settles
+    /// as a refusal, through a recording proxy so the exchanges are counted.
+    #[tokio::test]
+    #[cfg_attr(not(feature = "heavy-tests"), ignore)]
+    async fn client_submit_cli_q4_refresh_refused_record() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let candidate = Candidate::new();
+        let owner = Owner::start(&candidate, true).await;
+        let head = candidate.head();
+        let source = git(&candidate.root, &["rev-parse", "develop"]);
+        candidate.hook("echo refused-by-hook >&2\nexit 1");
+
+        // A row-owned recording proxy in front of the owner: one request per
+        // connection, forwarded byte for byte.
+        let proxy_dir = tempfile::tempdir().unwrap();
+        let proxy_socket = proxy_dir.path().join("proxy.sock");
+        let listener = tokio::net::UnixListener::bind(&proxy_socket).unwrap();
+        let upstream_path = owner.socket.clone();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log = seen.clone();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let stop = cancel.clone();
+        let proxy = tokio::spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    _ = stop.cancelled() => break,
+                    accepted = listener.accept() => accepted,
+                };
+                let Ok((mut client, _)) = accepted else { break };
+                let upstream_path = upstream_path.clone();
+                let log = log.clone();
+                tokio::spawn(async move {
+                    let mut head = vec![0u8; 64 * 1024];
+                    let Ok(read) = client.read(&mut head).await else {
+                        return;
+                    };
+                    let head = &head[..read];
+                    let line = String::from_utf8_lossy(head)
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .split(' ')
+                        .take(2)
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    log.lock().unwrap().push(line);
+                    let Ok(mut upstream) = tokio::net::UnixStream::connect(&upstream_path).await
+                    else {
+                        return;
+                    };
+                    if upstream.write_all(head).await.is_err() {
+                        return;
+                    }
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                });
+            }
+        });
+
+        let tail: Vec<String> = [
+            "client",
+            "--unix-socket",
+            proxy_socket.to_str().unwrap(),
+            "refresh-proposal",
+            CHANGE,
+            "--source-ref",
+            "develop",
+            "--expected-source",
+            &source,
+            "--expected-head",
+            &head,
+            "--json",
+        ]
+        .iter()
+        .map(|arg| arg.to_string())
+        .collect();
+        let cwd = candidate.dir.path().to_path_buf();
+        let output = tokio::task::spawn_blocking(move || {
+            let args: Vec<&str> = tail.iter().map(String::as_str).collect();
+            run_cli(&cwd, &args, &[])
+        })
+        .await
+        .unwrap();
+        cancel.cancel();
+        proxy.await.unwrap();
+
+        let refused = envelope(&output);
+        assert_eq!(output.status.code(), Some(28), "Q4: measured exit");
+        assert_eq!(refused["outcome"], "refresh_refused", "Q4: {refused}");
+        assert_eq!(refused["detail"]["reason"], "hook_rejected");
+        assert_eq!(
+            refused["detail"]["commands_submitted"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1,
+            "Q4: audit 1"
+        );
+        assert_eq!(
+            stderr_of(&output),
+            format!(
+                "cflx client: refresh_refused: {}\n",
+                refused["message"].as_str().unwrap()
+            ),
+            "Q4: stderr"
+        );
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.as_str() == "POST /api/v2/commands")
+                .count(),
+            1,
+            "Q4: one POST: {requests:#?}"
+        );
+        assert_eq!(candidate.head(), head, "Q4: nothing committed");
+        let proxy_root = proxy_dir.path().to_path_buf();
+        drop(proxy_dir);
+        assert!(!proxy_root.exists(), "Q4: the proxy root must be removed");
+        owner.stop().await;
+    }
+
+    /// PC8 (acceptance-matrix section 12.1; gate PC): Q4's arrangement with
+    /// the evidence flag.
+    #[tokio::test]
+    #[cfg_attr(not(feature = "heavy-tests"), ignore)]
+    async fn client_submit_evidence_cli_pc8_refresh_refused_record() {
+        let candidate = Candidate::new();
+        let owner = Owner::start(&candidate, true).await;
+        let head = candidate.head();
+        let source = git(&candidate.root, &["rev-parse", "develop"]);
+        candidate.hook("echo refused-by-hook >&2\nexit 1");
+        let output = owner
+            .cli(
+                candidate.dir.path(),
+                &[
+                    "refresh-proposal",
+                    CHANGE,
+                    "--source-ref",
+                    "develop",
+                    "--expected-source",
+                    &source,
+                    "--expected-head",
+                    &head,
+                    "--json",
+                    "--command-evidence",
+                ],
+            )
+            .await;
+        let refused = envelope(&output);
+        assert_eq!(output.status.code(), Some(28), "PC8: exit");
+        assert_eq!(refused["outcome"], "refresh_refused", "PC8: {refused}");
+        let attempts = refused["command_evidence"]["attempts"].as_array().unwrap();
+        assert_eq!(attempts.len(), 1, "PC8: one attempt");
+        assert_eq!(attempts[0]["certainty"], "settled_failure");
+        assert_eq!(attempts[0]["code"], "refresh_refused");
+        assert_eq!(
+            attempts[0]["command_id"], refused["detail"]["commands_submitted"][0]["command_id"],
+            "PC8: the owner-issued ID"
+        );
+        assert!(attempts[0]["command_id"].is_string());
+        owner.stop().await;
+    }
+
+    #[tokio::test]
+    #[cfg_attr(not(feature = "heavy-tests"), ignore)]
+    async fn candidate_proposal_refresh_cli_headless_owner_previews_but_refuses_apply() {
+        let candidate = Candidate::new();
+        let owner = Owner::start(&candidate, false).await;
+        let head = candidate.head();
+        let source = git(&candidate.root, &["rev-parse", "develop"]);
+
+        let preview = owner
+            .cli(
+                candidate.dir.path(),
+                &[
+                    "refresh-proposal",
+                    CHANGE,
+                    "--source-ref",
+                    "develop",
+                    "--dry-run",
+                    "--json",
+                ],
+            )
+            .await;
+        assert_eq!(
+            envelope(&preview)["outcome"],
+            "previewed",
+            "{}",
+            stderr_of(&preview)
+        );
+
+        let applied = owner
+            .cli(
+                candidate.dir.path(),
+                &[
+                    "refresh-proposal",
+                    CHANGE,
+                    "--source-ref",
+                    "develop",
+                    "--expected-source",
+                    &source,
+                    "--expected-head",
+                    &head,
+                    "--json",
+                ],
+            )
+            .await;
+        let refused = envelope(&applied);
+        assert_eq!(refused["outcome"], "owner_not_command_capable", "{refused}");
+        assert_eq!(applied.status.code(), Some(7));
+        assert_eq!(candidate.head(), head);
+        owner.stop().await;
+    }
+
+    #[test]
+    fn candidate_proposal_refresh_cli_refuses_malformed_invocations_before_owner_contact() {
+        let tmp = tempfile::tempdir().unwrap();
+        // A socket that does not exist: any contact would be `owner_not_running`.
+        let socket = tmp.path().join("absent.sock").display().to_string();
+        let full = "a".repeat(40);
+        let cases: Vec<(Vec<&str>, &str)> = vec![
+            (
+                vec![CHANGE, "--dry-run", "--json"],
+                "refresh_proposal_preview",
+            ),
+            (
+                vec![
+                    CHANGE,
+                    "--source-ref",
+                    "develop",
+                    "--dry-run",
+                    "--expected-source",
+                    &full,
+                    "--json",
+                ],
+                "refresh_proposal_preview",
+            ),
+            (
+                vec![
+                    CHANGE,
+                    "--source-ref",
+                    "develop",
+                    "--expected-source",
+                    &full,
+                    "--json",
+                ],
+                "control_refresh_proposal",
+            ),
+            (
+                vec![
+                    CHANGE,
+                    "--source-ref",
+                    "develop",
+                    "--expected-source",
+                    "abc123",
+                    "--expected-head",
+                    &full,
+                    "--json",
+                ],
+                "control_refresh_proposal",
+            ),
+            (
+                vec![CHANGE, "--source-ref", "develop", "--json"],
+                "control_refresh_proposal",
+            ),
+        ];
+        for (tail, operation) in cases {
+            let mut args = vec![
+                "client",
+                "--unix-socket",
+                socket.as_str(),
+                "refresh-proposal",
+            ];
+            args.extend(tail.iter().copied());
+            let output = run_cli(tmp.path(), &args, &[]);
+            let parsed = envelope(&output);
+            assert_eq!(parsed["outcome"], "usage_error", "{tail:?}: {parsed}");
+            assert_eq!(parsed["operation"], operation, "{tail:?}");
+            assert_eq!(output.status.code(), Some(2), "{tail:?}");
+        }
+    }
+
+    #[test]
+    fn candidate_proposal_refresh_cli_help_and_openapi_document_the_surface() {
+        let tmp = tempfile::tempdir().unwrap();
+        let help = run_cli(tmp.path(), &["client", "refresh-proposal", "--help"], &[]);
+        assert!(help.status.success(), "{}", stderr_of(&help));
+        let help = stdout_of(&help);
+        for needle in [
+            "--source-ref",
+            "--dry-run",
+            "--expected-source",
+            "--expected-head",
+            "refresh_refused",
+            "not a retry",
+            "not exposed over `cflx client mcp`",
+        ] {
+            assert!(help.contains(needle), "help must mention {needle}:\n{help}");
+        }
+
+        let openapi = run_cli(tmp.path(), &["openapi"], &[]);
+        assert!(openapi.status.success(), "{}", stderr_of(&openapi));
+        let document = stdout_of(&openapi);
+        assert!(document.contains("/api/v2/proposals/{change_id}/refresh-preview"));
+        assert!(document.contains("refresh_proposal"));
+        assert!(document.contains("RefreshProposalResult"));
+        let parsed: serde_yaml::Value = serde_yaml::from_str(&document).expect("YAML");
+        let actions = &parsed["components"]["schemas"]["ChangeActions"]["properties"];
+        assert!(
+            actions.get("refresh_proposal").is_some(),
+            "actions.refresh_proposal must be in the contract"
+        );
     }
 }

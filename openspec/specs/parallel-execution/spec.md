@@ -1371,18 +1371,21 @@ Parallel実行で `MergeWait` の change をユーザーが resolve した場合
 
 ### Requirement: キュー変更デバウンスとスロット駆動の再分析
 
-依存制約が解決した change は、依存解決後の実行開始時点で worktree を新規作成し、既存の worktree がある場合も作り直さなければならない（MUST）。この dependency-resolved recreation rule は通常 resume の例外として扱われ、依存に無関係な resumed worktree reuse を一般に禁止してはならない（MUST NOT）。
+依存制約が解決した change は、依存解決後の実行開始時点で、既存の worktree が作業を保持していない場合に限り worktree を作り直さなければならない（MUST）。この dependency-resolved recreation rule は通常 resume の例外として扱われ、依存に無関係な resumed worktree reuse を一般に禁止してはならない（MUST NOT）。
 
-runtime は dependency blocked だった change が resolved になったことを記録し、次回 dispatch では generic resume ではなく forced fresh workspace creation を選択しなければならない（MUST）。既存 worktree/branch が存在する場合、それらは fresh dispatch 前に cleanup または equivalent invalidation され、stale worktree が再利用 source として残ってはならない（MUST NOT）。
+runtime は dependency blocked だった change が resolved になったことを記録し、次回 dispatch で既存 worktree を検査しなければならない（MUST）。既存 worktree が clean で、かつその branch が dispatch の base revision より先行する commit を持たない場合、その worktree/branch は fresh dispatch 前に cleanup され、stale worktree が再利用 source として残ってはならない（MUST NOT）。
+
+既存 worktree が uncommitted または untracked な変更を持つ場合、あるいはその branch が base revision に含まれない commit を持つ場合、runtime はその worktree と branch を削除してはならず（MUST NOT）、通常 resume と同じ経路で再利用しなければならない（MUST）。この判定に必要な Git 観測が失敗した場合、runtime は作業を保持しているものとして扱い、worktree を保存しなければならない（MUST）。保存された worktree への base の取り込みは既存の resume / resolve pre-sync の挙動に従い、dispatch 時点で新しい同期手段を追加してはならない（MUST NOT）。
 
 #### Scenario: dependency-resolved change recreates worktree even when one already exists
 - **GIVEN** change `beta` was previously blocked waiting for dependency `alpha`
 - **AND** `beta` already has an older worktree created before `alpha` was merged
+- **AND** that worktree is clean and its branch has no commit ahead of the dispatch base revision
 - **AND** dependency `alpha` is now resolved on the base branch
 - **WHEN** the scheduler dispatches `beta` for its next execution start
 - **THEN** the runtime does not reuse the older worktree
 - **AND** the runtime creates a fresh worktree for `beta`
-- **AND** the older worktree is cleaned up or otherwise invalidated before it can be reused
+- **AND** the older worktree is cleaned up before it can be reused
 
 #### Scenario: normal resume still reuses worktree when dependency recreation rule does not apply
 - **GIVEN** change `gamma` has an existing consistent worktree
@@ -1390,6 +1393,28 @@ runtime は dependency blocked だった change が resolved になったこと�
 - **WHEN** the scheduler resumes `gamma`
 - **THEN** the runtime may reuse the existing worktree
 - **AND** dependency-resolved forced recreation is not triggered solely because resume occurred
+
+#### Scenario: dependency-resolved change keeps a worktree with uncommitted files
+- **GIVEN** change `beta` was previously blocked and is now dependency-resolved
+- **AND** `beta` has an existing worktree containing an uncommitted or untracked file
+- **WHEN** the scheduler dispatches `beta` for its next execution start
+- **THEN** the runtime does not remove the worktree or delete its branch
+- **AND** the file is still present in the worktree
+- **AND** the runtime resumes the existing worktree and reports that fresh recreation was skipped with the reason
+
+#### Scenario: dependency-resolved change keeps a worktree with commits ahead of base
+- **GIVEN** change `beta` was previously blocked and is now dependency-resolved
+- **AND** `beta` has a clean existing worktree whose branch has one commit not contained in the dispatch base revision
+- **WHEN** the scheduler dispatches `beta` for its next execution start
+- **THEN** the runtime does not remove the worktree or delete its branch
+- **AND** the runtime resumes the existing worktree and reports that fresh recreation was skipped with the reason
+
+#### Scenario: unknown worktree state is preserved
+- **GIVEN** change `beta` was previously blocked and is now dependency-resolved
+- **AND** the Git observation of its existing worktree fails
+- **WHEN** the scheduler dispatches `beta` for its next execution start
+- **THEN** the runtime does not run worktree cleanup for `beta`
+- **AND** the runtime reports that fresh recreation was skipped because inspection failed
 
 ### Requirement: AI エージェントクラッシュリカバリー
 
@@ -1415,13 +1440,15 @@ WIP スナップショットとスタール検知は Git バックエンド時�
 
 ### Requirement: Dependency-resolved change recreates workspace once
 
-dependency blocked だった change が `DependencyResolved` になった直後の最初の dispatch では、システムは既存 workspace を再利用せず fresh workspace を作成しなければならない（MUST）。
+dependency blocked だった change が `DependencyResolved` になった直後の最初の dispatch では、既存 workspace が clean で、かつその branch が dispatch の base revision より先行する commit を持たない場合、システムは既存 workspace を再利用せず fresh workspace を作成しなければならない（MUST）。
+
+既存 workspace が uncommitted / untracked な変更、または base revision に含まれない commit を持つ場合、あるいはその判定のための Git 観測が失敗した場合、システムは既存 workspace と branch を削除してはならず（MUST NOT）、既存 workspace を再利用して `WorkspaceResumed` を発行し、fresh recreation を見送った理由を change に紐づく warn ログとして発行しなければならない（MUST）。
 
 この dependency-resolved workspace recreation は通常 resume の例外としてのみ適用され、依存解決と無関係な通常 resume に対しては既存 workspace 再利用を禁止してはならない（MUST NOT）。
 
 #### Scenario: dependency resolved change recreates workspace instead of resume
 - **GIVEN** change `B` は dependency blocked 状態から `DependencyResolved` へ遷移した
-- **AND** `B` に対応する既存 workspace が存在する
+- **AND** `B` に対応する既存 workspace が存在し、clean で、base revision より先行する commit を持たない
 - **WHEN** scheduler が `B` を次に dispatch する
 - **THEN** システムは `find_existing_workspace()` / `reuse_workspace()` で既存 workspace を再利用しない
 - **AND** fresh workspace を新規作成して apply pipeline を開始する
@@ -1432,6 +1459,14 @@ dependency blocked だった change が `DependencyResolved` になった直後�
 - **WHEN** scheduler が `C` を dispatch する
 - **THEN** システムは既存 workspace を再利用して `WorkspaceResumed` を発行できる
 - **AND** dependency-resolved 例外を理由に強制再作成してはならない
+
+#### Scenario: dependency resolved change with unmerged work resumes instead of recreating
+- **GIVEN** change `B` は停止または error 後に再 queue され、dependency blocked を一度観測された後 `DependencyResolved` へ遷移した
+- **AND** `B` の既存 workspace は WIP / Apply commit または uncommitted file を保持している
+- **WHEN** scheduler が `B` を次に dispatch する
+- **THEN** システムは `cleanup_workspace()` を呼ばない
+- **AND** 既存 workspace を再利用して `WorkspaceResumed` を発行する
+- **AND** fresh recreation を見送った理由を含む warn ログを発行する
 
 ### Requirement: Parallel execution enforces workspace concurrency limit
 
@@ -2946,18 +2981,21 @@ apply runtime が tasks.md 上の完了条件、または `REJECTED.md` によ�
 
 ### Requirement: キュー変更デバウンスとスロット駆動の再分析
 
-依存制約が解決した change は、依存解決後の実行開始時点で worktree を新規作成し、既存の worktree がある場合も作り直さなければならない（MUST）。この dependency-resolved recreation rule は通常 resume の例外として扱われ、依存に無関係な resumed worktree reuse を一般に禁止してはならない（MUST NOT）。
+依存制約が解決した change は、依存解決後の実行開始時点で、既存の worktree が作業を保持していない場合に限り worktree を作り直さなければならない（MUST）。この dependency-resolved recreation rule は通常 resume の例外として扱われ、依存に無関係な resumed worktree reuse を一般に禁止してはならない（MUST NOT）。
 
-runtime は dependency blocked だった change が resolved になったことを記録し、次回 dispatch では generic resume ではなく forced fresh workspace creation を選択しなければならない（MUST）。既存 worktree/branch が存在する場合、それらは fresh dispatch 前に cleanup または equivalent invalidation され、stale worktree が再利用 source として残ってはならない（MUST NOT）。
+runtime は dependency blocked だった change が resolved になったことを記録し、次回 dispatch で既存 worktree を検査しなければならない（MUST）。既存 worktree が clean で、かつその branch が dispatch の base revision より先行する commit を持たない場合、その worktree/branch は fresh dispatch 前に cleanup され、stale worktree が再利用 source として残ってはならない（MUST NOT）。
+
+既存 worktree が uncommitted または untracked な変更を持つ場合、あるいはその branch が base revision に含まれない commit を持つ場合、runtime はその worktree と branch を削除してはならず（MUST NOT）、通常 resume と同じ経路で再利用しなければならない（MUST）。この判定に必要な Git 観測が失敗した場合、runtime は作業を保持しているものとして扱い、worktree を保存しなければならない（MUST）。保存された worktree への base の取り込みは既存の resume / resolve pre-sync の挙動に従い、dispatch 時点で新しい同期手段を追加してはならない（MUST NOT）。
 
 #### Scenario: dependency-resolved change recreates worktree even when one already exists
 - **GIVEN** change `beta` was previously blocked waiting for dependency `alpha`
 - **AND** `beta` already has an older worktree created before `alpha` was merged
+- **AND** that worktree is clean and its branch has no commit ahead of the dispatch base revision
 - **AND** dependency `alpha` is now resolved on the base branch
 - **WHEN** the scheduler dispatches `beta` for its next execution start
 - **THEN** the runtime does not reuse the older worktree
 - **AND** the runtime creates a fresh worktree for `beta`
-- **AND** the older worktree is cleaned up or otherwise invalidated before it can be reused
+- **AND** the older worktree is cleaned up before it can be reused
 
 #### Scenario: normal resume still reuses worktree when dependency recreation rule does not apply
 - **GIVEN** change `gamma` has an existing consistent worktree
@@ -2965,6 +3003,28 @@ runtime は dependency blocked だった change が resolved になったこと�
 - **WHEN** the scheduler resumes `gamma`
 - **THEN** the runtime may reuse the existing worktree
 - **AND** dependency-resolved forced recreation is not triggered solely because resume occurred
+
+#### Scenario: dependency-resolved change keeps a worktree with uncommitted files
+- **GIVEN** change `beta` was previously blocked and is now dependency-resolved
+- **AND** `beta` has an existing worktree containing an uncommitted or untracked file
+- **WHEN** the scheduler dispatches `beta` for its next execution start
+- **THEN** the runtime does not remove the worktree or delete its branch
+- **AND** the file is still present in the worktree
+- **AND** the runtime resumes the existing worktree and reports that fresh recreation was skipped with the reason
+
+#### Scenario: dependency-resolved change keeps a worktree with commits ahead of base
+- **GIVEN** change `beta` was previously blocked and is now dependency-resolved
+- **AND** `beta` has a clean existing worktree whose branch has one commit not contained in the dispatch base revision
+- **WHEN** the scheduler dispatches `beta` for its next execution start
+- **THEN** the runtime does not remove the worktree or delete its branch
+- **AND** the runtime resumes the existing worktree and reports that fresh recreation was skipped with the reason
+
+#### Scenario: unknown worktree state is preserved
+- **GIVEN** change `beta` was previously blocked and is now dependency-resolved
+- **AND** the Git observation of its existing worktree fails
+- **WHEN** the scheduler dispatches `beta` for its next execution start
+- **THEN** the runtime does not run worktree cleanup for `beta`
+- **AND** the runtime reports that fresh recreation was skipped because inspection failed
 
 ### Requirement: Parallel execution acceptance loop
 
@@ -4086,6 +4146,14 @@ The monitoring query MUST continue to classify active change paths from staged, 
 **And**: Process-wide `GIT_OPTIONAL_LOCKS` is not set by this policy
 **And**: Mutating commands retain Git's normal lock semantics
 
+#### Scenario: Rejection marker inspection does not request an optional index lock
+
+**Given**: The rejection flow inspects whether `openspec/changes/{change_id}/REJECTED.md` differs from the base branch `HEAD` in the main repository
+**When**: It runs its path-scoped porcelain status observation for that marker path
+**Then**: The child command passes `--no-optional-locks` before `status`
+**And**: The `--porcelain` output shape and the single-path pathspec scope are unchanged
+**And**: The repository-wide scan of production status argv construction reports no call site outside the shared status policy
+
 ### Requirement: Acceptance command failures MUST use bounded Acceptance-only recovery
 
 Managed-worktree execution MUST treat configured Acceptance command launch or execution failure as Acceptance-only recovery on the same applied clean workspace. It MUST allow at most two retries after the initial failure and return terminal error after the third consecutive failure. This counter MUST remain independent from protocol correction, explicit CONTINUE, FAIL-to-Apply cycles, and the outer cycle ceiling; retry MUST NOT rerun Apply or cleanup-review.
@@ -4544,3 +4612,244 @@ The repository MUST implement unify parallel executor construction within the de
 **Given**: code and contracts outside the declared change boundary
 **When**: this change is implemented and archived
 **Then**: public formats and unrelated lifecycle behavior remain unchanged
+
+### Requirement: Inactive blocked-only work is a safe graceful-stop boundary
+
+The scheduler MUST settle an accepted graceful stop when a coherent reducer view and scheduler runtime ownership prove that only inactive blocked work remains and no active task, lane waiter, resolver, merge, push or cleanup boundary is owed. It MUST reuse the existing stopped outcome and cleanup protocol, preserve marks and real blocker/completion evidence under existing stop semantics, and MUST NOT execute blocked work or report completion success.
+
+After an awaited blocked-only classification qualifies this boundary, the scheduler MUST re-read the existing graceful-stop request immediately before beginning terminal event emission. If cancel-stop completed during classification and the request is still withdrawn at that final read, the scheduler MUST NOT emit Stopped or choose the graceful-stop loop exit from that evaluation. It MUST retain the existing no-request/fully-drained behavior and MUST allow a later accepted Stop to settle normally. This requirement does not redefine cancellation ordering after the final read or while an event send is already pending.
+
+#### Scenario: Dependency-only park stops without waiting for a nonexistent phase
+
+- **GIVEN** a persistent scheduler is parked with a queued valid proposal blocked by an unmet dependency and no active runtime or cleanup work
+- **WHEN** graceful stop is accepted and wakes that scheduler
+- **THEN** the scheduler settles exactly one Stopped outcome without another external wake
+- **AND** Core, API and TUI leave Stopping and observe an inactive scheduler
+- **AND** no analyzer, Apply, gate or reviewer starts and the target is not completed
+
+#### Scenario: Runtime or incomplete evidence forbids early settlement
+
+- **GIVEN** a stop is pending but a coherent snapshot is unavailable or real task, lane waiter, merge, resolver or cleanup work remains
+- **WHEN** the scheduler evaluates the blocked-only stop boundary
+- **THEN** it does not claim Stopped from absent evidence or an idle display flag
+- **AND** the existing graceful completion and bounded cleanup protocol remains authoritative
+
+#### Scenario: Stop preserves repair and resume semantics
+
+- **GIVEN** inactive held or errored work was stopped with real evidence and marks preserved under the normal stop contract
+- **WHEN** files or marks change without an explicit accepted Start or Retry
+- **THEN** stopped work is not automatically restarted
+- **AND** later explicit Start or Retry follows existing blocker, completion and phase-aware admission rules
+
+#### Scenario: Cancel-stop completes while blocked-only classification is pending
+
+- **GIVEN** the safe-boundary helper observed a pending graceful stop and a complete reducer snapshot
+- **AND** the real classifier is awaiting workspace/base evidence for an archived but unmerged dependency
+- **WHEN** shared run control accepts cancel-stop, clears the shared request, and completes before that classification is released
+- **AND** the classifier returns blocked-only with the request still withdrawn at the final read
+- **THEN** this evaluation returns without Stopped, AllCompleted, or a graceful-stop loop exit
+- **AND** it executes, retries, dequeues, merges, and cleans up no work
+
+#### Scenario: A pending or later request retains exactly-once settlement
+
+- **GIVEN** the same complete inactive blocked-only evidence
+- **WHEN** classification returns and graceful stop remains pending at the final read, either unwithdrawn or from a later accepted Stop after cancellation
+- **THEN** the existing settlement path emits exactly one Stopped and the scheduler exits without success finalization
+- **AND** no cancellation latch or new workflow state is introduced
+
+### Requirement: Invalid queued proposal metadata is a visible change-local error
+
+Conflux SHALL reconcile an ordinary admitted proposal's strict metadata read/decode failure before any blocked-only short circuit. It SHALL publish the existing change-local Error and bounded actionable error detail, without global Error, fake dependency or reviewer provenance. The detail SHALL identify the repository-relative proposal path and correction/commit/explicit Retry action without echoing raw declarations or environment values. Current state projection SHALL not depend on diagnostic dedup caches.
+
+#### Scenario: Invalid-only queue cannot silently wait
+- **GIVEN** an admitted proposal has unreadable, wrong-typed or unclosed metadata in LF or CRLF
+- **WHEN** the scheduler evaluates ordinary candidates
+- **THEN** the target becomes change-local error with safe detail before analysis or Apply
+- **AND** its client wait returns existing change_requires_action
+- **AND** process mode and unrelated work are preserved
+
+#### Scenario: Local repair requires explicit Retry
+- **GIVEN** the target is errored for invalid proposal metadata
+- **WHEN** only its base proposal is corrected and committed
+- **THEN** the target does not automatically resume
+- **WHEN** the operator explicitly retries it
+- **THEN** fresh valid metadata permits ordinary dispatch once, and still-invalid metadata returns to error without execution
+
+#### Scenario: Repeated observations and genuine dependency controls
+- **GIVEN** one invalid proposal and one valid unrelated or dependency-waiting proposal
+- **WHEN** repeated scheduler observations or a projection reconstruction occur
+- **THEN** invalid current state remains observable without repeated diagnostic floods
+- **AND** genuine dependency resolution and valid empty/no-frontmatter reader behavior are unchanged
+
+### Requirement: Returned dependency analysis closes its process activity
+
+The parallel analysis producer SHALL emit the existing AnalysisCompleted presentation event exactly once after each normally returned analyzer invocation and before every result-handling return. Completion SHALL describe invocation lifetime only; it SHALL NOT change result provenance, workflow state, retry, or dispatch policy. Existing wire fields SHALL remain unchanged, with groups_found equal to the returned legacy groups length or zero when absent.
+
+#### Scenario: Returned result retires only analysis activity
+
+- **GIVEN** the real producer emitted AnalysisStarted and the shared facts store records DependencyAnalysis
+- **WHEN** the analyzer returns healthy, metadata-only, fallback, or an empty order
+- **THEN** the producer emits one AnalysisCompleted through the existing dispatcher
+- **AND** the facts store removes only DependencyAnalysis, preserving unrelated active work
+- **AND** a process with no other work no longer reports active work solely from that analysis
+
+#### Scenario: Unusable or zero-capacity result does not bypass closure
+
+- **WHEN** a returned result reaches empty-order retry or capacity-zero handling
+- **THEN** activity closes before that path returns
+- **AND** the existing retry and suppression policy is unchanged
+- **AND** no workflow completion or stopped event is fabricated
+
+#### Scenario: Pending invocation is not complete
+
+- **GIVEN** analysis has started and its future has not returned
+- **WHEN** it is still pending or its future is dropped before returning
+- **THEN** no AnalysisCompleted is emitted for an unreturned invocation
+- **AND** existing process-terminal cleanup remains responsible for retiring activity from a dropped invocation
+- **AND** an analyzer that handles cancellation internally and returns an outcome is a returned invocation and SHALL emit completion
+
+### Requirement: Archive WIP Squash Scope
+
+When the system squashes archive WIP commits into the final `Archive: {change_id}` commit, it MUST select only the contiguous run of commits at the tip of `HEAD` (first-parent order) whose entire subject is `WIP(archive): {change_id} (attempt#{N})`, where `{N}` is one or more ASCII digits. It MUST NOT select a commit by substring or prefix match of the change id, and it MUST NOT select any commit below the first non-matching commit, regardless of that commit's subject.
+
+The system MUST refuse the squash with an error, leaving `HEAD` unchanged, when the selected run is empty or when a selected commit does not have exactly one parent. If the squash fails after `HEAD` was moved, the system MUST restore `HEAD` to its original commit without modifying working-tree files and MUST return the original error.
+
+#### Scenario: Older WIP commit of a longer change id is not squashed
+
+- **GIVEN** history contains an older commit `WIP(archive): add-foo-bar (attempt#1)`
+- **AND** the branch ends with `Apply: add-foo`, `WIP(archive): add-foo (attempt#1)`, `WIP(archive): add-foo (attempt#2)`
+- **WHEN** archive WIP commits are squashed for change `add-foo`
+- **THEN** exactly one `Archive: add-foo` commit replaces the two tip WIP commits
+- **AND** its parent is the `Apply: add-foo` commit
+- **AND** the older `add-foo-bar` commit and every commit up to `Apply: add-foo` keep their original hashes
+
+#### Scenario: WIP commits from a previous use of the same change id are not squashed
+
+- **GIVEN** history contains an older commit `WIP(archive): add-foo (attempt#1)` followed by unrelated commits
+- **AND** the branch ends with `Apply: add-foo`, `WIP(archive): add-foo (attempt#1)`
+- **WHEN** archive WIP commits are squashed for change `add-foo`
+- **THEN** the new `Archive: add-foo` commit's parent is the `Apply: add-foo` commit
+- **AND** the older WIP commit keeps its original hash
+
+#### Scenario: Tip WIP commits are squashed into one Archive commit
+
+- **GIVEN** the branch ends with `Apply: add-foo`, `WIP(archive): add-foo (attempt#1)`, `WIP(archive): add-foo (attempt#2)`
+- **AND** no other commit subject contains `WIP(archive):`
+- **WHEN** archive WIP commits are squashed for change `add-foo`
+- **THEN** one `Archive: add-foo` commit replaces both WIP commits
+- **AND** its tree equals the tree of the last WIP commit
+
+#### Scenario: No matching WIP commit at the tip is refused
+
+- **GIVEN** `HEAD` is `Apply: add-foo` or `WIP(archive): add-foo-bar (attempt#1)`
+- **WHEN** archive WIP commits are squashed for change `add-foo`
+- **THEN** the squash returns an error
+- **AND** `HEAD` is unchanged
+
+#### Scenario: Failure after the reset restores HEAD
+
+- **GIVEN** the branch ends with `WIP(archive): add-foo (attempt#1)`
+- **AND** creating the `Archive: add-foo` commit fails
+- **WHEN** archive WIP commits are squashed for change `add-foo`
+- **THEN** the squash returns the commit error
+- **AND** `HEAD` is the original `WIP(archive): add-foo (attempt#1)` commit
+
+### Requirement: Cancelled Acceptance and Archive return only after process-group cleanup evidence
+
+When parallel execution observes cancellation while an Acceptance, Archive, or post-apply cleanup-review agent command is running, the executor MUST request termination of that command and MUST NOT return from the phase until the command's typed process-group cleanup evidence has been received or the existing run-command cleanup deadline has expired. Requesting termination alone MUST NOT be treated as the command having exited.
+
+When the evidence confirms process-group quiescence, the phase MUST return the same cancellation result it returned before this requirement. When the evidence does not confirm quiescence, or no evidence arrives before the deadline, the phase MUST return an error that carries the cleanup diagnostics, MUST NOT return a cancellation result, and MUST NOT be classified as an intentional stop. The wait MUST be bounded by the existing run-command cleanup deadline and MUST NOT add configuration.
+
+#### Scenario: Cancelled Acceptance returns after its process group is gone
+
+- **GIVEN** an Acceptance agent command is running in a managed worktree
+- **WHEN** the change's cancellation token is cancelled
+- **THEN** the Acceptance phase returns the cancelled result
+- **AND** the agent's process group has no remaining members when the phase returns
+
+#### Scenario: Cancelled Archive returns after its process group is gone
+
+- **GIVEN** an Archive agent command is running in a managed worktree
+- **WHEN** the change's cancellation token is cancelled
+- **THEN** the Archive phase returns its cancellation error
+- **AND** the agent's process group has no remaining members when the phase returns
+
+#### Scenario: The phase does not return before cleanup evidence is published
+
+- **GIVEN** termination of a cancelled agent command has been requested
+- **AND** the command runner has not yet published process-group cleanup evidence
+- **WHEN** the executor waits for the cancelled phase
+- **THEN** the phase has not returned
+- **AND** it returns once confirmed cleanup evidence is published
+
+#### Scenario: Unconfirmed cleanup is reported as an error
+
+- **GIVEN** a cancelled agent command whose cleanup evidence reports remaining or unverifiable process-group members
+- **WHEN** the executor finishes waiting for the evidence
+- **THEN** the phase returns an error containing the cleanup diagnostics
+- **AND** the error is not a cancellation result and is not classified as an intentional stop
+
+#### Scenario: Missing cleanup evidence is bounded and reported
+
+- **GIVEN** a cancelled agent command whose runner publishes no cleanup evidence
+- **WHEN** the existing run-command cleanup deadline expires
+- **THEN** the phase stops waiting and returns the unconfirmed-cleanup error
+- **AND** it does not report the command as exited
+
+### Requirement: Apply session resume keeps existing outcomes and adds no stop state
+
+When `apply_resume_command` is active, the runtime MUST hold at most one Apply agent session per change in active-run memory only. The session MUST be bound to the change's workspace path and to a fingerprint of the change's `proposal.md`. The runtime MUST NOT persist the session, write it into the target worktree, or use it to choose the next workflow action.
+
+A normal Apply dispatch (not escalation and not stall diagnosis) MUST use `apply_resume_command` only when the previous normal Apply dispatch of the change meets all of these conditions:
+
+- it succeeded;
+- it had no classified permission denial;
+- it was not an empty-WIP iteration;
+- it emitted a valid Claude Code stream-json `system`/`init` session id, which for a resumed dispatch equals the id it was given.
+
+In addition, the workspace path and the `proposal.md` fingerprint MUST be unchanged, fewer than three consecutive resumed dispatches MUST have run, and resume MUST NOT have been disabled for the change. In every other case the dispatch MUST use `apply_command` with the full prompt.
+
+The presence or absence of a session id MUST NOT change how a dispatch is classified:
+
+- a dispatch that succeeds without a valid id, or with a different id, MUST remain a success with the existing post-apply and handoff evaluation and without `on_error`;
+- it only leaves nothing to resume, so the next permitted dispatch is fresh.
+
+A resumed dispatch that the existing classification marks as an ordinary command failure MUST be counted exactly once, as an ordinary Apply failure in all existing accounting. It MUST disable resume for that change until the change's budget reset or the end of the active run.
+
+The feature MUST NOT introduce any new error, blocked, stopped, needs-attention or manual-approval state. It MUST NOT bypass explicit stop, cancellation, the `max_iterations` budget, completion or handoffs.
+
+#### Scenario: Successful Apply enables resume for the next dispatch
+
+- **GIVEN** `apply_resume_command` is active
+- **AND** a fresh Apply dispatch succeeds without a permission denial, makes staged progress, and prints a valid init session id
+- **WHEN** the next normal Apply dispatch for the change starts with the same workspace and `proposal.md`
+- **THEN** it runs `apply_resume_command` with that id substituted for `{session_id}`
+
+#### Scenario: Failed resume is one ordinary failure
+
+- **GIVEN** a resumed Apply dispatch exits non-zero and is classified as an ordinary command failure
+- **WHEN** the apply loop evaluates the attempt
+- **THEN** the attempt is one ordinary Apply failure with the existing retry, stall and budget handling
+- **AND** the next permitted dispatch runs `apply_command`
+- **AND** no later dispatch of that change resumes until its reset
+
+#### Scenario: Missing id keeps the dispatch successful
+
+- **GIVEN** a resumed Apply dispatch exits 0 without printing an init session id
+- **WHEN** the apply loop evaluates the attempt
+- **THEN** the attempt is a success, and no `on_error` runs
+- **AND** the next permitted dispatch runs `apply_command`
+- **AND** resume is available again after that fresh dispatch succeeds with a valid id
+
+#### Scenario: Refreshed proposal starts fresh
+
+- **GIVEN** an Apply session is held for a change
+- **AND** the change's `proposal.md` content changed
+- **WHEN** the next normal Apply dispatch starts
+- **THEN** it runs `apply_command`
+
+#### Scenario: Restart starts fresh
+
+- **GIVEN** an Apply session id was held for a change
+- **WHEN** the owning process restarts and the change is applied again
+- **THEN** the first Apply dispatch runs `apply_command`
