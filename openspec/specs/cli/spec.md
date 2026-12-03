@@ -3140,3 +3140,27 @@ The process-level `Stopped` event SHALL close every open interval through the sa
 - **WHEN** the process ends
 - **THEN** it prints `ERROR: No changes started`, still prints `Orchestrator completed successfully`, reports `completed` to `on_finish`, and exits 0, exactly as before this requirement
 - **AND** this outcome is documented as a retained exception to the success rule and as a separate issue candidate, not as a completed run
+
+### Requirement: Client wait event-stream reading never splits a character
+
+While `cflx client wait` reads the owner's event stream to decide when to
+re-observe, it MUST bound the text it retains between reads without ever
+cutting inside a UTF-8 character. Non-ASCII event content of any length MUST
+NOT terminate the wait; the wait MUST still recognize the state and gap
+activity markers after any amount of preceding non-ASCII content and MUST still
+end with exactly one typed result envelope.
+
+#### Scenario: Long non-ASCII event content before activity
+
+- **GIVEN** the owner's event stream delivers more than 64 KiB of multi-byte UTF-8 text
+- **AND** then publishes a state event
+- **WHEN** the waiting client reads the stream
+- **THEN** the client reports activity and re-observes the owner
+- **AND** the process does not panic
+
+#### Scenario: Long non-ASCII event content before a gap
+
+- **GIVEN** the owner's event stream delivers more than 64 KiB of multi-byte UTF-8 text
+- **AND** then reports an event gap
+- **WHEN** the waiting client reads the stream
+- **THEN** the client reports the gap and rehydrates every resource
